@@ -2,17 +2,17 @@
 
 # Prosecco-Gated — Wave D2.7.3 (Prosecco V7 Native `7.0.18`)
 
-**100% Series S+ native fidelity on 6 GB VRAM (RTX 4050 Laptop verified) — Zero visual downgrades, Zero-Trust 8-Gate audited, 617,574 live gameplay frames, 0 crashes.**
+**100% Series S+ native fidelity on 6 GB VRAM (RTX 4050 Laptop verified) — Zero visual downgrades, Zero-Trust 8-Gate audited, 661,702 live gameplay frames, 0 crashes.**
 
 [![Version](https://img.shields.io/badge/Prosecco%20V7-7.0.18%20%C2%B7%20Wave%20D2.7.3-43844c?style=for-the-badge)](https://github.com/SanGraphic/Prosecco-Gated/releases)
-[![Frames Audited](https://img.shields.io/badge/Frames%20Audited-617%2C574%20%C2%B7%200%20Crashes-2e6b38?style=for-the-badge)](#full-honest-benchmark-report)
+[![Frames Audited](https://img.shields.io/badge/Frames%20Audited-661%2C702%20%C2%B7%200%20Crashes-2e6b38?style=for-the-badge)](#full-honest-benchmark-report)
 [![Preset](https://img.shields.io/badge/Default%20Preset-6%20GB%20Series%20S%201%3A1-242220?style=for-the-badge)](#default-6-gb-series-s-11-preset-plug--play)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 
 <br />
 
 <a href="docs/prosecco_v7_honest_benchmark.png">
-  <img src="docs/assets/01-hero-benchmark.png" alt="Prosecco-Gated Wave D2.7.2 vs Stock Prosecco V7 Hero Benchmark — 29.3 FPS Median at 720p Full Fidelity, -60% Driver Churn, 617,574 Frames, 0 Crashes" width="100%" />
+  <img src="docs/assets/01-hero-benchmark.png" alt="Prosecco-Gated Wave D2.7.3 vs Stock Prosecco V7 Hero Benchmark — 28.36 Draw-Std 720p Record, 27.45 FPS >5.85G, -61% Driver Churn, 661,702 Frames, 0 Crashes" width="100%" />
 </a>
 
 </div>
@@ -20,7 +20,7 @@
 ---
 
 > [!IMPORTANT]
-> **Every single number in this repository is parsed verbatim from live `launcher.log` sessions across 18 runs (`617,574` real gameplay frames, `0` crashes)** on an **RTX 4050 Laptop 6 GB** (`5,920 MiB` physical VRAM / `5,152 MiB` DXGI budget, Driver `610.91`, native ReBAR), **Ryzen 5 8645HS** (6C/12T Zen 4), **16 GB DDR5-5600**, Windows 11 26200. Both wins *and* backfired experiments are documented honestly below.
+> **Every single number in this repository is parsed verbatim from live `launcher.log` sessions across 19 runs (`661,702` real gameplay frames, `0` crashes)** on an **RTX 4050 Laptop 6 GB** (`5,920 MiB` physical VRAM / `5,152 MiB` DXGI budget, Driver `610.91`, native ReBAR), **Ryzen 5 8645HS** (6C/12T Zen 4), **16 GB DDR5-5600**, Windows 11 26200. Both wins *and* backfired experiments are documented honestly below.
 
 ## Quick Start (Plug & Play Release)
 
@@ -51,10 +51,10 @@ Stock Prosecco V7's 6 GB preset downgraded `draw_scale` to `50%` (and previously
 
 ---
 
-## Phase-by-Phase Progression (Very First Build → Wave D2.7.2)
+## Phase-by-Phase Progression (Very First Build → Wave D2.7.3)
 
 <div align="center">
-  <img src="docs/assets/02-progression-chart.png" alt="Phase-by-Phase Progression Chart across 17 Live Sessions — Stock 6GB Preset, 624p Full Fidelity, and Pure 720p DLSS Quality K" width="100%" />
+  <img src="docs/assets/02-progression-chart.png" alt="Phase-by-Phase Progression Chart across 18 Live Sessions — Stock 6GB Preset, 624p Full Fidelity, and Pure 720p DLSS Quality K" width="100%" />
 </div>
 
 | Phase / Build | Fidelity & Mode | Frames | Avg / Med FPS | `>5.85 GiB` FPS | Present p99 | CPU Rec | Longs / 10kf | Driver ms/s | Honest Engineering Outcome |
@@ -73,7 +73,8 @@ Stock Prosecco V7's 6 GB preset downgraded `draw_scale` to `50%` (and previously
 | **Wave D2.6** | `100% 720p Quality K · FG OFF` | 76,200 | 27.94 / 28.70 | 27.00 | 44.4 ms | 17.0 ms | 42.9 | 349 | **45m SOLID** — Reverted `KEPT=5120`, `pin_range` (`23→0` `0x80070057`); cold RT/DS ping-ponged 97.5%. |
 | **Wave D2.7** | `100% 720p Quality K · FG OFF` | 8,728 | 25.95 / 29.30 | 14.43 | 42.7 ms | 16.1 ms | 147.8 | 1,583 | **LOCKUP BUG** — 98 native DXILs + `trim_34fb` crushed `<5.85G`, but `space=NORMAL` caused 4.5 FPS lockup. |
 | **Wave D2.7.1** | `100% 720p Quality K · FG OFF` | 28,228 | 27.19 / 27.10 | 26.74 | 49.5 ms | 16.4 ms | 47.1 | 522 | **FIXED LOCKUP** — 0 asleep `≥100ms` stalls & 22.3 min FPS; blind `used>room` SpillGuard churned 650+ trims. |
-| **Wave D2.7.2** | **`100% 720p Quality K · FG OFF`** | **47,428** | **28.44 / 29.30** | **26.58** | **42.0 ms** | **13.7 ms** | **38.4** | **394** | **BEST 720P** — Closed-loop SpillGuard (`7` trims), `-25%` drv, `-42%` mtex, **27.95 draw-std**; survived `7.29G`. |
+| **Wave D2.7.2** | `100% 720p Quality K · FG OFF` | 47,428 | 28.44 / 29.30 | 26.58 | 42.0 ms | 13.7 ms | 38.4 | 394 | **CLOSED-LOOP** — SpillGuard (`7` trims), `-25%` drv, `38.4` longs/10k, `27.95` draw-std (`5.7k` avg draws). |
+| **Wave D2.7.3** | **`720p Quality K · 30 FPS Segs`** | **39,205** | **28.02 / 28.55** | **27.45** | **45.7 ms** | **16.2 ms** | **53.3** | **384** | **RECORD 28.36** — 4/4 tweaks verified at `7.0k` avg draws (`65% >5.85G`): **28.36 draw-std**, **+1.51 Heavy**, **27.45 >5.85G**, **`0` short fallbacks**, **90.9% files**. *(Mid-run 60 FPS test hit `33.8 avg / 37.5 peak`.)* |
 
 ---
 

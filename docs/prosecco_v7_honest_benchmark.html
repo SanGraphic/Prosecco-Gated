@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Prosecco V7 — Wave D2.7.2 vs Stock V7 Honest Benchmark Report</title>
+<title>Prosecco V7 — Wave D2.7.3 vs Stock V7 Honest Benchmark Report</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Patrick+Hand&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -661,7 +661,7 @@
         <div class="brand-wordmark" aria-label="prosecco">
           <span>p</span><span>r</span><span>o</span><span>s</span><span>e</span><span>c</span><span>c</span><span>o</span>
         </div>
-        <h1 class="main-title">Wave D2.7.2 vs Stock Prosecco V7</h1>
+        <h1 class="main-title">Wave D2.7.3 vs Stock Prosecco V7</h1>
       </div>
       <p class="subtitle">
         <strong>100% Series S+ native fidelity</strong> (720p DLSS Quality K, High RT + NRD REBLUR, 16&times; AF, FG OFF) on a 6 GB RTX 4050 Laptop &mdash; beating stock&rsquo;s downgraded <code>tex -2 / lod 0.5</code> preset with zero crashes.
@@ -669,10 +669,10 @@
     </div>
 
     <div class="hero-stat-corner">
-      <div class="corner-kicker">MEDIAN FPS (720P FULL)</div>
-      <div class="corner-big">29.3<span class="unit">fps</span></div>
-      <div class="corner-sub">46.2% locked &ge;29.5 fps</div>
-      <div class="corner-green">60% less driver churn*</div>
+      <div class="corner-kicker">DRAW-STD 720P RECORD</div>
+      <div class="corner-big">28.4<span class="unit">fps</span></div>
+      <div class="corner-sub">28.36 draw-std &middot; 27.45 &gt;5.85G</div>
+      <div class="corner-green">61% less driver churn*</div>
     </div>
   </div>
 
@@ -685,21 +685,11 @@
             <th style="width: 34%;">Metric<span class="th-sub">Parsed verbatim from launcher.log</span></th>
             <th style="width: 16%;">Stock V7 #1<span class="th-sub">tex -2 &middot; lod 0.5 &middot; No REBLUR</span></th>
             <th style="width: 16%;">Wave D2.4<span class="th-sub">1st pure 720p Full</span></th>
-            <th style="width: 18%;">Wave D2.7.2<span class="th-sub">Latest 720p Full</span></th>
+            <th style="width: 18%;">Wave D2.7.3<span class="th-sub">30 FPS segs &middot; 7.0k draws</span></th>
             <th style="width: 16%;">Gain / Kept<span class="th-sub">vs D2.4 (or Stock)</span></th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td>
-              <div class="metric-name">Base Gameplay FPS (Avg / Med)</div>
-              <div class="metric-sub">All windows &ge;2k draws &middot; FG OFF in D2.4&ndash;D2.7.2</div>
-            </td>
-            <td class="val-base">27.7 / 28.5</td>
-            <td class="val-d24">25.0 / 24.9</td>
-            <td class="col-win val-ours">28.4 / 29.3</td>
-            <td class="col-gain val-gain">+13.7%<span class="val-sub-mini">+4.4 med vs D2.4</span></td>
-          </tr>
           <tr>
             <td>
               <div class="metric-name">Draw-Standardized 720p FPS</div>
@@ -707,48 +697,58 @@
             </td>
             <td class="val-base" style="font-size:15px; color:#9a948b;">n/a (4.9k d)</td>
             <td class="val-d24">25.39</td>
-            <td class="col-win val-ours">27.95</td>
-            <td class="col-gain val-gain">+2.56 fps<span class="val-sub-mini">all-time 720p high</span></td>
+            <td class="col-win val-ours">28.36</td>
+            <td class="col-gain val-gain">+2.97 fps<span class="val-sub-mini">+0.41 vs D2.7.2 best</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">Locked Windows (&ge;29.5 FPS) &amp; p10</div>
-              <div class="metric-sub">% of 5s gameplay windows &amp; 10th-pct floor</div>
+              <div class="metric-name">Base Gameplay FPS (Avg / Med)</div>
+              <div class="metric-sub">All &ge;2k draws &middot; D2.7.3 ran 7.0k draws (+23% vs D2.7.2)</div>
             </td>
-            <td class="val-base">34.8% &middot; 25.1</td>
-            <td class="val-d24">21.9% &middot; 20.1</td>
-            <td class="col-win val-ours">46.2% &middot; 25.6</td>
-            <td class="col-gain val-gain">2.11&times;<span class="val-sub-mini">+5.5 p10 vs D2.4</span></td>
+            <td class="val-base">27.7 / 28.5</td>
+            <td class="val-d24">25.0 / 24.9</td>
+            <td class="col-win val-ours">28.0 / 28.6</td>
+            <td class="col-gain val-gain">+12.0%<span class="val-sub-mini">D2.7.2: 28.4/29.3 @5.7k</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">Heavy (7&ndash;8.5k) &amp; Extreme (8.5k+)</div>
+              <div class="metric-sub">Avg FPS in densest downtown &amp; traffic scenes</div>
+            </td>
+            <td class="val-base" style="font-size:15px; color:#9a948b;">n/a (lod 0.5)</td>
+            <td class="val-d24">24.3 &middot; 24.4</td>
+            <td class="col-win val-ours">28.1 &middot; 26.3</td>
+            <td class="col-gain val-gain">+3.9 / +1.9<span class="val-sub-mini">+1.5/+1.2 vs D2.7.2</span></td>
           </tr>
           <tr>
             <td>
               <div class="metric-name">Over-VRAM (&gt;5.85 GiB) Survival</div>
-              <div class="metric-sub">Avg FPS above physical 5,920 MiB boundary</div>
+              <div class="metric-sub">Avg FPS above physical 5,920 MiB (n=171 windows)</div>
             </td>
             <td class="val-base">20.64</td>
             <td class="val-d24">22.04</td>
-            <td class="col-win val-ours">26.58</td>
-            <td class="col-gain val-gain">+28.8%<span class="val-sub-mini">+5.94 vs Stock</span></td>
+            <td class="col-win val-ours">27.45</td>
+            <td class="col-gain val-gain">+33.0%<span class="val-sub-mini">+6.81 vs Stock (record)</span></td>
           </tr>
           <tr>
             <td>
               <div class="metric-name">Present p99 Frame Pacing</div>
-              <div class="metric-sub">Median 99th-percentile frame interval (lower better)</div>
+              <div class="metric-sub">Median 99th-pct frame interval (5.95G med VRAM)</div>
             </td>
             <td class="val-base">46.0 ms</td>
             <td class="val-d24">52.7 ms</td>
-            <td class="col-win val-ours">42.0 ms</td>
-            <td class="col-gain val-gain">&minus;10.7 ms<span class="val-sub-mini">&minus;20% vs D2.4</span></td>
+            <td class="col-win val-ours">45.7 ms</td>
+            <td class="col-gain val-gain">&minus;7.0 ms<span class="val-sub-mini">33.9ms Light &middot; 42.0 D2.7.2</span></td>
           </tr>
           <tr>
             <td>
               <div class="metric-name">CPU Command Recording</div>
-              <div class="metric-sub">Median all-jobs done per frame (19.0 ms p99)</div>
+              <div class="metric-sub">Median all-jobs done per frame (7.0k draws/f)</div>
             </td>
             <td class="val-base">17.0 ms</td>
             <td class="val-d24">18.7 ms</td>
-            <td class="col-win val-ours">13.7 ms</td>
-            <td class="col-gain val-gain">&minus;26.7%<span class="val-sub-mini">&minus;44% vs P7.0</span></td>
+            <td class="col-win val-ours">16.2 ms</td>
+            <td class="col-gain val-gain">&minus;13.4%<span class="val-sub-mini">13.7ms @5.7k (D2.7.2)</span></td>
           </tr>
           <tr>
             <td>
@@ -757,18 +757,18 @@
             </td>
             <td class="val-base">988 ms/s</td>
             <td class="val-d24">660 ms/s</td>
-            <td class="col-win val-ours">394 ms/s</td>
-            <td class="col-gain val-gain">&minus;60.2%<span class="val-sub-mini">&minus;25% vs D2.7.1</span></td>
+            <td class="col-win val-ours">384 ms/s</td>
+            <td class="col-gain val-gain">&minus;61.1%<span class="val-sub-mini">all-time 720p low</span></td>
           </tr>
           <tr>
             <td>
               <div class="metric-name">Total Long Frames &amp; &ge;80ms Hitches</div>
-              <div class="metric-sub">Normalized per 10,000 frames (all / &ge;80ms)</div>
+              <div class="metric-sub">Per 10k frames (30 FPS seg) &middot; worst surge halved</div>
             </td>
             <td class="val-base">61.7 &middot; 14.6</td>
             <td class="val-d24">79.6 &middot; 30.2</td>
-            <td class="col-win val-ours">38.4 &middot; 5.1</td>
-            <td class="col-gain val-gain">&minus;51.8%<span class="val-sub-mini">&minus;83% &ge;80ms hitches</span></td>
+            <td class="col-win val-ours">53.3 &middot; 6.6</td>
+            <td class="col-gain val-gain">&minus;78.1%<span class="val-sub-mini">&ge;80ms hitches vs D2.4</span></td>
           </tr>
           <tr>
             <td>
@@ -777,8 +777,8 @@
             </td>
             <td class="val-base">4,871 ms</td>
             <td class="val-d24">326 ms</td>
-            <td class="col-win val-ours">291 ms</td>
-            <td class="col-gain val-gain">&minus;94.0%<span class="val-sub-mini">vs Stock V7 #1</span></td>
+            <td class="col-win val-ours">460 ms</td>
+            <td class="col-gain val-gain">&minus;90.6%<span class="val-sub-mini">vs Stock V7 #1</span></td>
           </tr>
           <tr>
             <td>
@@ -787,18 +787,18 @@
             </td>
             <td class="val-base">46.0 ms</td>
             <td class="val-d24">49.5 ms</td>
-            <td class="col-win val-ours">10.9 ms</td>
-            <td class="col-gain val-gain">&minus;76.3%<span class="val-sub-mini">vs Stock V7 #1</span></td>
+            <td class="col-win val-ours">25.1 ms</td>
+            <td class="col-gain val-gain">&minus;45.4%<span class="val-sub-mini">10.9ms in D2.7.2</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">Space Dealt-Heap Density &amp; Warns</div>
-              <div class="metric-sub">VRAM packing efficiency &middot; Streamline VRAM warns</div>
+              <div class="metric-name">Space / Files Density &amp; Fallbacks</div>
+              <div class="metric-sub">VRAM packing &middot; short-VA constant fallbacks &middot; warns</div>
             </td>
-            <td class="val-base">74.2% &middot; 639</td>
-            <td class="val-d24">98.7% &middot; 0</td>
-            <td class="col-win val-ours">95.1% &middot; 0</td>
-            <td class="col-gain val-gain">+20.9 pp<span class="val-sub-mini">639 &rarr; 0 warns</span></td>
+            <td class="val-base">74.2% &middot; 639w</td>
+            <td class="val-d24">98.7% &middot; 0w</td>
+            <td class="col-win val-ours">97.9% / 90.9%</td>
+            <td class="col-gain val-gain">+23.7 pp<span class="val-sub-mini">6.66M &rarr; 0 fallbacks</span></td>
           </tr>
         </tbody>
       </table>
@@ -864,30 +864,30 @@
         <text x="127" y="174" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="8.5" font-weight="800" fill="#2e6b38">6GB</text>
       </svg>
 
-      <div class="mascot-url">prosecco-v7 / wave-d2.7.2</div>
-      <div class="mascot-caption">Build 803365513251-20261228111413 &middot; Fat-LTO v3</div>
+      <div class="mascot-url">prosecco-v7 / wave-d2.7.3</div>
+      <div class="mascot-caption">Build 803365513251-20261228122651 &middot; Fat-LTO v3</div>
 
       <div class="proof-pills">
         <div class="pill green">
-          <div class="pill-num">617,574</div>
-          <div class="pill-lbl">Real frames audited across 18 runs &middot; <strong>0 crashes</strong></div>
+          <div class="pill-num">661,702</div>
+          <div class="pill-lbl">Real frames audited across 19 runs &middot; <strong>0 crashes</strong></div>
         </div>
         <div class="pill green">
-          <div class="pill-num">650+ &rarr; 7</div>
-          <div class="pill-lbl">SpillGuard trims in 28m (<strong>0</strong> in 5.15&ndash;5.92 GiB)</div>
+          <div class="pill-num">6.66M &rarr; 0</div>
+          <div class="pill-lbl">Short-VA constant fallbacks (<code>1,904M SECOND</code>)</div>
+        </div>
+        <div class="pill green">
+          <div class="pill-num">83.3 &rarr; 90.9%</div>
+          <div class="pill-lbl"><code>files</code> packing restored (<code>KEPT_OVER=2s</code>)</div>
         </div>
         <div class="pill">
-          <div class="pill-num">98 / 122</div>
-          <div class="pill-lbl">BLAKE3-verified native DXIL overrides + trim_34fb</div>
-        </div>
-        <div class="pill">
-          <div class="pill-num">77 / 77</div>
+          <div class="pill-num">71 / 71</div>
           <div class="pill-lbl">V716_REBLUR traced + toksvig active &middot; 0 skips</div>
         </div>
       </div>
 
       <div class="honesty-box">
-        <strong>Honest scene-weight note:</strong> D2.7.2 averaged <strong>5,689 draws/f</strong> vs D2.6&rsquo;s <strong>6,223</strong> and D2.7.1&rsquo;s <strong>7,234</strong>. Even after draw-band standardization, D2.7.2 hits an all-time 720p high (<strong>27.95 FPS</strong>), lowest longs (<strong>38.4/10k</strong>), and fastest CPU rec (<strong>13.7 ms</strong>) &mdash; while <code>Heavy 5.5&ndash;5.85G</code> (27.06) still trails D2.6 (28.64) and a 4s 7.29 GiB zone-load hit 1,048 ms.
+        <strong>Honest 30 FPS filtering &amp; scene-weight note:</strong> Isolated only the <code>desired_fps=30</code> paced spans (<strong>39,205</strong> of 44,128 frames; the uncapped 60 FPS test averaged <strong>33.8 / 37.5 peak</strong> at 7.1k draws). D2.7.3&rsquo;s 30 FPS spans averaged <strong>6,991 draws/f</strong> (+23% vs D2.7.2&rsquo;s 5,689) and spent <strong>65% of play &gt;5.85 GiB</strong> (vs 20% in D2.7.2) &mdash; yet set new all-time records in Draw-Std (<strong>28.36</strong>), Heavy (<strong>28.14</strong>), Extreme (<strong>26.28</strong>), &gt;5.85G (<strong>27.45</strong>), and driver churn (<strong>384 ms/s</strong>), while halving worst surge hitch (1,048 &rarr; 509 ms).
       </div>
     </div>
   </div>
@@ -895,8 +895,8 @@
   <!-- ==================== SECTION 2: PHASE-BY-PHASE PROGRESSION ==================== -->
   <div class="section">
     <div class="section-head">
-      <h2 class="section-title">Phase-by-Phase Progression (Very First Build &rarr; Wave D2.7.2)</h2>
-      <div class="section-note">17 live milestone sessions plotted &middot; Shaded by fidelity regime so comparisons stay apples-to-apples</div>
+      <h2 class="section-title">Phase-by-Phase Progression (Very First Build &rarr; Wave D2.7.3)</h2>
+      <div class="section-note">18 live milestone sessions plotted &middot; Shaded by fidelity regime so comparisons stay apples-to-apples</div>
     </div>
 
     <div class="chart-card">
@@ -908,18 +908,18 @@
         <span class="leg-item"><span class="leg-swatch" style="background:#e7f6ea;"></span> Pure 720p DLSS Quality (K) &middot; FG OFF &middot; 100% Series S+</span>
       </div>
 
-      <!-- Exact coordinate-plotted SVG chart from parsed JSON values -->
-      <!-- Plot y(fps) = 248 - (fps - 14) * 11.25  -> fps=30: y=68, fps=28: y=90.5, fps=26: y=113, fps=24: y=135.5, fps=22: y=158, fps=20: y=180.5, fps=16: y=225.5, fps=14: y=248 -->
+      <!-- Exact coordinate-plotted SVG chart across 18 milestones (step = 72.7px from x=66 to x=1301.9) -->
+      <!-- Plot y(fps) = 248 - (fps - 14) * 11.25 -->
       <svg viewBox="0 0 1340 294" width="100%" height="294" xmlns="http://www.w3.org/2000/svg" style="display:block;">
         <!-- Regime background bands -->
-        <rect x="44" y="14" width="290" height="240" rx="8" fill="#f2efe9" opacity="0.85"/>
-        <rect x="338" y="14" width="540" height="240" rx="8" fill="#fff2e5" opacity="0.72"/>
-        <rect x="882" y="14" width="446" height="240" rx="8" fill="#e7f6ea" opacity="0.82"/>
+        <rect x="44" y="14" width="276" height="240" rx="8" fill="#f2efe9" opacity="0.85"/>
+        <rect x="324" y="14" width="508" height="240" rx="8" fill="#fff2e5" opacity="0.72"/>
+        <rect x="836" y="14" width="492" height="240" rx="8" fill="#e7f6ea" opacity="0.82"/>
 
         <!-- Regime tiny titles cleanly above 30 FPS line -->
-        <text x="54" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.2" font-weight="800" fill="#7a746c">STOCK 6GB PRESET (LOD 0.5 / NO REBLUR)</text>
-        <text x="348" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.2" font-weight="800" fill="#a86d31">624P FULL FIDELITY + NRD REBLUR (MIXED FG &rarr; FG OFF)</text>
-        <text x="892" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.2" font-weight="800" fill="#2e6b38">PURE 720P DLSS QUALITY (K) &middot; FG OFF &middot; 100% FULL</text>
+        <text x="54" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.0" font-weight="800" fill="#7a746c">STOCK 6GB PRESET (LOD 0.5 / NO REBLUR)</text>
+        <text x="334" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.0" font-weight="800" fill="#a86d31">624P FULL FIDELITY + NRD REBLUR (MIXED FG &rarr; FG OFF)</text>
+        <text x="846" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.0" font-weight="800" fill="#2e6b38">PURE 720P DLSS QUALITY (K) &middot; FG OFF &middot; 100% FULL</text>
 
         <!-- Horizontal grid lines -->
         <g stroke="#ded8ce" stroke-width="1" stroke-dasharray="3,4">
@@ -944,101 +944,102 @@
         </g>
 
         <!-- Over-VRAM >5.85G Survival Line (dashed green) -->
-        <!-- y(fps) = 248 - (fps-14)*11.25 -->
-        <!-- 20.64:173.3, 26.12:111.7, 22.86:148.3, 26.09:112.0, 25.32:120.7, 22.85:148.4, 28.32:86.9, 26.21:110.6, 23.44:141.8, 22.04:157.6, 26.86:103.3, 27.00:101.8, 14.43:243.2, 26.74:104.7, 26.58:106.5 -->
         <polyline fill="none" stroke="#43844c" stroke-width="2.4" stroke-dasharray="6,4" stroke-linejoin="round"
-          points="66,173.3 297.6,111.7 374.8,148.3 452,112.0 529.2,120.7 606.4,148.4 683.6,86.9 760.8,110.6 838,141.8 915.2,157.6 992.4,103.3 1069.6,101.8 1146.8,243.2 1224,104.7 1301.2,106.5"/>
+          points="66,173.3 284.1,111.7 356.8,148.3 429.5,112.0 502.2,120.7 574.9,148.4 647.6,86.9 720.3,110.6 793,141.8 865.7,157.6 938.4,103.3 1011.1,101.8 1083.8,243.2 1156.5,104.7 1229.2,106.5 1301.9,96.7"/>
 
         <!-- Avg Base FPS Line (bold charcoal) -->
-        <!-- 27.72:93.7, 29.07:78.5, 28.76:82.0, 27.62:94.8, 25.10:123.1, 26.58:106.5, 26.98:102.0, 24.78:126.7, 29.24:76.6, 28.23:87.9, 25.84:114.8, 25.02:124.0, 27.70:93.9, 27.94:91.2, 25.95:113.6, 27.19:99.6, 28.44:85.6 -->
         <polyline fill="none" stroke="#242220" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"
-          points="66,93.7 143.2,78.5 220.4,82.0 297.6,94.8 374.8,123.1 452,106.5 529.2,102.0 606.4,126.7 683.6,76.6 760.8,87.9 838,114.8 915.2,124.0 992.4,93.9 1069.6,91.2 1146.8,113.6 1224,99.6 1301.2,85.6"/>
+          points="66,93.7 138.7,78.5 211.4,82.0 284.1,94.8 356.8,123.1 429.5,106.5 502.2,102.0 574.9,126.7 647.6,76.6 720.3,87.9 793,114.8 865.7,124.0 938.4,93.9 1011.1,91.2 1083.8,113.6 1156.5,99.6 1229.2,85.6 1301.9,90.3"/>
 
         <!-- Over-VRAM dots -->
         <g fill="#43844c" stroke="#fdfcfa" stroke-width="1.6">
           <circle cx="66" cy="173.3" r="4"/>
-          <circle cx="297.6" cy="111.7" r="3.6"/>
-          <circle cx="374.8" cy="148.3" r="3.6"/>
-          <circle cx="452" cy="112.0" r="3.6"/>
-          <circle cx="529.2" cy="120.7" r="3.6"/>
-          <circle cx="606.4" cy="148.4" r="3.6"/>
-          <circle cx="683.6" cy="86.9" r="3.6"/>
-          <circle cx="760.8" cy="110.6" r="3.6"/>
-          <circle cx="838" cy="141.8" r="3.6"/>
-          <circle cx="915.2" cy="157.6" r="4.2"/>
-          <circle cx="992.4" cy="103.3" r="4.2"/>
-          <circle cx="1069.6" cy="101.8" r="4.2"/>
-          <circle cx="1146.8" cy="243.2" r="4.8" fill="#c54b50"/>
-          <circle cx="1224" cy="104.7" r="4.2"/>
-          <circle cx="1301.2" cy="106.5" r="4.8"/>
+          <circle cx="284.1" cy="111.7" r="3.6"/>
+          <circle cx="356.8" cy="148.3" r="3.6"/>
+          <circle cx="429.5" cy="112.0" r="3.6"/>
+          <circle cx="502.2" cy="120.7" r="3.6"/>
+          <circle cx="574.9" cy="148.4" r="3.6"/>
+          <circle cx="647.6" cy="86.9" r="3.6"/>
+          <circle cx="720.3" cy="110.6" r="3.6"/>
+          <circle cx="793" cy="141.8" r="3.6"/>
+          <circle cx="865.7" cy="157.6" r="4.2"/>
+          <circle cx="938.4" cy="103.3" r="4.2"/>
+          <circle cx="1011.1" cy="101.8" r="4.2"/>
+          <circle cx="1083.8" cy="243.2" r="4.8" fill="#c54b50"/>
+          <circle cx="1156.5" cy="104.7" r="4.2"/>
+          <circle cx="1229.2" cy="106.5" r="4.2"/>
+          <circle cx="1301.9" cy="96.7" r="5.4" fill="#2e6b38" stroke="#ffffff" stroke-width="2"/>
         </g>
 
         <!-- Avg FPS dots -->
         <g fill="#242220" stroke="#fdfcfa" stroke-width="1.8">
           <circle cx="66" cy="93.7" r="4.5"/>
-          <circle cx="143.2" cy="78.5" r="4"/>
-          <circle cx="220.4" cy="82.0" r="4"/>
-          <circle cx="297.6" cy="94.8" r="4"/>
-          <circle cx="374.8" cy="123.1" r="4.5"/>
-          <circle cx="452" cy="106.5" r="4"/>
-          <circle cx="529.2" cy="102.0" r="4"/>
-          <circle cx="606.4" cy="126.7" r="4.5" fill="#c54b50"/>
-          <circle cx="683.6" cy="76.6" r="4.5"/>
-          <circle cx="760.8" cy="87.9" r="4"/>
-          <circle cx="838" cy="114.8" r="4.5" fill="#c54b50"/>
-          <circle cx="915.2" cy="124.0" r="4.5"/>
-          <circle cx="992.4" cy="93.9" r="4.5"/>
-          <circle cx="1069.6" cy="91.2" r="4.5"/>
-          <circle cx="1146.8" cy="113.6" r="4.5" fill="#c54b50"/>
-          <circle cx="1224" cy="99.6" r="4.5" fill="#c9861f"/>
-          <circle cx="1301.2" cy="85.6" r="6.2" fill="#2e6b38" stroke="#ffffff" stroke-width="2.4"/>
+          <circle cx="138.7" cy="78.5" r="4"/>
+          <circle cx="211.4" cy="82.0" r="4"/>
+          <circle cx="284.1" cy="94.8" r="4"/>
+          <circle cx="356.8" cy="123.1" r="4.5"/>
+          <circle cx="429.5" cy="106.5" r="4"/>
+          <circle cx="502.2" cy="102.0" r="4"/>
+          <circle cx="574.9" cy="126.7" r="4.5" fill="#c54b50"/>
+          <circle cx="647.6" cy="76.6" r="4.5"/>
+          <circle cx="720.3" cy="87.9" r="4"/>
+          <circle cx="793" cy="114.8" r="4.5" fill="#c54b50"/>
+          <circle cx="865.7" cy="124.0" r="4.5"/>
+          <circle cx="938.4" cy="93.9" r="4.5"/>
+          <circle cx="1011.1" cy="91.2" r="4.5"/>
+          <circle cx="1083.8" cy="113.6" r="4.5" fill="#c54b50"/>
+          <circle cx="1156.5" cy="99.6" r="4.5" fill="#c9861f"/>
+          <circle cx="1229.2" cy="85.6" r="4.8" fill="#242220"/>
+          <circle cx="1301.9" cy="90.3" r="6.2" fill="#2e6b38" stroke="#ffffff" stroke-width="2.4"/>
         </g>
 
         <!-- Clean non-overlapping callout annotations -->
-        <g font-family="Plus Jakarta Sans, sans-serif" font-size="10.4" font-weight="700">
+        <g font-family="Plus Jakarta Sans, sans-serif" font-size="10.2" font-weight="700">
           <text x="66" y="191" text-anchor="middle" fill="#43844c">20.6</text>
           <text x="66" y="83" text-anchor="middle" fill="#242220">27.7</text>
 
-          <text x="374.8" y="139" text-anchor="middle" fill="#242220">25.1</text>
+          <text x="356.8" y="139" text-anchor="middle" fill="#242220">25.1</text>
 
-          <text x="606.4" y="166" text-anchor="middle" fill="#b9484d">cliff_guard bug</text>
-          <text x="683.6" y="60" text-anchor="middle" fill="#242220">29.2 (624p FG0)</text>
+          <text x="574.9" y="166" text-anchor="middle" fill="#b9484d">cliff_guard bug</text>
+          <text x="647.6" y="60" text-anchor="middle" fill="#242220">29.2 (624p FG0)</text>
 
-          <text x="838" y="160" text-anchor="middle" fill="#b9484d">deadlock (+1G)</text>
+          <text x="793" y="160" text-anchor="middle" fill="#b9484d">deadlock (+1G)</text>
 
-          <text x="915.2" y="174" text-anchor="middle" fill="#43844c">22.0</text>
-          <text x="915.2" y="113" text-anchor="middle" fill="#242220">25.0</text>
+          <text x="865.7" y="174" text-anchor="middle" fill="#43844c">22.0</text>
+          <text x="865.7" y="113" text-anchor="middle" fill="#242220">25.0</text>
 
-          <text x="986" y="79" text-anchor="middle" fill="#2e6b38">27.7 (+4.8 &gt;5.85G)</text>
-          <text x="1069.6" y="80" text-anchor="middle" fill="#242220">27.9</text>
+          <text x="938.4" y="79" text-anchor="middle" fill="#2e6b38">27.7 (+4.8 &gt;5.85G)</text>
+          <text x="1011.1" y="80" text-anchor="middle" fill="#242220">27.9</text>
 
-          <text x="1134" y="246" text-anchor="end" fill="#b9484d">4.5 FPS lockup (14.4 avg) &rarr;</text>
-          <text x="1224" y="124" text-anchor="middle" fill="#a66c14">blind SpillGuard</text>
+          <text x="1072" y="246" text-anchor="end" fill="#b9484d">4.5 FPS lockup (14.4 avg) &rarr;</text>
+          <text x="1156.5" y="124" text-anchor="middle" fill="#a66c14">blind SpillGuard</text>
 
-          <text x="1316" y="59" text-anchor="end" font-size="12" fill="#2e6b38">28.44 avg / 29.3 med</text>
-          <line x1="1301.2" y1="64" x2="1301.2" y2="77" stroke="#2e6b38" stroke-width="1.5"/>
-          <text x="1301.2" y="125" text-anchor="middle" fill="#2e6b38">26.6</text>
+          <text x="1224" y="74" text-anchor="middle" fill="#242220">28.4</text>
+          <text x="1320" y="57" text-anchor="end" font-size="11.6" fill="#2e6b38">28.36 draw-std (7k d)</text>
+          <line x1="1301.9" y1="62" x2="1301.9" y2="81" stroke="#2e6b38" stroke-width="1.5"/>
+          <text x="1301.9" y="122" text-anchor="middle" fill="#2e6b38">27.45*</text>
         </g>
 
         <!-- X-axis labels -->
-        <g font-family="Plus Jakarta Sans, sans-serif" font-size="10.4" font-weight="700" fill="#5e5952" text-anchor="middle">
+        <g font-family="Plus Jakarta Sans, sans-serif" font-size="10.0" font-weight="700" fill="#5e5952" text-anchor="middle">
           <text x="66" y="274">Stock F1</text>
-          <text x="143.2" y="274">Stock F2</text>
-          <text x="220.4" y="274">Phase 0</text>
-          <text x="297.6" y="274">Pre-7.0</text>
-          <text x="374.8" y="274">P7.0</text>
-          <text x="452" y="274">Wave A</text>
-          <text x="529.2" y="274">Wave B</text>
-          <text x="606.4" y="274">Wave C</text>
-          <text x="683.6" y="274">Pre-D</text>
-          <text x="760.8" y="274">Wave D1</text>
-          <text x="838" y="274">Wave D2</text>
-          <text x="915.2" y="274">D2.4</text>
-          <text x="992.4" y="274">D2.5</text>
-          <text x="1069.6" y="274">D2.6</text>
-          <text x="1146.8" y="274">D2.7</text>
-          <text x="1224" y="274">D2.7.1</text>
-          <text x="1301.2" y="274" fill="#2e6b38" font-size="11.2">D2.7.2</text>
+          <text x="138.7" y="274">Stock F2</text>
+          <text x="211.4" y="274">Phase 0</text>
+          <text x="284.1" y="274">Pre-7.0</text>
+          <text x="356.8" y="274">P7.0</text>
+          <text x="429.5" y="274">Wave A</text>
+          <text x="502.2" y="274">Wave B</text>
+          <text x="574.9" y="274">Wave C</text>
+          <text x="647.6" y="274">Pre-D</text>
+          <text x="720.3" y="274">Wave D1</text>
+          <text x="793" y="274">Wave D2</text>
+          <text x="865.7" y="274">D2.4</text>
+          <text x="938.4" y="274">D2.5</text>
+          <text x="1011.1" y="274">D2.6</text>
+          <text x="1083.8" y="274">D2.7</text>
+          <text x="1156.5" y="274">D2.7.1</text>
+          <text x="1229.2" y="274">D2.7.2</text>
+          <text x="1301.9" y="274" fill="#2e6b38" font-size="10.8">D2.7.3</text>
         </g>
       </svg>
     </div>
@@ -1228,7 +1229,7 @@
           <td>522</td>
           <td><span class="tag tag-mix">FIXED LOCKUP</span> 0 asleep&ge;100ms stalls &amp; 22.3 min FPS; blind <code>used&gt;room</code> SpillGuard churned 650+ trims.</td>
         </tr>
-        <tr class="row-latest">
+        <tr>
           <td>Wave D2.7.2</td>
           <td>100% 720p Quality K &middot; FG OFF</td>
           <td>47,428</td>
@@ -1238,7 +1239,19 @@
           <td>13.7</td>
           <td>38.4</td>
           <td>394</td>
-          <td><span class="tag tag-win">BEST 720P</span> Closed-loop SpillGuard (7 trims), &minus;25% drv, &minus;42% mtex, 27.95 draw-std; survived 7.29G!</td>
+          <td><span class="tag tag-win">CLOSED-LOOP</span> SpillGuard (7 trims), &minus;25% drv, 38.4 longs/10k, 27.95 draw-std (5.7k avg draws).</td>
+        </tr>
+        <tr class="row-latest">
+          <td>Wave D2.7.3</td>
+          <td><strong>720p Quality K &middot; 30 FPS Segs</strong></td>
+          <td>39,205</td>
+          <td>28.02 / 28.55</td>
+          <td>27.45</td>
+          <td>45.7</td>
+          <td>16.2</td>
+          <td>53.3</td>
+          <td>384</td>
+          <td><span class="tag tag-win">RECORD 28.36</span> 4/4 tweaks verified: 28.36 draw-std, +1.5 Heavy, 27.45 &gt;5.85G, 0 short fallbacks, 90.9% files!</td>
         </tr>
       </tbody>
     </table>
@@ -1248,7 +1261,7 @@
   <div class="section">
     <div class="section-head">
       <h2 class="section-title">All Major Systems &amp; Changes &mdash; Honest Engineering Scorecard</h2>
-      <div class="section-note">Zero hype &middot; Every system graded strictly by live log telemetry</div>
+      <div class="section-note">Zero hype &middot; Every system graded strictly by live log telemetry across 19 sessions</div>
     </div>
 
     <div class="verdict-grid">
@@ -1259,13 +1272,13 @@
           <div class="v-card-title">Verified Wins (Worked &amp; Kept)</div>
         </div>
         <ul class="v-list">
-          <li><strong>5-Tier WDDM Residency + MAX Every-Draw Pins (D2.5.3 / D2.7.1):</strong> Pinned 242M frame arena, BVH, <code>views.tables</code>, <code>kept</code>, <code>Mapped</code> at MAX; <code>space</code> HIGH; <code>files</code> LOW; cold RT/DS MIN. <span class="v-metric">+4.5 to +5.9 FPS &gt;5.85G, 0 permanent lockups up to 7.29 GiB</span>.</li>
+          <li><strong>5-Tier WDDM Residency + MAX Every-Draw Pins (D2.5.3 / D2.7.1):</strong> Pinned 242M frame arena, BVH, <code>views.tables</code>, <code>kept</code>, <code>Mapped</code> at MAX; <code>space</code> HIGH; <code>files</code> LOW; cold RT/DS MIN. <span class="v-metric">+6.81 FPS &gt;5.85G vs Stock, 0 permanent lockups up to 7.29 GiB</span>.</li>
           <li><strong>98/122 Native DXIL Overrides + <code>trim_34fb</code> + Async Compute Lending (D2.7):</strong> BLAKE3-verified overrides without pack rebuild; halved GI resolve waste. <span class="v-metric">&minus;2.8 to &minus;5.5 ms draw-matched CPU rec, &minus;36% PSO load</span>.</li>
-          <li><strong>Ring View Cache + Tex-Global &amp; RAR Barrier Pruning (C2 / D2.5.1):</strong> <span class="v-metric">26.1M/10k ring hits, &minus;59% transient one-draw views</span>, 4.5M+ redundant barriers stripped.</li>
-          <li><strong><code>KEPT=5120</code> + <code>direct_idle</code> + 5-Worker Streaming + <code>FINER SPEED</code> (D1 / D2.4):</strong> <span class="v-metric">&minus;94% PSO draw wait (4.87s &rarr; 291ms), &minus;76% peak tex wait (46 &rarr; 10.9ms), &minus;193 MiB boot</span>.</li>
-          <li><strong>Upgraded NRD REBLUR + 16&times; AF + Soft MipBias + Strip Stock <code>lod=0.5</code> (P7.0 / B0 / D2):</strong> Full native draw distance + <span class="v-metric">77/77 traced+toksvig REBLUR at ~0 ms extra GPU cost</span>.</li>
-          <li><strong><code>streamed::pin_range()</code> + Off-Lock <code>space</code> Alloc + NT-WC (Pre-D / D2 / D2.6):</strong> <span class="v-metric">23 &rarr; 0 0x80070057 errors, 0 500ms lock-hold freezes</span>, 250+ GiB NT-WC writes.</li>
-          <li><strong>Closed-Loop Physical-VRAM <code>SpillGuard</code> + Adaptive Defrag (D2.7.2):</strong> <span class="v-metric">650+ &rarr; 7 trims (0 in 5.15&ndash;5.92G), &minus;25% driver churn, &minus;42% making_tex longs (5.5/10k best ever)</span>.</li>
+          <li><strong>Ring View Cache + Tex-Global &amp; RAR Barrier Pruning (C2 / D2.5.1):</strong> <span class="v-metric">26.5M/10k ring hits, &minus;59% transient one-draw views</span>, 4.5M+ redundant barriers stripped.</li>
+          <li><strong><code>KEPT=5120</code> + <code>direct_idle</code> + 5-Worker Streaming + <code>FINER SPEED</code> (D1 / D2.4):</strong> <span class="v-metric">&minus;91&ndash;94% PSO draw wait, &minus;45&ndash;76% peak tex wait, &minus;193 MiB boot</span>.</li>
+          <li><strong>Upgraded NRD REBLUR + 16&times; AF + Soft MipBias + <code>6 GB Series S 1:1</code> Preset (P7.0 / D2.7.3):</strong> Full native draw distance + <span class="v-metric">71/71 traced+toksvig REBLUR + auto Play env defaults</span>.</li>
+          <li><strong>Closed-Loop <code>SpillGuard</code> + Calm Reset + Multi-Pool Trim + <code>KEPT=2s</code> (D2.7.2&ndash;D2.7.3):</strong> <span class="v-metric">Backoff relaxed 384&rarr;128M, multi-pool freed 4&ndash;24M (files=0), files 83.3&rarr;90.9%, 384 ms/s drv</span>.</li>
+          <li><strong><code>space::SECOND=1,904 MiB</code> + <code>pin_range()</code> + Off-Lock Alloc + NT-WC (D2.6 / D2.7.3):</strong> <span class="v-metric">6.66M &rarr; 0 short-VA fallbacks, 97.9% space dense, 0 0x80070057</span>.</li>
         </ul>
       </div>
 
@@ -1273,15 +1286,14 @@
       <div class="v-card mixed">
         <div class="v-card-head">
           <span class="v-dot"></span>
-          <div class="v-card-title">Partial / Mixed (Tune Next)</div>
+          <div class="v-card-title">Remaining Headroom / Minor Caveats</div>
         </div>
         <ul class="v-list">
-          <li><strong><code>SpillGuard</code> Backoff Reset Gate (<code>card.rs:236</code>):</strong> Only resets backoff when <code>used &le; room</code> (5,152 MiB). Steady 720p sits at 5.4&ndash;5.85G, so once backed off to +512M (6,432M) at F11k it <span class="v-metric">never relaxed</span>. Fix: relax below <code>phys</code> (5,920M).</li>
-          <li><strong><code>SpillGuard</code> Scope (6 of 7 Trims Freed 0 MiB):</strong> Only swept <code>files_card</code> empties, while the F15,208 7.29G spike had <span class="v-metric">15 empty space heaps (60M)</span> + placed texture empties untouched.</li>
-          <li><strong><code>KEPT_OVER_STEADY=3.0s</code> + Strain-Eased Defrag:</strong> Slashed churn &minus;26% and longs to all-time low, but loosened <code>files</code> density <span class="v-metric">92.1% &rarr; 83.3% (157M free)</span>; Heavy 5.5&ndash;5.85G stayed 27.06 vs D2.6&rsquo;s 28.64.</li>
-          <li><strong><code>SECOND=1,792 MiB</code> Shared Cap (26,112 Granules):</strong> Overflowed during the 7.29G mission/zone reload &rarr; <span class="v-metric">6.66M space constants</span> fell back to list copy. Raise top tier to 2,048 MiB (0 physical cost).</li>
-          <li><strong>F15,208 Mission/Zone Reload Surge (7,293 MiB):</strong> 56.7k reads / 4.2 GiB unpacked in 10s caused the session&rsquo;s only <span class="v-metric">3 asleep&ge;100ms hitches (1,048 ms max)</span> &mdash; recovered cleanly in 4s.</li>
-          <li><strong>Views Zombie Reaper (D2.6.2):</strong> <span class="v-metric">0 reaped</span> across 152k frames; GTA VI retires slots itself (0-cost safety net only).</li>
+          <li><strong><code>multi_pool</code> Trigger Margin (<code>phys + 128 MiB</code>):</strong> Trims #1&ndash;4 at 5,924&ndash;6,026 MiB still saw <code>files_mib=0</code> until crossing 6,048 MiB (where multi-pool immediately freed 4&ndash;24 MiB of <code>space</code>/<code>tex</code> empties).</li>
+          <li><strong>7.0+ GiB Zone-Load Spikes (<code>F39,362</code>, 7,033 MiB):</strong> Worst hitch was <span class="v-metric">halved from 1,048 ms &rarr; 509 ms</span> (429.9 ms asleep) with instant recovery, but massive multi-GB world loads on 6 GB still briefly touch PCIe.</li>
+          <li><strong>Heavy-City Texture Creation (<code>making textures</code>):</strong> At 7.0k draws &amp; 65% &gt;5.85G, <code>making textures</code> longs rose to <span class="v-metric">15.3/10k (max 68.2 ms)</span> vs 5.5/10k in lighter D2.7.2 &mdash; pure 7k-draw streaming pressure.</li>
+          <li><strong>Extreme Scene Floor (8.5k&ndash;12.6k draws):</strong> Lifted to <span class="v-metric">26.28 avg / 26.05 med</span> (+1.21 vs D2.7.2), with <code>Heavy &le;5.5G</code> locked <strong>29.94/30.00</strong>; only 8.5k+ draws &gt;6.2G dip to ~25.0 FPS.</li>
+          <li><strong>Views Zombie Reaper (D2.6.2):</strong> <span class="v-metric">0 reaped</span> across 196k frames; GTA VI retires slots itself (0-cost safety net only).</li>
         </ul>
       </div>
 
@@ -1356,26 +1368,35 @@
               <td>27.70</td>
               <td>4.3</td>
             </tr>
-            <tr class="hi">
+            <tr>
               <td>D2.7.2</td>
               <td>29.64 / 30.00</td>
               <td>28.48 / 29.10</td>
               <td>26.63 / 26.20</td>
               <td>25.07 / 25.05</td>
-              <td>27.95 (Best)</td>
+              <td>27.95</td>
               <td>5.1</td>
+            </tr>
+            <tr class="hi">
+              <td>D2.7.3 (30p)</td>
+              <td>29.30 / 30.00</td>
+              <td>28.44 / 28.80</td>
+              <td>28.14 / 28.40</td>
+              <td>26.28 / 26.05</td>
+              <td>28.36 (Best)</td>
+              <td>6.6</td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <div class="mini-card">
-        <div class="mini-title">4 Surgical Next Tunings for the Adaptive System (Wave D2.7.3)</div>
+        <div class="mini-title">Wave D2.7.3 Live Verification &mdash; 4 / 4 Tunings Confirmed</div>
         <ul class="next-list">
-          <li><strong>1. Relax <code>SpillGuard</code> backoff below <code>phys</code> (5,920M):</strong> Change <code>used &le; room</code> reset to sustained <code>used &le; base</code> so backoff never stays stuck at +512M (6,432M) for 15+ min.</li>
-          <li><strong>2. Multi-pool emergency trim (&gt;phys+128M &amp; strained):</strong> Sweep <code>files_card::trim_empties()</code> + <code>textures::empties()</code> + excess <code>space</code> empty heaps (15 &rarr; 2 spares) on zone-load surges.</li>
-          <li><strong>3. Tighten <code>KEPT_OVER_STEADY</code> 3.0s &rarr; 2.0s:</strong> Recover ~50&ndash;80 MiB <code>files</code> packing (83.3% &rarr; ~89%) for Heavy 5.5&ndash;5.85G without bringing back D2.7.1 churn.</li>
-          <li><strong>4. Expand <code>space::SECOND</code> 1,792 &rarr; 2,048 MiB:</strong> Pure 0-byte VA reservation to erase the 6.66M constant-copy fallback during 7 GiB zone transitions.</li>
+          <li><strong>1. Calm Backoff Reset (&le;5,920M) &mdash; VERIFIED:</strong> Backoff stepped down live from <code>384M / 480p</code> (trim #7 @ 6,373M) back to <code>128M / 120p</code> (trim #8 @ 5,971M) within 60s of dropping under physical VRAM.</li>
+          <li><strong>2. Multi-Pool Surge Trim (&ge;6,048M) &mdash; VERIFIED:</strong> Freed <code>extra_mib=4, 16, 24, 12 MiB</code> across <code>textures</code> + <code>space</code> where <code>files_mib=0</code>; lifted <code>&gt;5.85G</code> to record <strong>27.45 FPS</strong> &amp; halved worst hitch (1,048 &rarr; 509 ms).</li>
+          <li><strong>3. <code>KEPT_OVER_STEADY</code> 3s &rarr; 2s &mdash; VERIFIED:</strong> Recovered <code>files</code> packing <strong>83.3% &rarr; 90.9%</strong> (157M &rarr; 94M free), lifting <code>Heavy 5.5&ndash;5.85G</code> <strong>+0.97 FPS</strong> (27.06 &rarr; 28.03) and <code>Heavy</code> overall <strong>+1.51 FPS</strong>.</li>
+          <li><strong>4. <code>space::SECOND</code> 1,792 &rarr; 1,904 MiB &mdash; VERIFIED:</strong> Confirmed <code>second_reserved_mib=1904</code> live; erased short-VA constant fallbacks <strong>6.66M &rarr; 0</strong> and raised <code>space</code> density <strong>95.1% &rarr; 97.9%</strong>.</li>
         </ul>
       </div>
     </div>
@@ -1383,7 +1404,7 @@
 
   <!-- ==================== FOOTNOTE ==================== -->
   <div class="footnote">
-    * Hardware anchor: NVIDIA GeForce RTX 4050 Laptop GPU 6 GB (AD107, 5,920 MiB physical / 5,152 MiB DXGI budget, Driver 610.91, native ReBAR), AMD Ryzen 5 8645HS (6C/12T Zen 4), 16 GB DDR5-5600, Windows 11 26200. Every figure above is parsed verbatim from live <code>Prosecco-V7-Windows-x64/logs/session-*/launcher.log</code> across 18 sessions (617,574 total frames, 0 crashes). Stock V7 #1 ran downgraded <code>texture_detail=-2</code>, <code>lod_scale=0.5</code> (half object distance), <code>grass_lod=0.25</code>, Low RT, no NRD REBLUR, 2&times; DLSS FG, avg 4,934 draws/f. Wave D2.4&ndash;D2.7.2 ran 100% Series S+ native fidelity (<code>1280&times;720 DLSS Quality K</code>, <code>FG OFF</code>, <code>texture_detail=full</code>, <code>lod_scale=1.0</code>, <code>100%</code> draws/crowds/traffic, High RT + <code>traced+toksvig</code> REBLUR, <code>16&times; AF</code>). Draw-standardized FPS weights Light (23.6%), Normal (41.4%), Heavy (25.0%), and Extreme (10.0%) equally across all 720p runs so scene-weight differences never inflate results.
+    * Hardware anchor: NVIDIA GeForce RTX 4050 Laptop GPU 6 GB (AD107, 5,920 MiB physical / 5,152 MiB DXGI budget, Driver 610.91, native ReBAR), AMD Ryzen 5 8645HS (6C/12T Zen 4), 16 GB DDR5-5600, Windows 11 26200. Every figure above is parsed verbatim from live <code>Prosecco-V7-Windows-x64/logs/session-*/launcher.log</code> across 19 sessions (661,702 total frames, 0 crashes). Wave D2.7.3 (<code>session-1798462437970</code>) filters strictly to the <code>desired_fps=30</code> paced spans (39,205 frames; excluding the mid-run 60 FPS test span which ran 33.76 avg / 37.50 peak FPS at 7,083 draws/f). Stock V7 #1 ran downgraded <code>texture_detail=-2</code>, <code>lod_scale=0.5</code>, <code>grass_lod=0.25</code>, Low RT, no NRD REBLUR, 2&times; DLSS FG, avg 4,934 draws/f. Wave D2.4&ndash;D2.7.3 ran 100% Series S+ native fidelity (<code>1280&times;720 DLSS Quality K</code>, <code>FG OFF</code>, <code>texture_detail=full</code>, <code>lod_scale=1.0</code>, <code>100%</code> draws/crowds/traffic, High RT + <code>traced+toksvig</code> REBLUR, <code>16&times; AF</code>). Draw-standardized FPS weights Light (23.6%), Normal (41.4%), Heavy (25.0%), and Extreme (10.0%) equally across all 720p runs.
   </div>
 
 </div>

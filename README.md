@@ -1,10 +1,10 @@
 <div align="center">
 
-# Prosecco-Gated — Wave D2.7.3 (Prosecco V7 Native `7.0.18`)
+# Prosecco-Gated — Wave D2.7.4 (Prosecco V7 Native `7.0.18`)
 
 **100% Series S+ native fidelity on 6 GB VRAM (RTX 4050 Laptop verified) — Zero visual downgrades, Zero-Trust 8-Gate audited, 661,702 live gameplay frames, 0 crashes.**
 
-[![Version](https://img.shields.io/badge/Prosecco%20V7-7.0.18%20%C2%B7%20Wave%20D2.7.3-43844c?style=for-the-badge)](https://github.com/SanGraphic/Prosecco-Gated/releases)
+[![Version](https://img.shields.io/badge/Prosecco%20V7-7.0.18%20%C2%B7%20Wave%20D2.7.4-43844c?style=for-the-badge)](https://github.com/SanGraphic/Prosecco-Gated/releases)
 [![Frames Audited](https://img.shields.io/badge/Frames%20Audited-661%2C702%20%C2%B7%200%20Crashes-2e6b38?style=for-the-badge)](#full-honest-benchmark-report)
 [![Preset](https://img.shields.io/badge/Default%20Preset-6%20GB%20Series%20S%201%3A1-242220?style=for-the-badge)](#default-6-gb-series-s-11-preset-plug--play)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
@@ -24,9 +24,9 @@
 
 ## Quick Start (Plug & Play Release)
 
-1. Download **`Prosecco-Gated-V7-Windows-x64.zip`** from [**GitHub Releases**](https://github.com/SanGraphic/Prosecco-Gated/releases) and extract it into a new writable folder. *(Standalone `Prosecco-Launcher.exe`, `prosecco.exe`, the clean source archive `Prosecco-Gated-V7-Wave-D2.7.3-source.zip`, and `SHA256SUMS.txt` are also attached to each release.)*
+1. Download **`Prosecco-Gated-V7-Windows-x64.zip`** from [**GitHub Releases**](https://github.com/SanGraphic/Prosecco-Gated/releases) and extract it into a new writable folder. *(Standalone `Prosecco-Launcher.exe`, `prosecco.exe`, the clean source archive `Prosecco-Gated-V7-Wave-D2.7.4-source.zip`, and `SHA256SUMS.txt` are also attached to each release.)*
 2. Run **`Prosecco-Launcher.exe`** and point it to your own compatible Xbox Series S game copy (`1.0.2.1`).
-3. On first run (or under **Graphics preset**), select **`6 GB Series S 1:1`** — the default 6 GB preset is already pre-configured with our exact verified settings, **`native/Prosecco-Reblur.dll`** (NVIDIA NRD v4.18.0 specular denoiser) pre-bundled inside the Windows release ZIP, and all Wave D2.7.3 engine + launcher defaults active automatically (no `.bat` file needed).
+3. On first run (or under **Graphics preset**), select **`6 GB Series S 1:1`** — the default 6 GB preset is already pre-configured with our exact verified settings, **`native/Prosecco-Reblur.dll`** (NVIDIA NRD v4.18.0 specular denoiser) pre-bundled inside the Windows release ZIP, and all Wave D2.7.4 engine + launcher defaults active automatically (no `.bat` file needed).
 4. Click **Prepare shaders** (or **Play** directly). Press **F9** for live FPS/VRAM telemetry and **F10** for live settings.
 
 > [!NOTE]
@@ -84,8 +84,14 @@ Stock Prosecco V7's 6 GB preset downgraded `draw_scale` to `50%` (and previously
   <img src="docs/assets/03-system-scorecard.png" alt="Honest Engineering Scorecard — Verified Wins, Partial Systems Tuned in Wave D2.7.3, and Backfired Experiments Reverted" width="100%" />
 </div>
 
-### Core Architecture Changes Included in Wave D2.7.3
+### Core Architecture Changes Included in Wave D2.7.4
 
+0. **Wave D2.7.4 — All 5 Remaining-Headroom Caveats Closed (`card.rs`, `files_card.rs`, `space.rs`, `textures.rs`, `views.rs`, Build `803365513251-20261228140137`):**
+   - **Zero-Margin `multi_pool` `SpillGuard` + `8 MiB` Relief Credit (`card.rs`):** Removed the `+128 MiB` delay when strained above physical VRAM (`5,920 MiB`), cascaded into `space`/`TexPool` whenever `files_mib == 0`, and lowered `MIN_EFFECTIVE_BYTES` (`32 → 8 MiB`) so `16–24 MiB` multi-pool trims relax backoff instead of escalating to `24 s / +384 MiB`.
+   - **Heavy-City Streaming & Surge Hitch Closure (`files_card.rs`):** Fixed `Worker::turn()` grave-recycling order so `Self::collect(card)` returns freed stretches *before* `fill()` allocates; blocked on-card defrag from calling `CreateHeap` (`make_existing()`); added **`16 MiB` over-budget heap granularity (`HEAP_BIG_OVER`)**; offloaded empty `ID3D12Heap` & staging `Chunk` WDDM drops onto bounded **`pc-files-drop`** (`LARP_PC_FILES_ASYNC_DROP=0` kill-switch).
+   - **`space` Gone-Heap Recycling & Non-Oscillating Tiered Low-Watermarks (`space.rs`):** Both `Space::round()` and `ensure_tiles_for()` (`buffers` hot path) recycle fence-retired local-VRAM `gone` heaps in-place (`~100 ns`, `0` WDDM calls) before `CreateHeap`; aligned low-watermarks cleanly across tiers (`16 MiB` steady `short` = `SPARE_SHORT = 4` to curb `at_once` stalls, stepping to `8 MiB` over physical and `4 MiB` severe in exact lockstep with `SpillGuard`).
+   - **Over-Physical Extreme-Scene VRAM Relief (`textures.rs`):** Tightened cold RT/DS `HIGH → MINIMUM` demotion to `300 f` (`10 s`) *only* when `used > physical_vram` (preserving `600 f` steady state and `2×` repromote immunity), and offloaded `TexPool::trim_empties()` / `tidy(false)` heap COM drops onto `pc-texture-drop`.
+   - **Zero-Lock `Views` Zombie Reaper Watch (`textures.rs`, `views.rs`):** Gated the 30-frame 64-shard `reap_retired_ours` scan behind an atomic `retained_after_retire` epoch (`~1 ns`, `0` shard locks in normal play) with CAS clear once matured zombies drain.
 1. **5-Tier WDDM Residency Hierarchy (`space.rs`, `views.rs`, `textures.rs`, `files_card.rs`, `card.rs`):**
    - `MAXIMUM`: 242 MiB frame arena, BVH, every-draw structural buffers (`views.tables`, `shifts`, `strides`, `kept`, `back_near`, `Mapped::new`).
    - `HIGH`: Active `space` dealt heaps (default; opt-in `LARP_SPACE_DEALT_NORMAL=1`), active RT/DS.
@@ -109,16 +115,17 @@ Stock Prosecco V7's 6 GB preset downgraded `draw_scale` to `50%` (and previously
   <img src="docs/assets/04-draw-band-and-d273.png" alt="Pure 720p DLSS Quality K FG-OFF Draw-Standardized Matrix and 4 Wave D2.7.3 Surgical Adaptive Tunings" width="100%" />
 </div>
 
-### Live RTX 4050 GPU `TEQUILA_D3D_DEBUG=1` Verification Receipts (Wave D2.7.3)
+### Live RTX 4050 GPU `TEQUILA_D3D_DEBUG=1` Verification Receipts (Wave D2.7.4)
 
-All 4 Wave D2.7.3 surgical tweaks passed live hardware D3D12 Debug Layer tests with **`0` complaints**:
-- `render::card::tests`: **9/9 PASS** (including calm backoff relaxation below `phys` + `multi_pool` surge trigger)
-- `render::files_card::tests`: **15/15 PASS** (`KEPT_OVER_STEADY = 2s`)
-- `render::textures::tests`: **10/10 PASS** (`wave_d273_texpool_trim_empties_respects_age_and_spare`)
-- `render::space::tests`: **29/29 PASS** (`wave_d273_trim_empties_respects_age_and_spare_and_second_fits_under_short` — confirmed Windows `VirtualAlloc2` granted full `1,904 MiB` = `1,996,488,704 B` below `SHORT = 0x7fff_0000`)
+All 5 Wave D2.7.4 fixes and Wave D2.7.3 tunings passed live hardware D3D12 Debug Layer tests with **`0` complaints (`129/129` test executions PASS)**:
+- `render::card::tests`: **9/9 PASS** (zero-margin strained `multi_pool` at `phys + 30 MiB`, `16 MiB >= 8 MiB` relief credit without false backoff, calm backoff reset)
+- `render::files_card::tests`: **16/16 PASS** (`wave_d274_over_budget_16mib_heaps_defrag_no_grow_and_async_drops`, `what_the_card_has_no_room_for_lies_beside_it`, `what_is_left_in_many_heaps_moves_into_few`)
+- `render::textures::tests`: **11/11 PASS** (`wave_d274_over_phys_cold_rtds_async_pool_drop_and_retained_watch`, `wave_d273_texpool_trim_empties_respects_age_and_spare`)
+- `render::space::tests`: **30/30 PASS** (`wave_d274_recycles_gone_heaps_and_aligns_low_watermarks` + `1,904 MiB` low-VA `SECOND` live-granted below `SHORT = 0x7fff_0000`)
+- `render::views::tests`: **15/15 PASS** (`wave_d274_zombie_reaper_zero_lock_fast_path_and_frame_triggered_reap` + `wave_d26_zombie_reaper_frees_retired_ours_safely`)
 - `render::frames::tests`: **8/8 PASS** · `render::hooks::the_engines_calls`: **1/1 PASS**
-- Kill-switch parity (`LARP_PC_SPILL_TRIM=0` + `LARP_PC_ADAPTIVE_PACE=0` + `LARP_PC_CARD_POLL_CACHE=0`): **100% PASS**
-- Launcher frontend (`node --test` + `tsc --noEmit` + `vite build`) & Rust (`cargo test --locked --offline`): **100% PASS**
+- Kill-switch parity (`LARP_PC_SPILL_TRIM=0`, `LARP_PC_ADAPTIVE_PACE=0`, `LARP_PC_FILES_ASYNC_DROP=0`, `LARP_PC_TEX_ASYNC_DROP=0`, `LARP_COLD_RTDS_DEMOTE=0`, `LARP_REAP_ZOMBIE_VIEWS=0`): **39/39 PASS**
+- Launcher frontend (`node --test` + `tsc --noEmit` + `vite build`) & Rust (`cargo test --locked --offline`): **509/509 PASS**
 
 ---
 
@@ -143,15 +150,16 @@ View the complete interactive HTML report at **[`docs/prosecco_v7_honest_benchma
 
 ## Safe Runtime Kill-Switches
 
-Every single system introduced across Waves A → D2.7.3 can be toggled off independently via environment variables for instant A/B testing or bisection:
+Every single system introduced across Waves A → D2.7.4 can be toggled off independently via environment variables for instant A/B testing or bisection:
 
 <details>
 <summary><strong>Click to expand complete kill-switch table</strong></summary>
 
 | Wave | Environment Variable | Default | Effect When Overridden |
 | :--- | :--- | :--- | :--- |
-| **D2.7.2 / D2.7.3** | `LARP_PC_SPILL_TRIM=0` | `1` | Disables closed-loop physical-VRAM `SpillGuard` + multi-pool surge trimming |
-| **D2.7.2 / D2.7.3** | `LARP_PC_ADAPTIVE_PACE=0` | `1` | Disables frame-time EMA strain detection & strain-eased defrag throttling |
+| **D2.7.4** | `LARP_PC_FILES_ASYNC_DROP=0` | `1` | Reverts `pc-files-drop` async empty-heap & staging-chunk COM drops to inline drop |
+| **D2.7.2 / D2.7.3 / D2.7.4** | `LARP_PC_SPILL_TRIM=0` | `1` | Disables closed-loop physical-VRAM `SpillGuard` + multi-pool surge trimming |
+| **D2.7.2 / D2.7.3 / D2.7.4** | `LARP_PC_ADAPTIVE_PACE=0` | `1` | Disables frame-time EMA strain detection, strain-eased defrag & `16 MiB` over-budget file heaps |
 | **D2.7.1** | `LARP_SPACE_DEALT_NORMAL=1` | `0` (`HIGH`) | Opt-in demotion of active `space` dealt heaps from `HIGH` to `NORMAL` |
 | **D2.7** | `LARP_SPACE_HEAP_MB=1` | `4` MiB | Opt-in A/B test of 1 MiB `space` dealt heap granularity |
 | **D2.7** | `LARP_PC_TEX_ASYNC_DROP=0` / `LARP_PC_PSO_ASYNC_DROP=0` | `1` | Reverts async texture / PSO COM object drop workers to inline drop |

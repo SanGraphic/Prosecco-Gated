@@ -1513,22 +1513,32 @@ impl Views {
     /// Reaped entries move into `self.old` for `FRAMES` additional frames before their final `Arc<Tex>` drops,
     /// freeing dead RT/DS/texture VRAM with zero GPU stall and zero UAF risk.
     pub(crate) fn reap_retired_ours(&self, min_frames: u64) -> (u64, u64) {
+        self.reap_retired_ours_inner(min_frames, None)
+    }
+
+    fn reap_retired_ours_inner(&self, min_frames: u64, clear_epoch: Option<u64>) -> (u64, u64) {
         if !reap_zombie_views_on() {
             return (0, 0);
         }
         let tex_frame = self.textures.current_frame();
         let mut candidates: Vec<(u32, u32, u64)> = Vec::new();
+        let mut has_unready_retired = false;
         for shard in &self.keeps {
             let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
             for (&slot, keep) in guard.iter() {
-                if let Keep::Ours(t) = keep
-                    && t.is_retired_for(tex_frame, min_frames)
-                {
-                    candidates.push((slot, t.id, t.total_bytes()));
+                if let Keep::Ours(t) = keep {
+                    if t.is_retired_for(tex_frame, min_frames) {
+                        candidates.push((slot, t.id, t.total_bytes()));
+                    } else if t.is_retired_for(tex_frame, 0) {
+                        has_unready_retired = true;
+                    }
                 }
             }
         }
         if candidates.is_empty() {
+            if !has_unready_retired && let Some(epoch) = clear_epoch {
+                self.textures.clear_retained_retired_if(epoch);
+            }
             return (0, 0);
         }
         let mut reaped_slots = 0u64;
@@ -1562,6 +1572,9 @@ impl Views {
             self.counts.reaped_slots.fetch_add(reaped_slots, Relaxed);
             self.counts.reaped_textures.fetch_add(seen_ids.len() as u64, Relaxed);
             self.counts.reaped_bytes.fetch_add(reaped_bytes, Relaxed);
+        }
+        if !has_unready_retired && let Some(epoch) = clear_epoch {
+            self.textures.clear_retained_retired_if(epoch);
         }
         (reaped_slots, reaped_bytes)
     }
@@ -2366,7 +2379,12 @@ impl Views {
         // (Released outside the lock: the last holder of a texture frees it.)
         drop(done);
         if reap_zombie_views_on() && now.is_multiple_of(ZOMBIE_REAP_PERIOD) {
-            self.reap_retired_ours(ZOMBIE_REAP_FRAMES);
+            // Wave D2.7.4: single atomic load (~1 ns, 0 shard locks) when no retired texture survived `FRAMES`
+            // externally pinned; sweeps and CAS-clears only once all young retired refs have matured and reaped.
+            let epoch = self.textures.retained_retired_epoch();
+            if epoch != 0 {
+                self.reap_retired_ours_inner(ZOMBIE_REAP_FRAMES, Some(epoch));
+            }
         }
         self.files.frame();
     }
@@ -3527,6 +3545,64 @@ mod tests {
         } else {
             assert_eq!((reaped_slots, reaped_bytes), (0, 0));
             assert_eq!(zweak.strong_count(), 2, "LARP_REAP_ZOMBIE_VIEWS=0 must disable zombie reaping");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Wave D2.7.4: Verifies `Views::frame()` keeps `retained_retired_epoch() == 0` when no view pins a retired
+    /// texture (zero shard locks!), retains the watch while a pinned zombie is younger than `ZOMBIE_REAP_FRAMES`,
+    /// reaps it automatically via `Views::frame()` once matured, and CAS-clears back to `0` afterward.
+    #[test]
+    fn wave_d274_zombie_reaper_zero_lock_fast_path_and_frame_triggered_reap() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures.clone(), tables, Files::new(&gpu.device).expect("books")).expect("views");
+        let shape = [3, 0, 0, 0, 128, 0, 128, 1 | (1 << 16), 28, 1, 0, 0, 1, 0];
+
+        // 1. Clean texture retirement (never pinned in a view): epoch stays 0 across full `ZOMBIE_REAP_PERIOD`.
+        let clean = textures.of(0x8800, &shape).expect("clean");
+        drop(clean);
+        textures.let_go(0x8800, 0);
+        for _ in 0..ZOMBIE_REAP_PERIOD {
+            textures.frame();
+            v.frame();
+        }
+        assert_eq!(textures.retained_retired_epoch(), 0, "cleanly released texture must keep zero-lock fast path");
+
+        // 2. Pinned zombie texture: `Textures::frame()` bumps epoch after `FRAMES`; an early `Views::frame()` tick
+        // before `ZOMBIE_REAP_FRAMES` must NOT prematurely clear the epoch; once matured, `Views::frame()` reaps it
+        // and clears `retained_retired_epoch` back to 0!
+        let zombie = textures.of(0x8801, &shape).expect("zombie");
+        let zweak = Arc::downgrade(&zombie);
+        drop(zombie);
+        v.own(108, 0x8801, &shape, None, false);
+        textures.let_go(0x8801, 0);
+        for _ in 0..(FRAMES + 2) {
+            textures.frame();
+        }
+        assert!(textures.retained_retired_epoch() > 0, "pinned retired texture must arm zombie watch");
+        // Advance to next `ZOMBIE_REAP_PERIOD` tick while zombie age is still < `ZOMBIE_REAP_FRAMES` (age ~8 < 24).
+        for _ in 0..ZOMBIE_REAP_PERIOD {
+            v.frame();
+        }
+        assert!(textures.retained_retired_epoch() > 0, "young retired zombie must keep watch armed until mature");
+        // Mature past `ZOMBIE_REAP_FRAMES` and trigger `Views::frame()` tick.
+        for _ in 0..ZOMBIE_REAP_FRAMES {
+            textures.frame();
+        }
+        for _ in 0..ZOMBIE_REAP_PERIOD {
+            v.frame();
+        }
+        if reap_zombie_views_on() {
+            assert_eq!(v.counts.reaped_slots.load(Relaxed), 1, "Views::frame() must automatically reap matured zombie");
+            assert_eq!(textures.retained_retired_epoch(), 0, "watch must CAS-clear back to 0 once all zombies are gone");
+            assert_eq!(zweak.strong_count(), 1, "reaped zombie must wait FRAMES frames in Views::old");
+            for _ in 0..FRAMES {
+                v.frame();
+            }
+            assert_eq!(zweak.strong_count(), 0, "reaped zombie must drain out of Views::old after FRAMES frames");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

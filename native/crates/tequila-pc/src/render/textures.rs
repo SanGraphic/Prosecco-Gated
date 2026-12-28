@@ -104,15 +104,21 @@ const POOL_SMALL_MAX: u64 = 256 << 10;
 const POOL_MED_MAX: u64 = 16 << 20;
 const POOL_STEPS: [u64; 6] = [POOL_SMALL_STEP, POOL_STEP, POOL_STEP, POOL_SMALL_STEP, POOL_STEP, POOL_STEP];
 const POOL_HEAP_BYTES: [u64; 6] = [4 << 20, 4 << 20, 32 << 20, 4 << 20, 4 << 20, 32 << 20];
-/// Cold RT/DS residency demotion thresholds (Wave D2.6.3 / D2.7.0): standalone committed RT/DS textures >= 1 MiB
-/// untouched for >= 600 frames (20 s, e.g. closed 4K pause-map / cutscene / photo targets) demote `HIGH -> MINIMUM`
-/// strictly when over DXGI budget (`over_budget_bytes() > 0`) and atomically promote back to `HIGH` on first reuse
-/// (`Textures::touch`). Hysteresis (`COLD_RTDS_MAX_REPROMOTES = 2`) makes periodically-touched RTs permanently immune
-/// after 2 round-trips, ending the 97.5% demote/promote ping-pong seen in Wave D2.6.
+/// Cold RT/DS residency demotion thresholds (Wave D2.6.3 / D2.7.0 / D2.7.4): standalone committed RT/DS textures
+/// >= 1 MiB untouched for >= 600 frames (20 s in `room..phys`) or >= 300 frames (10 s when `used > physical_vram`)
+/// demote `HIGH -> MINIMUM` strictly when over DXGI budget (`over_budget_bytes() > 0`) and atomically promote back
+/// to `HIGH` on first reuse (`Textures::touch`). Hysteresis (`COLD_RTDS_MAX_REPROMOTES = 2`) makes periodically-touched
+/// RTs permanently immune after 2 round-trips, preventing demote/promote ping-pong.
 const COLD_RTDS_FRAMES: u64 = 600;
+const COLD_RTDS_FRAMES_OVER_PHYS: u64 = 300;
 const COLD_RTDS_MIN_BYTES: u64 = 1 << 20;
 const COLD_RTDS_SWEEP_PERIOD: u64 = 60;
 const COLD_RTDS_MAX_REPROMOTES: u8 = 2;
+
+#[inline]
+fn cold_rtds_idle_frames(phys_overflow_bytes: u64) -> u64 {
+    if phys_overflow_bytes > 0 { COLD_RTDS_FRAMES_OVER_PHYS } else { COLD_RTDS_FRAMES }
+}
 
 fn pool_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -347,11 +353,11 @@ impl TexPool {
         drop(gone);
     }
 
-    /// Non-blocking selective empty-heap trim for Wave D2.7.3 multi-pool `SpillGuard`: frees placed texture heaps
-    /// empty for at least `min_age` while keeping up to `keep_spare_per_bucket` warm spare(s) per bucket, dropping
-    /// COM handles outside the lock and returning `(heaps_freed, bytes_freed)`.
-    fn trim_empties(&self, min_age: Duration, keep_spare_per_bucket: usize) -> (u32, u64) {
-        let Ok(mut buckets) = self.buckets.try_lock() else { return (0, 0) };
+    /// Non-blocking selective empty-heap trim for Wave D2.7.3/D2.7.4 multi-pool `SpillGuard`: detaches placed texture
+    /// heaps empty for at least `min_age` while keeping up to `keep_spare_per_bucket` warm spare(s) per bucket,
+    /// returning `(heaps_to_drop, bytes_freed)` so caller can offload COM drops onto `pc-texture-drop`.
+    fn take_trimmed_empties(&self, min_age: Duration, keep_spare_per_bucket: usize) -> (Vec<ID3D12Heap>, u64) {
+        let Ok(mut buckets) = self.buckets.try_lock() else { return (Vec::new(), 0) };
         let mut gone = Vec::new();
         let mut freed_bytes = 0u64;
         for bucket in buckets.iter_mut() {
@@ -366,28 +372,29 @@ impl TexPool {
                     }
                     if let Some(h) = slot.take() {
                         freed_bytes += h.bytes;
-                        gone.push(h);
+                        gone.push(h.heap);
                     }
                 }
             }
         }
-        let freed_count = gone.len() as u32;
-        drop(buckets);
-        drop(gone);
-        (freed_count, freed_bytes)
+        (gone, freed_bytes)
     }
 
     /// Reclaims empty placed texture heaps once `card::is_done_with(e)` elapses (`1.5 s` under `short`, `5 s` healthy),
-    /// avoiding `0 ms` `CreateHeap` ping-pong while still honoring `force = true` for immediate teardown/tests.
-    fn tidy(&self, force: bool) {
+    /// returning detached `ID3D12Heap`s so caller can drop synchronously (`force = true`) or via `pc-texture-drop`.
+    fn take_tidy(&self, force: bool) -> Vec<ID3D12Heap> {
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        let gone: Vec<_> = buckets
+        buckets
             .iter_mut()
             .flatten()
-            .filter_map(|h| h.take_if(|h| h.empty.is_some_and(|e| force || card::is_done_with(e))))
-            .collect();
-        drop(buckets);
-        drop(gone);
+            .filter_map(|h| h.take_if(|h| h.empty.is_some_and(|e| force || card::is_done_with(e))).map(|h| h.heap))
+            .collect()
+    }
+
+    /// Reclaims empty placed texture heaps synchronously (used by tests / teardown).
+    #[cfg(test)]
+    fn tidy(&self, force: bool) {
+        drop(self.take_tidy(force));
     }
 
     fn stats(&self) -> (u64, usize, u64, u64) {
@@ -1183,6 +1190,7 @@ struct Gone {
 /// Tuple field order preserves drop order: `ID3D12Resource` drops before `Option<PlacedLease>`.
 enum DropBatch {
     Resources(Vec<(ID3D12Resource, Option<PlacedLease>, Option<[Option<TwinPlane>; 2]>)>),
+    Heaps(Vec<ID3D12Heap>),
     Drain(SyncSender<()>),
 }
 
@@ -1199,6 +1207,7 @@ impl TextureDrops {
             for batch in receive {
                 match batch {
                     DropBatch::Resources(resources) => drop(resources),
+                    DropBatch::Heaps(heaps) => drop(heaps),
                     DropBatch::Drain(done) => {
                         let _ = done.send(());
                     }
@@ -1214,15 +1223,24 @@ impl TextureDrops {
         }
     }
 
-    fn release(&self, done: Vec<Gone>) {
+    /// Releases completed `Gone` textures asynchronously and returns how many retired `Arc<Tex>` handles remained
+    /// externally retained (`strong_count > 1`) past the `FRAMES` grace window (Wave D2.7.4 zombie-reaper watch).
+    fn release(&self, done: Vec<Gone>) -> u64 {
         // End weak lookups (overlap, RR) on the usual frame. If a view still owns
         // the texture, it keeps the resource, lease, and twins just as before.
+        let mut retained = 0u64;
         let resources: Vec<_> = done
             .into_iter()
-            .filter_map(|g| Arc::into_inner(g.tex).map(|t| (t.resource, t._placed, t.twins.into_inner())))
+            .filter_map(|g| match Arc::into_inner(g.tex) {
+                Some(t) => Some((t.resource, t._placed, t.twins.into_inner())),
+                None => {
+                    retained += 1;
+                    None
+                }
+            })
             .collect();
         if resources.is_empty() {
-            return;
+            return retained;
         }
         // Never wait for queue space or lose a batch. On overload, free it here.
         match self.send.try_send(DropBatch::Resources(resources)) {
@@ -1230,6 +1248,21 @@ impl TextureDrops {
             Err(TrySendError::Full(batch)) => drop(batch),
             Err(TrySendError::Disconnected(batch)) => {
                 tracing::warn!("PC renderer: texture release worker stopped, freeing textures here");
+                drop(batch);
+            }
+        }
+        retained
+    }
+
+    fn release_heaps(&self, heaps: Vec<ID3D12Heap>) {
+        if heaps.is_empty() {
+            return;
+        }
+        match self.send.try_send(DropBatch::Heaps(heaps)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(batch)) => drop(batch),
+            Err(TrySendError::Disconnected(batch)) => {
+                tracing::warn!("PC renderer: texture release worker stopped, freeing heaps here");
                 drop(batch);
             }
         }
@@ -1280,6 +1313,10 @@ pub(crate) struct Textures {
     in_vain: Mutex<Option<u64>>,
     /// Serializes cold RT/DS residency priority demotions (`HIGH -> MINIMUM`) against instant reuse promotions (`MINIMUM -> HIGH`).
     residency_lock: Mutex<()>,
+    /// Monotonic counter bumped whenever a retired `Arc<Tex>` finishes its `FRAMES = 6` grace window with
+    /// `strong_count > 1` (externally pinned), letting `Views::frame()` skip 64-shard zombie scans in `~1 ns`
+    /// when `0` retired textures are retained (Wave D2.7.4).
+    retained_after_retire: AtomicU64,
     frame: AtomicU64,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
@@ -1369,6 +1406,7 @@ impl Textures {
             room: OnceLock::new(),
             in_vain: Mutex::default(),
             residency_lock: Mutex::default(),
+            retained_after_retire: AtomicU64::new(0),
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
             twin_born: Arc::new(OnceLock::new()),
@@ -1391,9 +1429,54 @@ impl Textures {
         let _ = self.left.set(tell);
     }
 
-    /// Non-blocking selective empty placed-heap trim for `card::SpillGuard` during over-physical VRAM surges.
+    /// Non-blocking selective empty placed-heap trim for `card::SpillGuard` during over-physical VRAM surges,
+    /// offloading `ID3D12Heap::Release` to `pc-texture-drop` so `card::look()` never stalls the present thread.
     pub(super) fn trim_empties(&self, min_age: Duration, keep_spare_per_bucket: usize) -> (u32, u64) {
-        self.pool.trim_empties(min_age, keep_spare_per_bucket)
+        let (gone, freed_bytes) = self.pool.take_trimmed_empties(min_age, keep_spare_per_bucket);
+        let freed_count = gone.len() as u32;
+        if let Some(drops) = &self.drops {
+            drops.release_heaps(gone);
+        } else {
+            drop(gone);
+        }
+        (freed_count, freed_bytes)
+    }
+
+    fn release_gone(&self, done: Vec<Gone>, allow_async: bool) {
+        if done.is_empty() {
+            return;
+        }
+        if allow_async && let Some(drops) = &self.drops {
+            let retained = drops.release(done);
+            if retained > 0 {
+                self.retained_after_retire.fetch_add(retained, Release);
+            }
+            return;
+        }
+        let mut retained = 0u64;
+        for g in done {
+            if Arc::strong_count(&g.tex) > 1 {
+                retained += 1;
+            }
+            drop(g);
+        }
+        if retained > 0 {
+            self.retained_after_retire.fetch_add(retained, Release);
+        }
+    }
+
+    /// Non-zero whenever at least one retired `Arc<Tex>` survived past `FRAMES` with an external strong reference.
+    #[inline]
+    pub(crate) fn retained_retired_epoch(&self) -> u64 {
+        self.retained_after_retire.load(Acquire)
+    }
+
+    /// Clears the zombie-watch epoch only if no new retained retirement arrived while `Views` was scanning.
+    #[inline]
+    pub(crate) fn clear_retained_retired_if(&self, expected: u64) {
+        if expected != 0 {
+            let _ = self.retained_after_retire.compare_exchange(expected, 0, AcqRel, Relaxed);
+        }
     }
 
     /// Who makes room before many are made ([`Self::make_room`]). (Once.)
@@ -1963,7 +2046,7 @@ impl Textures {
                     retired.fetch_sub(total_bytes, Relaxed);
                 }
             }
-            drop(expired);
+            self.release_gone(expired, false);
             self.pool.empties();
         }
         self.make_room_at(threshold());
@@ -2180,21 +2263,23 @@ impl Textures {
         }
         self.tell_of_many(bytes);
         // Only ordinary frame retirement is deferred. make_room frees immediately.
-        if !done.is_empty() && let Some(drops) = &self.drops {
-            drops.release(done);
-        } else {
-            drop(done);
-        }
+        self.release_gone(done, true);
         if card::short() || now.is_multiple_of(30) {
-            // Respect `card::is_done_with` (1.5 s under `short`, 5 s healthy) instead of `0 ms` ping-pong eviction.
-            self.pool.tidy(false);
+            // Respect `card::is_done_with` (1.5 s under `short`, 5 s healthy) and offload empty heap COM drops.
+            let gone = self.pool.take_tidy(false);
+            if let Some(drops) = &self.drops {
+                drops.release_heaps(gone);
+            } else {
+                drop(gone);
+            }
         }
         if cold_rtds_demote_on()
             && card::residency_priority_on()
             && now.is_multiple_of(COLD_RTDS_SWEEP_PERIOD)
             && card::over_budget_bytes() > 0
         {
-            self.demote_cold_rtds(now, COLD_RTDS_FRAMES);
+            let min_idle = cold_rtds_idle_frames(card::physical_overflow_bytes());
+            self.demote_cold_rtds(now, min_idle);
         }
     }
 
@@ -2857,6 +2942,72 @@ mod tests {
         let (f2, b2) = all.trim_empties(Duration::from_millis(200), 0);
         assert!(f2 == 1 && b2 > 0, "expected final spare freed, got ({f2}, {b2})");
         assert_eq!(all.pool.stats().1, 0);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    /// Wave D2.7.4: Verifies over-physical cold RT/DS idle threshold (`300 f` over physical vs `600 f` steady),
+    /// `2x` repromote immunity, async `TexPool` heap drop draining, and `retained_retired_epoch()` tracking.
+    #[test]
+    fn wave_d274_over_phys_cold_rtds_async_pool_drop_and_retained_watch() {
+        assert_eq!(cold_rtds_idle_frames(0), COLD_RTDS_FRAMES);
+        assert_eq!(cold_rtds_idle_frames(1 << 20), COLD_RTDS_FRAMES_OVER_PHYS);
+        assert_eq!(COLD_RTDS_FRAMES_OVER_PHYS, 300);
+
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::with_async_drop(&gpu.device, true).unwrap();
+        // 1. Standalone 2 MiB RT target demotes after 300 idle frames when over physical, promotes on touch,
+        // and becomes permanently immune after 2 repromotes.
+        let rt_desc = words(3, 1024, 512, 1, 1, 28, 1, TARGET);
+        let rt = all.of(0x9001, &rt_desc).expect("2 MiB RT");
+        assert!(rt._placed.is_none() && rt.bytes >= COLD_RTDS_MIN_BYTES);
+        let now = 310u64;
+        assert_eq!(all.demote_cold_rtds(now, cold_rtds_idle_frames(0)), 0, "must not demote at 310 f below physical");
+        assert_eq!(all.demote_cold_rtds(now, cold_rtds_idle_frames(16 << 20)), 1, "must demote at 310 f over physical");
+        all.touch(&rt);
+        assert_eq!(rt.repromote_count.load(Relaxed), 1);
+        assert_eq!(all.demote_cold_rtds(now + 400, cold_rtds_idle_frames(16 << 20)), 1);
+        all.touch(&rt);
+        assert_eq!(rt.repromote_count.load(Relaxed), 2);
+        assert_eq!(all.demote_cold_rtds(now + 800, cold_rtds_idle_frames(16 << 20)), 0, "2x repromote immunity must hold");
+        drop(rt);
+
+        // 2. Clean retirement (no external holder) leaves `retained_retired_epoch() == 0`.
+        let small = words(3, 64, 64, 1, 1, 28, 1, TARGET);
+        let _clean = all.of(0x9002, &small).expect("clean tex");
+        drop(_clean);
+        all.let_go(0x9002, 0);
+        for _ in 0..(FRAMES + 1) {
+            all.frame();
+        }
+        assert_eq!(all.retained_retired_epoch(), 0, "cleanly released texture must not wake zombie reaper");
+
+        // 3. Externally pinned retired texture increments `retained_retired_epoch()`.
+        let pinned = all.of(0x9003, &small).expect("pinned tex");
+        all.let_go(0x9003, 0);
+        for _ in 0..(FRAMES + 1) {
+            all.frame();
+        }
+        let epoch = all.retained_retired_epoch();
+        assert!(epoch > 0, "pinned retired texture must bump retained_retired_epoch");
+        all.clear_retained_retired_if(epoch);
+        assert_eq!(all.retained_retired_epoch(), 0);
+        drop(pinned);
+
+        // 4. Async TexPool trim drains cleanly on `drops.drain()` with 0 D3D12-Debug complaints.
+        let uav = Shape::of(&words(3, 256, 256, 1, 1, 28, 1, UNORDERED));
+        let placed = all.make(uav).expect("placed uav");
+        drop(placed);
+        let back = Instant::now() - Duration::from_secs(2);
+        for bucket in all.pool.buckets.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            for h in bucket.iter_mut().flatten() {
+                h.empty = Some(back);
+            }
+        }
+        let (freed, bytes) = all.trim_empties(Duration::from_millis(200), 0);
+        assert!(freed >= 1 && bytes > 0);
+        if let Some(drops) = &all.drops {
+            drops.drain();
+        }
         assert!(gpu.complaints().is_empty());
     }
 }

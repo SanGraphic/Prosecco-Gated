@@ -117,11 +117,16 @@ enum HeapResidency {
 const KEPT: u64 = 300;
 const KEPT_SHORT: u64 = 60;
 /// With fewer free granules than this, heaps are made ahead of need ...
+/// Wave D2.7.4: aligned per VRAM tier with `SPARE`/`SpillGuard` (`16 MiB` steady short = `SPARE_SHORT`,
+/// `8 MiB` over physical = `SpillGuard` normal spare, `4 MiB` severe = `SpillGuard` severe spare) so
+/// `heaps_go()` / `SpillGuard::trim_empties()` never oscillate against `pc-memory` refills while curbing `at_once` stalls.
 const LOW: usize = (32 << 20) / GRANULE as usize;
-const LOW_SHORT: usize = (12 << 20) / GRANULE as usize;
-/// ... and so many heaps with nothing in them stay for good (48 MiB healthy / 12 MiB short, scaled by heap size).
+const LOW_SHORT: usize = (16 << 20) / GRANULE as usize;
+const LOW_OVER_PHYS: usize = (8 << 20) / GRANULE as usize;
+const LOW_SEVERE: usize = (4 << 20) / GRANULE as usize;
+/// ... and so many heaps with nothing in them stay for good (48 MiB healthy / 16 MiB short, scaled by heap size).
 const SPARE: usize = 12;
-const SPARE_SHORT: usize = 3;
+const SPARE_SHORT: usize = 4;
 /// Granules per default 4 MiB dealt heap.
 const TILES_PER_HEAP: u32 = (HEAP / GRANULE) as u32;
 /// Minimum idle frames without CPU writes before a static granule is eligible for live compaction.
@@ -195,8 +200,21 @@ fn is_burst_fragmentation(under_half: usize, dead_slack_tiles: usize) -> bool {
     is_burst_fragmentation_for(HEAP, under_half, dead_slack_tiles)
 }
 
+#[inline]
+fn low_tiles_for(short: bool, phys_over_bytes: u64) -> usize {
+    if phys_over_bytes >= (256 << 20) {
+        LOW_SEVERE
+    } else if phys_over_bytes > 0 {
+        LOW_OVER_PHYS
+    } else if short {
+        LOW_SHORT
+    } else {
+        LOW
+    }
+}
+
 fn low_tiles() -> usize {
-    if card::short() { LOW_SHORT } else { LOW }
+    low_tiles_for(card::short(), card::physical_overflow_bytes())
 }
 
 fn compact_on() -> bool {
@@ -627,8 +645,9 @@ pub(crate) struct Counts {
     pub(crate) heaps_off_card: AtomicU64,
     pub(crate) heaps_most: AtomicU64,
     pub(crate) heaps_gone: AtomicU64,
-    /// Heaps made ahead, and by whoever needed one at once.
+    /// Heaps made ahead, recycled from fence-retired `gone`, and by whoever needed one at once.
     pub(crate) ahead: AtomicU64,
+    pub(crate) recycled_heaps: AtomicU64,
     pub(crate) at_once: AtomicU64,
     pub(crate) mappings: AtomicU64,
     pub(crate) mapping_us: AtomicU64,
@@ -1740,7 +1759,7 @@ impl Space {
     /// One round of that; `wait`: until there is something to do. Whether there was.
     fn round(&self, wait: bool) -> Result<bool, String> {
         let tph = tiles_per_heap() as usize;
-        let (gone, more, compact, burst) = {
+        let (mut gone, more, compact, burst) = {
             let mut b = self.lock();
             loop {
                 let gone = self.past(&mut b);
@@ -1771,10 +1790,29 @@ impl Space {
             }
         }
         let mut flight = InFlight(self, usize::from(more));
+        // Wave D2.7.4: when `more` is true and a fence-retired local-VRAM dealt heap of matching size is already in
+        // `gone`, recycle it in-place (~100 ns, 0 WDDM calls) instead of calling Release + CreateHeap back-to-back!
+        let want = dealt_heap_bytes();
+        let recycled = if more {
+            gone.iter()
+                .position(|h| h.bytes == want && h.on_card)
+                .map(|i| gone.swap_remove(i))
+        } else {
+            None
+        };
         self.let_heaps_go(gone);
         if more {
-            let heap = self.dealt_heap()?;
-            self.counts.ahead.fetch_add(1, Relaxed);
+            let heap = match recycled {
+                Some(h) => {
+                    self.counts.recycled_heaps.fetch_add(1, Relaxed);
+                    h
+                }
+                None => {
+                    let h = self.dealt_heap()?;
+                    self.counts.ahead.fetch_add(1, Relaxed);
+                    h
+                }
+            };
             let mut b = self.lock();
             b.in_flight_heaps = b.in_flight_heaps.saturating_sub(1);
             flight.1 = 0;
@@ -2018,6 +2056,31 @@ impl Space {
         b.gone.drain(..count).map(|(_, h)| h).collect()
     }
 
+    /// Reclaims up to `max` fence-retired matching local-VRAM dealt heaps directly from `b.gone` without
+    /// touching `counts.heaps` or issuing any WDDM CreateHeap/Release call (Wave D2.7.4).
+    fn take_recyclable_gone(&self, b: &mut Backing, max: usize) -> Vec<Heap> {
+        if max == 0 || b.gone.is_empty() {
+            return Vec::new();
+        }
+        let done = self.mapper.done();
+        let want = dealt_heap_bytes();
+        let mut recycled = Vec::new();
+        let mut idx = 0usize;
+        while idx < b.gone.len() && recycled.len() < max {
+            if b.gone[idx].0 > done {
+                break;
+            }
+            if b.gone[idx].1.bytes == want && b.gone[idx].1.on_card {
+                if let Some((_, h)) = b.gone.remove(idx) {
+                    recycled.push(h);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        recycled
+    }
+
     fn let_heaps_go(&self, gone: Vec<Heap>) {
         if gone.is_empty() {
             return;
@@ -2188,6 +2251,18 @@ impl Space {
                 continue;
             }
             let heaps_needed = (need - projected_free).div_ceil(tph);
+            // Wave D2.7.4: recycle already-unmapped local-VRAM heaps from `b.gone` right under the lock before
+            // dropping it for synchronous `at_once` `CreateHeap`, avoiding 25–35 ms `buffers` stalls during bursts.
+            let recycled = self.take_recyclable_gone(&mut b, heaps_needed);
+            if !recycled.is_empty() {
+                let now = self.frames();
+                let count = recycled.len() as u64;
+                for heap in recycled {
+                    Self::deal(&mut b, now, heap);
+                }
+                self.counts.recycled_heaps.fetch_add(count, Relaxed);
+                continue;
+            }
             b.in_flight_heaps += heaps_needed;
             released = true;
             // Release `self.backing` mutex BEFORE calling `CreateHeap` (which can stall 500+ ms in WDDM)!
@@ -2947,12 +3022,13 @@ impl Space {
             for_good,
             c.with_others.load(Relaxed)
         ) + &format!(
-            "; {} granules with a second address, {} constants without one, {} granules in windows for texels of 12 bytes; early_reuse_prevented={}, second_reserved_mib={}",
+            "; {} granules with a second address, {} constants without one, {} granules in windows for texels of 12 bytes; early_reuse_prevented={}, second_reserved_mib={}, recycled_heaps={}",
             c.second.load(Relaxed),
             c.no_second.load(Relaxed),
             c.earlier.load(Relaxed),
             c.protected_releases.load(Relaxed),
-            self.second_end.saturating_sub(self.second_from) >> 20
+            self.second_end.saturating_sub(self.second_from) >> 20,
+            c.recycled_heaps.load(Relaxed)
         )
             + &self.arena.get().map_or(String::new(), |b| {
                 let cached = b.cached.as_ref().map_or(String::new(), |c| format!(", the last {} MiB with a copy on the card: {}", c.len() >> 20, c.line()));
@@ -4032,8 +4108,8 @@ mod tests {
             }
         }
         assert_eq!(KEPT_SHORT, 60);
-        assert_eq!(LOW_SHORT, (12 << 20) / GRANULE as usize);
-        assert_eq!(SPARE_SHORT, 3);
+        assert_eq!(LOW_SHORT, (16 << 20) / GRANULE as usize);
+        assert_eq!(SPARE_SHORT, 4);
         assert_eq!(SECOND[0], 1904 << 20);
         assert_eq!(SECOND[1], 1856 << 20);
         assert_eq!(SECOND[2], 1792 << 20);
@@ -4052,8 +4128,8 @@ mod tests {
         assert_eq!(tiles_per_heap_for(HEAP_SMALL), 16);
         assert_eq!(spare_heaps_for(HEAP, false), 12);
         assert_eq!(spare_heaps_for(HEAP_SMALL, false), 48);
-        assert_eq!(spare_heaps_for(HEAP, true), 3);
-        assert_eq!(spare_heaps_for(HEAP_SMALL, true), 12);
+        assert_eq!(spare_heaps_for(HEAP, true), 4);
+        assert_eq!(spare_heaps_for(HEAP_SMALL, true), 16);
         assert_eq!(compact_min_under_half_for(HEAP), 6);
         assert_eq!(compact_min_under_half_for(HEAP_SMALL), 24);
         assert_eq!(compact_burst_under_half_for(HEAP), 20);
@@ -4289,6 +4365,69 @@ mod tests {
         assert!(f2 >= 1 && b2 >= h_bytes, "expected >=1 heap trimmed at spare=1, got ({f2}, {b2})");
         // 4. Subsequent call at keep_spare = 1 preserves final warm spare.
         assert_eq!(space.trim_empties(Duration::from_millis(200), 1), (0, 0));
+        space.mapper.settle();
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Wave D2.7.4: Verifies tiered `low_tiles_for()` alignment (`LOW_SHORT == SPARE_SHORT == 16 MiB`,
+    /// `LOW_OVER_PHYS == 8 MiB`, `LOW_SEVERE == 4 MiB`) and proves that BOTH `Space::round()` and
+    /// `ensure_tiles_for()` recycle fence-retired local-VRAM `gone` heaps with `0` `CreateHeap` (`ahead`/`at_once`)
+    /// and exact `counts.heaps` accounting + `0` D3D12-Debug complaints.
+    #[test]
+    fn wave_d274_recycles_gone_heaps_and_aligns_low_watermarks() {
+        assert_eq!(low_tiles_for(false, 0), LOW);
+        assert_eq!(low_tiles_for(true, 0), LOW_SHORT);
+        assert_eq!(LOW_SHORT, SPARE_SHORT * (HEAP / GRANULE) as usize);
+        assert_eq!(low_tiles_for(true, 1 << 20), LOW_OVER_PHYS);
+        assert_eq!(low_tiles_for(true, 256 << 20), LOW_SEVERE);
+
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let h_bytes = dealt_heap_bytes();
+        // Create 1 dealt local-VRAM heap, push it into `b.gone` with fence already completed (`0`), and verify
+        // `round(false)` recycles it cleanly instead of destroying & calling `CreateHeap`.
+        let h1 = space.dealt_heap().expect("dealt_heap");
+        let on_card = h1.on_card;
+        let heaps_bytes_before = space.counts.heaps.load(Relaxed);
+        {
+            let mut b = space.lock();
+            b.gone.push_back((0, h1));
+        }
+        let ahead_before = space.counts.ahead.load(Relaxed);
+        let gone_before = space.counts.heaps_gone.load(Relaxed);
+        assert!(space.round(false).expect("round"));
+        if on_card {
+            assert_eq!(space.counts.recycled_heaps.load(Relaxed), 1, "round() must recycle matching gone heap");
+            assert_eq!(space.counts.ahead.load(Relaxed), ahead_before, "round() must not call CreateHeap when recycling");
+            assert_eq!(space.counts.heaps_gone.load(Relaxed), gone_before, "recycled heap must not count as destroyed");
+            assert_eq!(space.counts.heaps.load(Relaxed), heaps_bytes_before, "counts.heaps must stay exact across recycle");
+        }
+
+        // Now verify `ensure_tiles_for` recycles a fence-retired `gone` heap without calling `at_once` `CreateHeap`.
+        let tph = u64::from(tiles_per_heap_for(h_bytes));
+        let base = 36u64 << 30;
+        // Fill every free tile in the single dealt heap so the next tile forces `ensure_tiles_for` to need a heap.
+        for i in 0..tph {
+            space.hold(base + i * GRANULE, GRANULE).expect("fill heap");
+        }
+        let h2 = space.dealt_heap().expect("dealt_heap 2");
+        let on_card2 = h2.on_card;
+        {
+            let mut b = space.lock();
+            b.gone.push_back((0, h2));
+        }
+        let at_once_before = space.counts.at_once.load(Relaxed);
+        let rec_before = space.counts.recycled_heaps.load(Relaxed);
+        let pat = [0xD2u8, 0x74, 0xC0, 0xDE];
+        let next_addr = base + tph * GRANULE;
+        // SAFETY: valid 4-byte stack slice.
+        unsafe { space.write(next_addr, pat.as_ptr(), 4) }.expect("write via recycled heap");
+        let (w, at) = space.place(next_addr).expect("window");
+        assert_eq!(gpu.read_buffer(w, at, 4), pat);
+        if on_card2 {
+            assert_eq!(space.counts.recycled_heaps.load(Relaxed), rec_before + 1, "ensure_tiles_for must recycle gone heap");
+            assert_eq!(space.counts.at_once.load(Relaxed), at_once_before, "ensure_tiles_for must avoid at_once CreateHeap");
+        }
         space.mapper.settle();
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

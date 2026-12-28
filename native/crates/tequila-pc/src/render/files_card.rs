@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,78 @@ impl Heaps {
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
 /// Bytes of a heap for either. (A larger texture gets one of its own size.)
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
+/// Wave D2.7.4: over-budget large-texture heap granularity (`16 MiB` vs `32 MiB`) when `used > DXGI budget`,
+/// halving synchronous WDDM contiguous `CreateHeap` latency and worst-case internal slack during heavy-city surges
+/// (textures > `16 MiB` still receive exact `bytes` via `.max(bytes)`).
+const HEAP_BIG_OVER: u64 = 16 << 20;
+
+#[inline]
+fn heap_cap_for(kind: usize, over_budget: bool, adaptive: bool) -> u64 {
+    if kind == 1 && over_budget && adaptive { HEAP_BIG_OVER } else { HEAP[kind] }
+}
+
+/// Offloads empty `ID3D12Heap` and idle staging `Chunk` WDDM COM drops off the copy worker and present threads
+/// (`LARP_PC_FILES_ASYNC_DROP=0` disables).
+fn files_async_drop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FILES_ASYNC_DROP"))
+}
+
+enum FilesDropBatch {
+    HeapsAndChunks(Vec<ID3D12Heap>, Vec<Arc<Chunk>>),
+    Drain(SyncSender<()>),
+}
+
+/// Bounded background worker that drops already-empty `ID3D12Heap`s (all placed resources previously destroyed)
+/// and unreferenced staging `Chunk`s so WDDM `Deallocate2` never stalls `Worker::tidy()` or `card::look()`.
+struct FilesDrops {
+    send: SyncSender<FilesDropBatch>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl FilesDrops {
+    fn new() -> Option<Self> {
+        let (send, receive) = sync_channel(4);
+        let work = move || {
+            for batch in receive {
+                match batch {
+                    FilesDropBatch::HeapsAndChunks(heaps, chunks) => drop((heaps, chunks)),
+                    FilesDropBatch::Drain(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        };
+        match std::thread::Builder::new().name("pc-files-drop".into()).spawn(work) {
+            Ok(worker) => Some(Self { send, worker }),
+            Err(why) => {
+                tracing::warn!("PC renderer: cannot release file heaps in the background: {why}");
+                None
+            }
+        }
+    }
+
+    fn release(&self, heaps: Vec<ID3D12Heap>, chunks: Vec<Arc<Chunk>>) {
+        if heaps.is_empty() && chunks.is_empty() {
+            return;
+        }
+        match self.send.try_send(FilesDropBatch::HeapsAndChunks(heaps, chunks)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(batch)) => drop(batch),
+            Err(TrySendError::Disconnected(batch)) => {
+                tracing::warn!("PC renderer: files drop worker stopped, freeing heaps here");
+                drop(batch);
+            }
+        }
+    }
+
+    fn drain(&self) {
+        let (done, wait) = sync_channel(0);
+        if self.send.send(FilesDropBatch::Drain(done)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
+}
 /// A heap with nothing in it stays so long:
 /// - Healthy (`!short`): 5 s
 /// - Tight (`short && !over_budget`): 2 s
@@ -432,8 +505,24 @@ impl Tex {
     }
 
     fn make(&self) -> Option<Arc<Made>> {
+        self.make_inner(true)
+    }
+
+    /// Places this texture ONLY into an existing non-closing heap (Wave D2.7.4 defrag path: never calls `CreateHeap`).
+    fn make_existing(&self) -> Option<Arc<Made>> {
+        self.make_inner(false)
+    }
+
+    fn make_inner(&self, allow_grow: bool) -> Option<Arc<Made>> {
         let began = Instant::now();
-        let made = self.placed().map_err(|why| self.card.failed(&format!("a texture of a file's: {why}"))).ok();
+        let made = match self.placed_with(allow_grow) {
+            Ok(Some(m)) => Some(m),
+            Ok(None) => return None,
+            Err(why) => {
+                self.card.failed(&format!("a texture of a file's: {why}"));
+                None
+            }
+        };
         let c = &self.card.counts;
         c.making.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Making, began.elapsed());
@@ -445,7 +534,7 @@ impl Tex {
         made.map(Arc::new)
     }
 
-    fn placed(&self) -> Result<Made, String> {
+    fn placed_with(&self, allow_grow: bool) -> Result<Option<Made>, String> {
         let device = &self.card.device;
         let ask = |alignment: u64| {
             let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
@@ -457,13 +546,15 @@ impl Tex {
         if info.SizeInBytes == u64::MAX {
             return Err(format!("{:?}: no texture of a card's", self.desc));
         }
-        let (heap, place) = self.card.take(kind, info.SizeInBytes, &self.me)?;
+        let Some((heap, place)) = self.card.take_with(kind, info.SizeInBytes, &self.me, allow_grow)? else {
+            return Ok(None);
+        };
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
         let created = unsafe { device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
         match (created, made) {
-            (Ok(()), Some(resource)) => Ok(Made { card: self.card.clone(), resource, place }),
+            (Ok(()), Some(resource)) => Ok(Some(Made { card: self.card.clone(), resource, place })),
             (created, _) => {
                 self.card.give(place);
                 Err(format!("{:?}: {created:?}", self.desc))
@@ -667,6 +758,7 @@ pub(super) struct Card {
     woken: [Event; 2],
     adapter: Option<IDXGIAdapter3>,
     failures: Mutex<Vec<String>>,
+    drops: Option<FilesDrops>,
     pub(super) counts: Counts,
 }
 
@@ -676,6 +768,14 @@ impl Drop for Card {
         if sent > 0 {
             // SAFETY: our fence; without an event the call returns when it has come so far.
             let _ = unsafe { self.fence.SetEventOnCompletion(sent, HANDLE::default()) };
+        }
+        if let Some(drops) = self.drops.take() {
+            // Close the sole producer and wait for queued empty heaps / staging chunks to finish dropping
+            // strictly before `self.device` drops.
+            drop(drops.send);
+            if drops.worker.join().is_err() {
+                tracing::warn!("PC renderer: files drop worker panicked");
+            }
         }
     }
 }
@@ -718,6 +818,7 @@ impl Card {
                 woken: [Event::new()?, Event::new()?],
                 adapter,
                 failures: Mutex::default(),
+                drops: if files_async_drop_on() { FilesDrops::new() } else { None },
                 counts: Counts::default(),
                 device: device.cast().map_err(err("the device is no ID3D12Device10"))?,
             });
@@ -748,10 +849,32 @@ impl Card {
         }
     }
 
+    fn release_async(&self, gone: Vec<Heap>, chunks: Vec<Arc<Chunk>>) {
+        if gone.is_empty() && chunks.is_empty() {
+            return;
+        }
+        // Extract only `ID3D12Heap` COM handles (dropping `Heap.of` immediately on caller so no `Weak<Tex>`
+        // or `Card` references ever enter the drop worker).
+        let heaps: Vec<ID3D12Heap> = gone.into_iter().map(|h| h.heap).collect();
+        if let Some(drops) = &self.drops {
+            drops.release(heaps, chunks);
+        } else {
+            drop((heaps, chunks));
+        }
+    }
+
+    fn drain_drops(&self) {
+        if let Some(drops) = &self.drops {
+            drops.drain();
+        }
+    }
+
     /// A stretch of a heap of this kind for a texture, and the heap.
-    fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>) -> Result<(ID3D12Heap, Place), String> {
+    /// When `allow_grow` is `false` (defrag), searches only existing non-closing heaps and never calls `CreateHeap`.
+    fn take_with(&self, kind: usize, bytes: u64, of: &Weak<Tex>, allow_grow: bool) -> Result<Option<(ID3D12Heap, Place)>, String> {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
-        let size = HEAP[kind].max(bytes);
+        let over_budget = self.over_budget.load(Relaxed) || card::over_budget_bytes() > 0;
+        let size = heap_cap_for(kind, over_budget, adaptive_pace_on()).max(bytes);
         let mut growing = None;
         let (mut held, full) = loop {
             let mut heaps = lock(&self.heaps);
@@ -768,9 +891,12 @@ impl Card {
                         h.empty = None;
                         h.used += bytes;
                         h.of.insert(at, of.clone());
-                        return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes }));
+                        return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes })));
                     }
                 }
+            }
+            if !allow_grow {
+                return Ok(None);
             }
             if !self.options.stream {
                 break (Some(heaps), full);
@@ -811,6 +937,7 @@ impl Card {
                         drop(held.take());
                     }
                     drop(gone);
+                    self.drain_drops();
                 });
                 let heap = heap.map_err(err("a heap for textures"))?;
                 self.left.fetch_sub(size as i64, Relaxed);
@@ -844,7 +971,7 @@ impl Card {
         if self.options.heap_search {
             heaps.available(kind, n);
         }
-        Ok((heap, Place { kind, heap: n, at, bytes }))
+        Ok(Some((heap, Place { kind, heap: n, at, bytes })))
     }
 
     fn empties(&self) {
@@ -853,6 +980,7 @@ impl Card {
         let gone: Vec<_> = heaps.all.iter_mut().flatten().filter_map(|h| h.take_if(|h| h.empty.is_some())).collect();
         drop(heaps);
         drop(gone);
+        self.drain_drops();
     }
 
     fn trim_empties(&self, min_age: Duration, keep_spare_per_kind: usize) -> (u32, u64) {
@@ -878,7 +1006,7 @@ impl Card {
         }
         let freed_count = gone.len() as u32;
         drop(heaps);
-        drop(gone);
+        self.release_async(gone, Vec::new());
         (freed_count, freed_bytes)
     }
 
@@ -936,7 +1064,7 @@ impl Card {
             // Over DXGI budget, close at most 1 heap per kind at a time so background defrag never doubles concurrent
             // `CreatePlacedResource` stalls against live texture streaming.
             let max_closing = if over_budget { 1 } else if short { 2 } else { 1 };
-            let min_free = choose_min_free(HEAP[kind], all, short, over_budget);
+            let min_free = choose_min_free(heap_cap_for(kind, over_budget, adaptive_pace_on()), all, short, over_budget);
             if closing >= max_closing || free < min_free {
                 continue;
             }
@@ -966,6 +1094,15 @@ impl Card {
             .get(place.heap)
             .and_then(|slot| slot.as_ref())
             .is_some_and(|h| h.closing.is_none() && h.rests.is_some())
+    }
+
+    /// Whether `place` lies in an ordinary system-RAM `beside` heap (being promoted back onto the card).
+    fn is_beside_heap(&self, place: Place) -> bool {
+        let heaps = lock(&self.heaps);
+        heaps.all[place.kind]
+            .get(place.heap)
+            .and_then(|slot| slot.as_ref())
+            .is_some_and(|h| h.beside)
     }
 
     /// Some of the textures that are to move.
@@ -1829,6 +1966,9 @@ impl Worker {
             }
             self.land(card, reached, done);
         }
+        // Wave D2.7.4: recycle dead stretches from `card.graves` (including just-landed flights' `_held` refs)
+        // BEFORE `fill()` allocates new placed textures, avoiding unnecessary synchronous `CreateHeap` calls in bursts.
+        Self::collect(card);
         let mut ahead = true;
         while !card.pipeline || self.flights.len() < PIPELINE_FLIGHTS {
             let mut jobs = if ahead { card.ahead(&mut self.pace) } else { Vec::new() };
@@ -1908,11 +2048,12 @@ impl Worker {
                 }
             }
             if card.options.stream && self.flights.len() >= 2 {
-                // Non-blocking check to recycle completed upload chunks/allocators during heavy bursts.
+                // Non-blocking check to recycle completed upload chunks/allocators/graves during heavy bursts.
                 // SAFETY: plain fence query.
                 let reached = unsafe { card.fence.GetCompletedValue() };
                 if reached != u64::MAX {
                     self.land(card, reached, done);
+                    Self::collect(card);
                 }
             }
         }
@@ -1937,6 +2078,9 @@ impl Worker {
 
     fn collect(card: &Card) {
         let graves = std::mem::take(&mut *lock(&card.graves));
+        if graves.is_empty() {
+            return;
+        }
         if card.options.opt2 {
             let mut graves = graves.into_iter();
             let mut places = Vec::with_capacity(graves.len().min(GIVEN));
@@ -1980,7 +2124,11 @@ impl Worker {
             if card.is_resting_heap(old.place) {
                 continue;
             }
-            if let Some(new) = t.make() {
+            // Wave D2.7.4: on-card compaction only packs into EXISTING non-closing heaps (never calls `CreateHeap`
+            // under pressure); only cross-pool `beside` <-> on-card migrations may allocate a fresh destination heap.
+            let cross_pool = card.is_beside_heap(old.place) || (limit::beside() && card.left.load(Relaxed) < 0);
+            let next = if cross_pool { t.make() } else { t.make_existing() };
+            if let Some(new) = next {
                 held.push(old);
                 moves.push((t, new));
             }
@@ -2109,8 +2257,8 @@ impl Worker {
                 Vec::new()
             }
         };
-        // (Outside the locks: it takes a while.)
-        drop((gone, chunks));
+        // (Outside the locks, offloaded to `pc-files-drop` so WDDM `Deallocate2` never stalls the copy worker.)
+        card.release_async(gone, chunks);
     }
 
     /// Sleeps until there is something to do.
@@ -2533,6 +2681,54 @@ mod tests {
         assert_eq!(adaptive_empty_ttl(true, true, false, false), KEPT_OVER);
         assert_eq!(KEPT_OVER_STEADY, Duration::from_secs(2));
         assert_eq!(KEPT_OVER, Duration::from_millis(1500));
+        assert_eq!(heap_cap_for(1, false, true), 32 << 20);
+        assert_eq!(heap_cap_for(1, true, true), 16 << 20);
+        assert_eq!(heap_cap_for(1, true, false), 32 << 20);
+        assert_eq!(heap_cap_for(0, true, true), 4 << 20);
+    }
+
+    #[test]
+    fn wave_d274_over_budget_16mib_heaps_defrag_no_grow_and_async_drops() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        // 1. Over-budget kind=1 heap allocation uses `HEAP_BIG_OVER` (16 MiB) when adaptive pacing is enabled.
+        card.over_budget.store(true, Relaxed);
+        let k = described(3, 1024, 1024, 1, 11, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let t1 = Tex::new(&card, &k, &l, 0);
+        assert!(t1.there().is_some(), "placed texture allocation failed");
+        let expected_cap = heap_cap_for(1, true, adaptive_pace_on());
+        assert_eq!(card.memory().0, expected_cap, "over-budget big heap must match heap_cap_for");
+
+        // 2. Defrag `make_existing()` MUST NOT allocate a new heap when the only existing heap is closing!
+        for h in lock(&card.heaps).all[1].iter_mut().flatten() {
+            h.closing = Some(Instant::now());
+        }
+        let t2 = Tex::new(&card, &k, &l, 0);
+        assert!(t2.make_existing().is_none(), "make_existing() must never call CreateHeap when no open heap fits");
+        assert_eq!(card.memory().0, expected_cap, "heap count/bytes must stay unchanged after make_existing() miss");
+        assert_eq!(card.counts.failed.load(Relaxed), 0, "make_existing() miss must not increment failure count");
+
+        // 3. Re-open heap, drop `t1`, verify `Worker::collect` recycles stretch BEFORE next `t2.there()` so no 2nd heap grows.
+        for h in lock(&card.heaps).all[1].iter_mut().flatten() {
+            h.closing = None;
+        }
+        drop(t1);
+        Worker::collect(&card);
+        assert!(t2.there().is_some());
+        assert_eq!(card.memory().0, expected_cap, "recycled grave stretch must reuse existing heap");
+        drop(t2);
+        Worker::collect(&card);
+        // 4. Async heap drop via `trim_empties()` + `drain_drops()` releases cleanly with 0 D3D12-Debug complaints.
+        let back = Instant::now() - Duration::from_secs(2);
+        for h in lock(&card.heaps).all[1].iter_mut().flatten() {
+            h.empty = Some(back);
+        }
+        let (freed, bytes) = card.trim_empties(Duration::from_millis(200), 0);
+        assert_eq!((freed, bytes), (1, expected_cap));
+        card.drain_drops();
+        assert_eq!(card.memory().0, 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

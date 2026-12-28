@@ -184,14 +184,14 @@ impl LookCache {
 ///   physical overcommit (`>= physical + 256 MiB`).
 /// - Closed-loop feedback: if a trim freed `0 B` or VRAM bounced back without improving FPS, exponentially backs off
 ///   cooldown (`3 s → 6 s → 12 s → 24 s`) and raises threshold `+128 MiB` (up to `+512 MiB`); if a trim freed
-///   `>= 32 MiB` and actually relieved VRAM or improved FPS, stays snappy (`3 s`) and relaxes threshold back down.
+///   `>= 8 MiB` and actually relieved VRAM or improved FPS, stays snappy (`3 s`) and relaxes threshold back down.
 /// - Kill-switch: `LARP_PC_SPILL_TRIM=0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TrimPlan {
     trim_number: u64,
     min_age: Duration,
     keep_spare_per_kind: usize,
-    /// When strained well above physical VRAM (`>= phys + 128 MiB`), also non-blockingly sweep empty
+    /// When strained above physical VRAM (`> phys`, `0` extra margin in Wave D2.7.4), also non-blockingly sweep empty
     /// placed texture heaps and excess empty `space` dealt heaps (keeping `keep_spare_space` warm spares).
     multi_pool: bool,
     keep_spare_space: usize,
@@ -216,9 +216,10 @@ impl SpillGuard {
     const COOLDOWN_MAX: u32 = 480;    // ~24.0 s max backoff when trims are ineffective
     const BACKOFF_STEP: u64 = 128 << 20;
     const BACKOFF_MAX: u64 = 512 << 20;
-    const MULTI_POOL_MARGIN: u64 = 128 << 20;
     const SEVERE_MARGIN: u64 = 256 << 20;
-    const MIN_EFFECTIVE_BYTES: u64 = 32 << 20;
+    /// Wave D2.7.4: lowered from `32 MiB` to `8 MiB` (`2+` `4 MiB` `space`/`TexPool` heaps) so genuine multi-pool
+    /// relief (`16–24 MiB` reclaimed) is credited instead of falsely escalating backoff to `24 s / +384 MiB`.
+    const MIN_EFFECTIVE_BYTES: u64 = 8 << 20;
 
     const fn new() -> Self {
         Self {
@@ -258,7 +259,7 @@ impl SpillGuard {
             if self.cooldown == 0
                 && let Some((prev_used, prev_ema, freed_bytes)) = self.last_trim.take()
             {
-                let vram_relieved = used <= base || used.saturating_add(16 << 20) < prev_used;
+                let vram_relieved = used <= base || used.saturating_add(Self::MIN_EFFECTIVE_BYTES) < prev_used;
                 let fps_improved = prev_ema > 0 && ema_us > 0 && ema_us.saturating_add(1_000) < prev_ema;
                 if freed_bytes >= Self::MIN_EFFECTIVE_BYTES && (vram_relieved || fps_improved) {
                     self.cooldown_polls = (self.cooldown_polls / 2).max(Self::COOLDOWN_BASE);
@@ -318,7 +319,9 @@ impl SpillGuard {
 
         self.over_streak = 0;
         self.trims = self.trims.saturating_add(1);
-        let multi_pool = strained && used >= base.saturating_add(Self::MULTI_POOL_MARGIN);
+        // Wave D2.7.4: engage multi-pool immediately above physical VRAM whenever strained (`0` extra margin)
+        // so trims at `5,924–6,048 MiB` reclaim idle `space`/`TexPool` heaps instead of hitting `files_mib=0` backoff.
+        let multi_pool = strained;
         let severe = strained && used >= base.saturating_add(Self::SEVERE_MARGIN);
         let (min_age, keep_spare_per_kind, keep_spare_space) = if severe {
             (Duration::from_millis(200), 0, 1)
@@ -374,7 +377,10 @@ pub(super) fn look() {
                 .observe(fresh, used, room, physical, ema_us, target_us);
             if let Some(plan) = plan {
                 let (files_heaps, files_bytes) = super::files_card::trim_empties(plan.min_age, plan.keep_spare_per_kind);
-                let (extra_heaps, extra_bytes) = if plan.multi_pool {
+                // Wave D2.7.4: if `files_card` has no empty heaps to yield during an over-physical trim, always
+                // cascade into non-blocking `space`/`TexPool` empty-heap trimming before declaring 0 B backoff.
+                let used_multi_pool = plan.multi_pool || files_bytes == 0;
+                let (extra_heaps, extra_bytes) = if used_multi_pool {
                     super::hooks::trim_renderer_empties(plan.min_age, plan.keep_spare_per_kind, plan.keep_spare_space)
                 } else {
                     (0, 0)
@@ -400,7 +406,7 @@ pub(super) fn look() {
                         freed_mib = freed_bytes >> 20,
                         files_mib = files_bytes >> 20,
                         extra_mib = extra_bytes >> 20,
-                        multi_pool = plan.multi_pool,
+                        multi_pool = used_multi_pool,
                         keep_spare = plan.keep_spare_per_kind,
                         cooldown_polls = next_cooldown,
                         backoff_mib = next_backoff_mib,
@@ -810,14 +816,15 @@ mod tests {
         }
         assert_eq!(g.over_streak, 0);
 
-        // 3. Strained + above physical VRAM (6050 MiB >= phys+128 MiB -> multi_pool=true, < severe 6176 MiB -> keep_spare=1):
+        // 3. Wave D2.7.4: Strained just above physical VRAM (5950 MiB, `phys + 30 MiB`) immediately sets `multi_pool=true`
+        // (`0` extra margin) while keeping 1 spare (`< severe 6176 MiB`):
         for _ in 0..(SpillGuard::STREAK_STRAINED - 1) {
-            assert_eq!(g.observe(true, 6050 * MIB, room, phys, strained_ema, target), None);
+            assert_eq!(g.observe(true, 5950 * MIB, room, phys, strained_ema, target), None);
         }
-        let p1 = g.observe(true, 6050 * MIB, room, phys, strained_ema, target).expect("trim 1");
+        let p1 = g.observe(true, 5950 * MIB, room, phys, strained_ema, target).expect("trim 1");
         assert_eq!((p1.trim_number, p1.keep_spare_per_kind, p1.multi_pool, p1.keep_spare_space), (1, 1, true, 2));
         // If trim freed 0 bytes, SpillGuard backs off immediately (doubled cooldown + +128 MiB threshold).
-        g.record_result(6050 * MIB, strained_ema, 0);
+        g.record_result(5950 * MIB, strained_ema, 0);
         assert_eq!(g.cooldown_polls, SpillGuard::COOLDOWN_BASE * 2);
         assert_eq!(g.backoff_bytes, SpillGuard::BACKOFF_STEP);
 
@@ -836,10 +843,11 @@ mod tests {
         }
         let p2 = g.observe(true, 6250 * MIB, room, phys, strained_ema, target).expect("trim 2");
         assert_eq!((p2.trim_number, p2.keep_spare_per_kind, p2.multi_pool, p2.keep_spare_space), (2, 0, true, 1));
-        // Record effective trim (64 MiB freed); after cooldown, VRAM dropped to 6150 MiB -> backoff relaxes!
-        g.record_result(6250 * MIB, strained_ema, 64 * MIB);
+        // Wave D2.7.4: freeing `16 MiB` (`>= MIN_EFFECTIVE_BYTES = 8 MiB`, e.g. 4 `space` heaps) with VRAM dropping
+        // `>= 8 MiB` (`6250 -> 6234 MiB`) is credited as effective relief and relaxes backoff (no false `24 s` penalty)!
+        g.record_result(6250 * MIB, strained_ema, 16 * MIB);
         for _ in 0..g.cooldown_polls {
-            assert_eq!(g.observe(true, 6150 * MIB, room, phys, 35_000, target), None);
+            assert_eq!(g.observe(true, 6234 * MIB, room, phys, 35_000, target), None);
         }
         assert_eq!(g.cooldown_polls, SpillGuard::COOLDOWN_BASE);
         assert_eq!(g.backoff_bytes, 0);

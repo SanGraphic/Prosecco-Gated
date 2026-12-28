@@ -1,0 +1,1 @@
+Put a mod's zip in this folder and it appears in the launcher under Mods, ready to install.

@@ -1,0 +1,12 @@
+/target/
+/dist/
+/native/target/
+/launcher/src-tauri/target/
+/launcher/node_modules/
+/launcher/dist/
+/launcher/.pnpm-store/
+/.spannercg/
+/spannercg.json
+/index.scip
+**/node_modules/
+*.pdb

@@ -189,11 +189,13 @@ pub(crate) const KEPT_SMALL_VRAM: usize = 5120;
 pub(crate) const COLD_TURNS_DEFAULT: u32 = 600;
 /// Local VRAM budget threshold (bytes) below which small-VRAM PSO sizing and cold-only eviction engage automatically.
 pub(crate) const SMALL_VRAM_BUDGET: u64 = 6_500 << 20;
-/// Wave D2.9.2 post-relief adaptive PSO cap on small-VRAM GPUs when the 3D world is loaded (`used >= 1,500 MiB`)
-/// AND genuine VRAM headroom >= 900 MiB (`warm_ceiling(5_632) = 5_568`, `ahead_ceiling(5_632) = 5_312`),
-/// with wide `350 MiB` hysteresis (`drop < 550 MiB`) to prevent boot-time over-allocation and mid-play oscillation.
+/// Wave D2.9.3 post-relief adaptive PSO cap on small-VRAM GPUs:
+/// strictly gated on `physical >= 7.5 GiB` (`ADAPTIVE_MIN_PHYSICAL_VRAM`) and post-world-load (`used >= 3,500 MiB`),
+/// keeping `6 GB` (`<= 6.5 GiB` physical) cards locked at `5,120` with **zero** mid-play cap oscillation/eviction churn
+/// while allowing `8 GB` cards with `>= 900 MiB` genuine headroom to lift `5,120 -> 5,632` (`350 MiB` hysteresis).
 pub(crate) const KEPT_SMALL_VRAM_LIFTED: usize = 5_632;
-pub(crate) const ADAPTIVE_MIN_WORLD_USED: u64 = 1_500 << 20;
+pub(crate) const ADAPTIVE_MIN_PHYSICAL_VRAM: u64 = 7_500 << 20;
+pub(crate) const ADAPTIVE_MIN_WORLD_USED: u64 = 3_500 << 20;
 pub(crate) const ADAPTIVE_LIFT_HEADROOM: u64 = 900 << 20;
 pub(crate) const ADAPTIVE_DROP_HEADROOM: u64 = 550 << 20;
 
@@ -204,8 +206,9 @@ pub(crate) fn adaptive_cap_on() -> bool {
 }
 
 /// Pure hysteresis step for post-relief small-VRAM PSO cap:
-/// lifts `5_120 -> 5_632` ONLY once the 3D world is loaded (`used >= 1,500 MiB`) AND `physical - used >= 900 MiB`,
-/// and reverts smoothly to `5_120` when headroom drops `< 550 MiB` (350 MiB hysteresis — zero boot/mid-play churn).
+/// keeps `<= 6.5 GiB` physical GPUs (`physical < 7.5 GiB`) rock-steady at `5,120` (zero churn), and lifts
+/// `5_120 -> 5_632` on `>= 7.5 GiB` GPUs ONLY once the 3D world is loaded (`used >= 3,500 MiB`) AND
+/// `physical - used >= 900 MiB`, reverting smoothly to `5_120` when headroom drops `< 550 MiB`.
 pub(crate) fn adaptive_pso_cap_step(
     base_most: usize,
     currently_lifted: bool,
@@ -213,7 +216,7 @@ pub(crate) fn adaptive_pso_cap_step(
     used: u64,
     enabled: bool,
 ) -> (usize, bool) {
-    if !enabled || base_most != KEPT_SMALL_VRAM || physical == 0 {
+    if !enabled || base_most != KEPT_SMALL_VRAM || physical < ADAPTIVE_MIN_PHYSICAL_VRAM {
         return (base_most, false);
     }
     if !currently_lifted && used < ADAPTIVE_MIN_WORLD_USED {

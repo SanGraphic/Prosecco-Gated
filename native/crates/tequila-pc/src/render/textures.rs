@@ -685,6 +685,8 @@ pub(crate) struct Tex {
     residency_low: AtomicBool,
     /// Number of times this RT/DS target was demoted and re-promoted (`>= COLD_RTDS_MAX_REPROMOTES` exempts it).
     repromote_count: AtomicU8,
+    /// True once an SRV or `Layout::Home` read (copy source / upscaler) has ever bound this texture (Gate 3 alias guard).
+    srv_exposed: AtomicBool,
     /// Renderer frame at which `Textures::retire()` released this texture (0 while live); used by `Views::reap_retired_ours()`.
     retired_frame: AtomicU64,
 }
@@ -744,6 +746,20 @@ impl Tex {
     #[inline]
     pub(crate) fn object(&self) -> usize {
         self.twin_object.load(Acquire)
+    }
+
+    /// Stamps that this texture has been bound as an SRV or read in `Layout::Home` (copy source / upscaler),
+    /// permanently exempting it from Phase 5B intra-frame aliasing (Zero-Trust Gate 3).
+    #[inline]
+    pub(crate) fn mark_srv_exposed(&self) {
+        if !self.srv_exposed.load(Relaxed) {
+            self.srv_exposed.store(true, Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_srv_exposed(&self) -> bool {
+        self.srv_exposed.load(Relaxed)
     }
 
     /// Whether `raw` matches the underlying COM interface pointer of this texture or any materialized depth UAV twin.
@@ -1837,6 +1853,7 @@ impl Textures {
             last_used: AtomicU64::new(self.frame.load(Relaxed)),
             residency_low: AtomicBool::new(false),
             repromote_count: AtomicU8::new(0),
+            srv_exposed: AtomicBool::new(false),
             retired_frame: AtomicU64::new(0),
         })
     }
@@ -2532,6 +2549,7 @@ impl Textures {
                 if let Some(t) = live.by_object.get(&p.object)
                     && t.id == p.tex_id
                     && !t.is_aliased()
+                    && !t.is_srv_exposed()
                     && t.in_place.is_none()
                     && !t.has_twins()
                     && t.title.samples == 1
@@ -2665,7 +2683,7 @@ impl Textures {
         let a_st = self.alias.alias_stats();
         let physical_bytes = bytes + a_st.alias_physical_bytes;
         format!(
-            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free ({} cold {} MiB, {} dem / {} prom); alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks (obs {}/{}/{}); committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free ({} cold {} MiB, {} dem / {} prom); alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks (obs {}/{}/srv={}/clean={} non_srv={}MiB); committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out); {} MiB retired, {} allocation queries reused",
             physical_bytes >> 20,
@@ -2687,7 +2705,9 @@ impl Textures {
             a_st.fallback_promotions,
             a_st.obs_tracked,
             a_st.obs_banned,
+            a_st.obs_srv_exposed,
             a_st.obs_clean_ready,
+            a_st.obs_non_srv_clean_bytes >> 20,
             rt_ds_bytes >> 20,
             cold_bytes >> 20,
             c.demoted_rtds.load(Relaxed),
@@ -3403,11 +3423,13 @@ mod tests {
         all.touch(&t_4k);
         assert!(!t_4k.residency_low.load(Acquire));
 
-        // 2. Boot-created 1024x1024 RT (4 MiB) packs into RtdsPool (32 MiB slab) and supports slab-level cold demotion + touch promotion!
+        // 2. Boot-created 1024x1024 RT (4 MiB <= RTDS_POOL_MAX_BYTES) packs into a 16 MiB RtdsSlab and supports
+        //    slab-level cold demotion + touch promotion!
         let boot_rt_shape = words(3, 1024, 1024, 1, 1, 28, 1, TARGET);
         let t_boot = all.of(0xD292_0002, &boot_rt_shape).expect("boot rt");
         assert_eq!(t_boot.is_rtds_placed(), alias_on);
         if alias_on {
+            assert_eq!(all.alias.alias_stats().pool_committed_bytes, super::super::alias_heap::RTDS_SLAB_BYTES);
             assert_eq!(all.alias.demote_cold_slabs(all.current_frame() + 700, COLD_RTDS_FRAMES), 1, "cold RtdsSlab must demote");
             assert_eq!(all.alias.alias_stats().pool_cold_slabs, 1);
             // Touching pooled RT promotes its slab back to HIGH cleanly.
@@ -3419,15 +3441,25 @@ mod tests {
             assert_eq!(all.alias.demote_cold_slabs(all.current_frame() + 2100, COLD_RTDS_FRAMES), 0, "slab 2x repromote immunity must hold");
         }
 
-        // 3. Post-boot (`frame > 1200`) 1920x1080 RGBA8 (8 MiB >= 4 MiB) RT bypasses RtdsPool -> standalone committed!
+        // 3. Wave D2.9.3: ANY > 4 MiB RT (e.g. boot 1920x1080 RGBA8 = 8 MiB) bypasses RtdsPool -> standalone committed
+        //    so W8 individually cold-demotes cold boot/cutscene/photo/map targets without mixing them into warm slabs!
+        let boot_8m = words(3, 1920, 1080, 1, 1, 28, 1, TARGET);
+        let t_8m = all.of(0xD292_0004, &boot_8m).expect("boot 8m rt");
+        assert!(!t_8m.is_rtds_placed(), "> 4 MiB RT must stay standalone committed even at boot");
+        assert!(!t_8m.is_srv_exposed());
+        t_8m.mark_srv_exposed();
+        assert!(t_8m.is_srv_exposed());
+
+        // 4. Post-boot (`frame > 1200`) 1920x1080 RGBA8 (8 MiB >= 4 MiB) RT also stays standalone committed!
         all.frame.store(POST_BOOT_MODAL_FRAME + 100, Relaxed);
         let post_boot_modal = words(3, 1920, 1080, 1, 1, 28, 1, TARGET);
         let t_post = all.of(0xD292_0003, &post_boot_modal).expect("post-boot modal rt");
         assert!(!t_post.is_rtds_placed(), "post-boot >= 4 MiB modal RT must stay standalone committed");
 
-        drop((t_4k, t_boot, t_post));
+        drop((t_4k, t_boot, t_8m, t_post));
         all.let_go(0xD292_0001, 0);
         all.let_go(0xD292_0002, 0);
+        all.let_go(0xD292_0004, 0);
         all.let_go(0xD292_0003, 0);
         for _ in 0..(FRAMES + 1) {
             all.frame();

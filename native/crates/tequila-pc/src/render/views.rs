@@ -2275,6 +2275,9 @@ impl Views {
         if let Some(tex) = &tex
             && let Some((words, part)) = tex.view(words, unordered)
         {
+            if !unordered {
+                tex.mark_srv_exposed();
+            }
             if self.options.ring && Self::of_ring(slot) {
                 self.texture_of[slot as usize].store(tex.id, Relaxed);
             } else {

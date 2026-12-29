@@ -845,7 +845,7 @@ mod place {
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
-static LIVE_FIGURES: OnceLock<(&'static AtomicU64, &'static AtomicU64)> = OnceLock::new();
+static LIVE_FIGURES: OnceLock<(&'static AtomicU64, &'static AtomicU64, &'static AtomicU8)> = OnceLock::new();
 
 /// Baseline and live-clamped RAGE `place::SHARES[0..10]` streaming eviction target (`1,717 MiB` on 6 GB).
 struct ShareTarget {
@@ -869,7 +869,7 @@ pub(crate) struct StreamPoolStats {
 pub(crate) fn stream_pool_stats() -> StreamPoolStats {
     let (used, budget) = LIVE_FIGURES
         .get()
-        .map_or((0, 0), |(used, budget)| (used.load(Relaxed), budget.load(Relaxed)));
+        .map_or((0, 0), |(used, budget, _)| (used.load(Relaxed), budget.load(Relaxed)));
     let cap = SHARE_TARGET.get().map_or(budget, |s| s.current_target.load(Relaxed));
     StreamPoolStats {
         used,
@@ -983,7 +983,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let figure = |rva: usize| AtomicU64::from_ptr(word(rva));
         let starved = AtomicU8::from_ptr(word(place::STARVED).cast());
         let figures = Figures { used: figure(place::USED), most: figure(place::MOST), budget: figure(place::BUDGET), starved };
-        let _ = LIVE_FIGURES.set((figures.used, figures.budget));
+        let _ = LIVE_FIGURES.set((figures.used, figures.budget, figures.starved));
         let asked = ASKED.get();
         let own = figures.budget.load(Relaxed);
         let budget = asked.map_or(own, |asked| super::pool_size::begins(own, asked.asked, bytes as u64, asked.card));
@@ -1041,6 +1041,12 @@ pub(super) fn frame() {
                 st.shares[i].store(part_of(st.base_shares[i], next, st.base_target), Relaxed);
             }
             st.current_target.store(next, Relaxed);
+        }
+    }
+    if let Some((used, _budget, starved)) = LIVE_FIGURES.get() {
+        let cur_starved = starved.load(Relaxed);
+        if super::pool_size::should_pulse_starved(used.load(Relaxed), cur_starved) {
+            starved.store(1, Relaxed);
         }
     }
     let Some(pool) = POOL.get().and_then(|pool| pool.try_lock().ok()) else { return };
@@ -1103,9 +1109,10 @@ pub(super) fn line() -> String {
     let (used, budget, most) = (mb(pool.figures.used), mb(pool.figures.budget), mb(pool.figures.most));
     let kept = pool.kept.pages as usize * PAGE >> 20;
     drop(pool);
+    let (starve_pulses, starve_acks) = super::pool_size::starve_stats();
     format!(
         "streamed memory: {used} of {budget} MiB in use, {most} at the most, {kept} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
-         of room, {} blocks came back before their data had arrived; pool_lock_max_us={} commits={} decommits={}",
+         of room, {} blocks came back before their data had arrived; pool_lock_max_us={} commits={} decommits={} starve_pulses={starve_pulses} starve_acks={starve_acks}",
         counts.out,
         counts.back,
         counts.over_budget,

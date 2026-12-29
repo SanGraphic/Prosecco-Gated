@@ -31,12 +31,13 @@ use crate::d3d::err;
 
 /// Placement alignment for RT/DS textures on D3D12 (64 KiB).
 pub(crate) const ALIAS_ALIGN: u64 = 64 << 10;
-/// Size of each Phase 5A placed RT/DS slab (`32 MiB`, halving slack & CreateHeap latency vs 64 MiB while doubling cold-slab granularity).
-pub(crate) const RTDS_SLAB_BYTES: u64 = 32 << 20;
+/// Size of each Phase 5A placed RT/DS slab (`16 MiB`, doubling cold-slab granularity & halving slack vs 32 MiB).
+pub(crate) const RTDS_SLAB_BYTES: u64 = 16 << 20;
 /// Maximum size of a Phase 5B transient alias slab (`64 MiB`; actual heap created matches exact solved `peak_end`).
 pub(crate) const ALIAS_SLAB_BYTES: u64 = 64 << 20;
-/// Largest single RT/DS texture packed into a Phase 5A non-aliased slab (`16 MiB`; larger targets stay standalone W8-demotable).
-pub(crate) const RTDS_POOL_MAX_BYTES: u64 = 16 << 20;
+/// Largest single RT/DS texture packed into a Phase 5A non-aliased slab (`4 MiB`; keeps ~400 small every-frame RTs
+/// tightly pooled while keeping all `> 4 MiB` boot/cutscene/photo/map targets individually W8-demotable).
+pub(crate) const RTDS_POOL_MAX_BYTES: u64 = 4 << 20;
 /// Fullscreen high-res modal RT/DS dimensions (`>= 2560x1440`) excluded from `RtdsPool` so 4K Pause Map / Movie / UI
 /// targets stay individually W8-demotable (`0 MiB` local VRAM when closed).
 pub(crate) const RTDS_POOL_MAX_WIDTH: u64 = 2560;
@@ -126,7 +127,9 @@ pub(crate) struct AliasStats {
     pub(crate) zero_inits: u64,
     pub(crate) obs_tracked: u64,
     pub(crate) obs_banned: u64,
+    pub(crate) obs_srv_exposed: u64,
     pub(crate) obs_clean_ready: u64,
+    pub(crate) obs_non_srv_clean_bytes: u64,
 }
 
 /// Process-wide lock-free counters readable from `figures.rs` and `panels/overlay`.
@@ -190,7 +193,9 @@ pub(crate) fn global_stats() -> AliasStats {
         zero_inits: GLOBAL_STATS.zero_inits.load(Relaxed),
         obs_tracked: 0,
         obs_banned: 0,
+        obs_srv_exposed: 0,
         obs_clean_ready: 0,
+        obs_non_srv_clean_bytes: 0,
     }
 }
 
@@ -920,6 +925,9 @@ struct PassObservation {
     frames_seen: u32,
     read_before_init_strikes: u8,
     ever_read_before_init: bool,
+    /// True once this texture has ever been bound as an SRV or read in `Layout::Home` (copy source / upscaler).
+    /// Gate 3 invariant: never alias an SRV/Home-read-exposed RT intra-frame without full SRV read-lifetime tracking.
+    srv_exposed: bool,
     last_frame_seen: u64,
     /// True once packed into `TransientAliasHeap`.
     aliased: bool,
@@ -942,6 +950,7 @@ impl PassObservation {
             frames_seen: 0,
             read_before_init_strikes: 0,
             ever_read_before_init: false,
+            srv_exposed: false,
             last_frame_seen: frame,
             aliased: false,
         }
@@ -1410,8 +1419,9 @@ impl AliasManager {
         }
     }
 
-    /// Records a pass access on an RT/DS texture (`is_init_clear_or_discard`: true iff this access is a full clear/discard write).
-    /// Returns `true` if this texture is currently aliased and triggered an emergency pre-clear read fallback!
+    /// Records a pass access on an RT/DS texture (`is_init_clear_or_discard`: true iff this access is a full clear/discard write;
+    /// `srv_exposed`: true iff an SRV or `Layout::Home` read has ever been bound to this texture).
+    /// Returns `true` if this texture is currently aliased and triggered an emergency dedicated-promotion fallback!
     pub(crate) fn observe_access(
         &self,
         tex_id: u32,
@@ -1422,6 +1432,7 @@ impl AliasManager {
         frame: u64,
         is_init_clear_or_discard: bool,
         is_aliased: bool,
+        srv_exposed: bool,
     ) -> bool {
         if self.mode != AliasMode::Full || bytes < ALIAS_MIN_BYTES || object == 0 {
             return false;
@@ -1445,6 +1456,22 @@ impl AliasManager {
         obs.bytes = bytes;
         obs.last_frame_seen = frame;
         obs.aliased = is_aliased;
+        obs.srv_exposed |= srv_exposed;
+
+        if is_aliased && obs.srv_exposed {
+            obs.ever_read_before_init = true;
+            st.unalias_permanent.insert(object);
+            st.pending_fallback.push((object, tex_id));
+            self.has_pending_fallback.store(true, Release);
+            GLOBAL_STATS.fallback_promotions.fetch_add(1, Relaxed);
+            tracing::warn!(
+                tex_id,
+                object = format_args!("{object:#x}"),
+                pass,
+                "alias_fallback: late SRV/Home-read exposure on aliased RT/DS — scheduling dedicated promotion"
+            );
+            return true;
+        }
 
         if obs.cur_first == u32::MAX {
             // Very first access to this texture during this frame.
@@ -1523,15 +1550,11 @@ impl AliasManager {
                 obs.cur_first_was_init = false;
                 obs.cur_read_before_init = false;
             }
-            if obs.aliased || obs.ever_read_before_init || unalias.contains(&obs.object) {
+            if obs.aliased || obs.ever_read_before_init || obs.srv_exposed || unalias.contains(&obs.object) {
                 continue;
             }
-            // Require `frames_seen >= MODAL_MIN_SEEN_FRAMES` so a 1-frame baked boot LUT/cubemap that stays in
-            // `Layout::Home` for SRV reads is NEVER misclassified as an idle modal RT.
-            let is_modal = obs.frames_seen >= MODAL_MIN_SEEN_FRAMES
-                && (obs.width >= 2560 || obs.height >= 1440)
-                && obs.bytes >= (8 << 20)
-                && now.saturating_sub(obs.last_frame_seen) >= MODAL_IDLE_FRAMES;
+            // Gate 3 invariant: only alias provably non-SRV-exposed full-clear transient targets intra-frame.
+            // All `> 4 MiB` / fullscreen modal RTs stay standalone committed and demote to `0 MiB` local VRAM via W8.
             if obs.stable_clean_frames >= ALIAS_WARMUP_FRAMES && obs.min_first <= obs.max_last {
                 candidates.push(AliasCandidate {
                     tex_id,
@@ -1540,15 +1563,6 @@ impl AliasManager {
                     first_pass: obs.min_first,
                     last_pass: obs.max_last,
                     is_modal: false,
-                });
-            } else if is_modal {
-                candidates.push(AliasCandidate {
-                    tex_id,
-                    object: obs.object,
-                    bytes: obs.bytes,
-                    first_pass: 0,
-                    last_pass: 0,
-                    is_modal: true,
                 });
             }
         }
@@ -1742,11 +1756,14 @@ impl AliasManager {
         }
         let obs_tracked = st.observations.len() as u64;
         let obs_banned = st.unalias_permanent.len() as u64;
-        let obs_clean_ready = st
-            .observations
-            .values()
-            .filter(|o| !o.ever_read_before_init && o.stable_clean_frames >= ALIAS_WARMUP_FRAMES)
-            .count() as u64;
+        let obs_srv_exposed = st.observations.values().filter(|o| o.srv_exposed).count() as u64;
+        let (obs_clean_ready, obs_non_srv_clean_bytes) = st.observations.values().fold((0u64, 0u64), |(n, b), o| {
+            if !o.ever_read_before_init && !o.srv_exposed && o.stable_clean_frames >= ALIAS_WARMUP_FRAMES {
+                (n + 1, b + o.bytes)
+            } else {
+                (n, b)
+            }
+        });
         AliasStats {
             pool_heaps,
             pool_committed_bytes: pool_committed,
@@ -1766,7 +1783,9 @@ impl AliasManager {
             zero_inits: GLOBAL_STATS.zero_inits.load(Relaxed),
             obs_tracked,
             obs_banned,
+            obs_srv_exposed,
             obs_clean_ready,
+            obs_non_srv_clean_bytes,
         }
     }
 }
@@ -1865,25 +1884,35 @@ mod tests {
         let mgr = AliasManager::with_mode(device10, AliasMode::Full);
 
         // 59 clean frames must NOT trigger repack yet; 60th clean frame (past ALIAS_MIN_FRAME) triggers a solved plan!
+        // Also observe a third SRV-exposed RT (`tex_id = 30`) across all 60 frames: Gate 3 MUST exclude it from candidates!
         for i in 1..=ALIAS_WARMUP_FRAMES as u64 {
             let f = ALIAS_MIN_FRAME + i;
             mgr.pass_cursor.store(2, Relaxed);
-            assert!(!mgr.observe_access(10, 0x1000, 20 << 20, 1280, 720, f, true, false));
+            assert!(!mgr.observe_access(10, 0x1000, 20 << 20, 1280, 720, f, true, false, false));
             mgr.pass_cursor.store(4, Relaxed);
-            assert!(!mgr.observe_access(10, 0x1000, 20 << 20, 1280, 720, f, false, false));
+            assert!(!mgr.observe_access(10, 0x1000, 20 << 20, 1280, 720, f, false, false, false));
 
             mgr.pass_cursor.store(8, Relaxed);
-            assert!(!mgr.observe_access(20, 0x2000, 20 << 20, 1280, 720, f, true, false));
+            assert!(!mgr.observe_access(20, 0x2000, 20 << 20, 1280, 720, f, true, false, false));
             mgr.pass_cursor.store(10, Relaxed);
-            assert!(!mgr.observe_access(20, 0x2000, 20 << 20, 1280, 720, f, false, false));
+            assert!(!mgr.observe_access(20, 0x2000, 20 << 20, 1280, 720, f, false, false, false));
+
+            // SRV-exposed clean RT on disjoint pass 12..=14: must NEVER be proposed for intra-frame aliasing!
+            mgr.pass_cursor.store(12, Relaxed);
+            assert!(!mgr.observe_access(30, 0x3000, 20 << 20, 1280, 720, f, true, false, true));
 
             let plan = mgr.end_frame(f);
             if i < ALIAS_WARMUP_FRAMES as u64 {
                 assert!(plan.is_none(), "frame {f} should still be warming up");
             } else {
                 let (placements, slabs) = plan.expect("frame 60 should emit solved alias plan");
-                assert_eq!(placements.len(), 2);
+                assert_eq!(placements.len(), 2, "SRV-exposed tex 30 must be excluded from alias candidates");
+                assert!(placements.iter().all(|p| p.tex_id != 30));
                 assert_eq!(slabs, vec![20 << 20]);
+                let st = mgr.alias_stats();
+                assert_eq!(st.obs_srv_exposed, 1);
+                assert_eq!(st.obs_clean_ready, 2);
+                assert_eq!(st.obs_non_srv_clean_bytes, 40 << 20);
             }
         }
 
@@ -1899,12 +1928,20 @@ mod tests {
         // Now simulate a sudden unexpected pre-clear read on an aliased texture -> immediate fallback trigger!
         mgr.pass_cursor.store(3, Relaxed);
         assert!(
-            mgr.observe_access(10, 0x1000, 16 << 20, 1280, 720, 200, false, true),
+            mgr.observe_access(10, 0x1000, 16 << 20, 1280, 720, 200, false, true, false),
             "pre-clear read on aliased texture must immediately trigger fallback"
         );
         let fb = mgr.take_pending_fallbacks();
         assert_eq!(fb, vec![(0x1000, 10)]);
         assert!(mgr.take_pending_fallbacks().is_empty());
+
+        // Late SRV exposure on an already-aliased texture also triggers immediate fallback promotion!
+        mgr.pass_cursor.store(8, Relaxed);
+        assert!(
+            mgr.observe_access(20, 0x2000, 16 << 20, 1280, 720, 201, true, true, true),
+            "late SRV exposure on aliased texture must immediately trigger dedicated fallback"
+        );
+        assert_eq!(mgr.take_pending_fallbacks(), vec![(0x2000, 20)]);
     }
 
     /// Gate 3 live RTX 4050 `TEQUILA_D3D_DEBUG=1` hardware verification:

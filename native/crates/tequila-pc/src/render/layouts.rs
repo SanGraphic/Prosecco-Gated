@@ -1445,6 +1445,7 @@ impl Tracker {
                             0,
                             false,
                             tex.is_aliased(),
+                            tex.is_srv_exposed(),
                         );
                     }
                 }
@@ -1480,8 +1481,14 @@ impl Tracker {
                     let tex = &state.tex;
                     let is_rtds = tex.flags & (super::textures::TARGET | super::textures::DEPTH) != 0;
                     if is_rtds {
+                        let covers_whole = c.range.is_none()
+                            || c.range == Some(Range::whole(tex))
+                            || (tex.depth()
+                                && c.range.is_some_and(|r| {
+                                    r.mips == [0, tex.title.mips.max(1)] && r.slices == [0, tex.title.slices()]
+                                }));
                         let is_clear_enter =
-                            c.from == Layout::Home && matches!(c.to, Layout::Target | Layout::Depth) && c.discard && c.range.is_none();
+                            c.from == Layout::Home && matches!(c.to, Layout::Target | Layout::Depth) && c.discard && covers_whole;
                         if tex.needs_init() {
                             if is_clear_enter {
                                 // First GPU use is an unconditional whole-resource clear: `UNDEFINED + DISCARD` initializes metadata for free!
@@ -1520,6 +1527,7 @@ impl Tracker {
                                 0,
                                 is_clear_enter,
                                 tex.is_aliased(),
+                                tex.is_srv_exposed(),
                             );
                         }
                     }

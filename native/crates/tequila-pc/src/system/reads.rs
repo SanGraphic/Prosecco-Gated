@@ -32,6 +32,11 @@ thread_local! {
 }
 
 #[inline]
+fn should_bias_reader_bg(reader: usize, workers: usize, zen4_active: bool) -> bool {
+    reader >= workers && zen4_active
+}
+
+#[inline]
 fn urgent_pick_lift_action(zen4_bg: bool, currently_lifted: bool, urgent: bool, waited_us: u64) -> bool {
     zen4_bg && !currently_lifted && urgent && waited_us > URGENT_LIFT_US
 }
@@ -836,8 +841,14 @@ impl Reads {
                 }
             }
         }
-        crate::engine::placement::bias_background_thread(reader);
-        let zen4_bg = crate::engine::placement::zen4_placement_active();
+        let helper = reader >= self.workers;
+        // Wave D2.9.3: keep primary decode workers (`0..self.workers`) at `THREAD_PRIORITY_NORMAL` (never starved
+        // behind CPU-heavy recording/job waves) while biasing burst helper workers (`>= self.workers`) to `BELOW_NORMAL`
+        // with automatic `> 4 ms` `URGENT` priority lift.
+        if helper {
+            crate::engine::placement::bias_background_thread(reader);
+        }
+        let zen4_bg = should_bias_reader_bg(reader, self.workers, crate::engine::placement::zen4_placement_active());
         URGENT_LIFTED.set(false);
         let drop_raised = |raised: &mut Option<shield::Raised>| {
             if raised.take().is_some() && zen4_bg && !URGENT_LIFTED.get() {
@@ -845,7 +856,6 @@ impl Reads {
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             }
         };
-        let helper = reader >= self.workers;
         let mut room = Room { experiment_worker: self.helpers != 0, ..Room::default() };
         let mut together = Vec::new();
         let mut active = ActiveGuard { lanes: &self.lanes, lane: None, regular_busy: false };
@@ -1600,6 +1610,15 @@ mod burst_tests {
 
     #[test]
     fn wave_d29_urgent_decode_priority_lift_threshold() {
+        // Wave D2.9.3: primary decode workers (0..workers) NEVER bias to BELOW_NORMAL; only burst helpers do.
+        for r in 0..3 {
+            assert!(!should_bias_reader_bg(r, 3, true), "primary worker {r} must stay NORMAL");
+        }
+        for r in 3..7 {
+            assert!(should_bias_reader_bg(r, 3, true), "helper worker {r} must bias BELOW_NORMAL when zen4 active");
+            assert!(!should_bias_reader_bg(r, 3, false), "helper worker {r} must respect LARP_ZEN4_PLACEMENT=0");
+        }
+
         // Below or at URGENT_LIFT_US (4_000 us): zero Win32 priority syscalls in steady/idle loops.
         assert!(!urgent_pick_lift_action(true, false, true, 0));
         assert!(!urgent_pick_lift_action(true, false, true, URGENT_LIFT_US));

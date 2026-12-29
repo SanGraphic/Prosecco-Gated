@@ -1082,14 +1082,21 @@ impl Recorder {
                 return Ok(Side::Rows(object, address, [u32::from(get::<u8>(object + 0x42)).max(1), slices.max(1), planes]));
             }
             if let Some(t) = r.textures.get(api) {
+                if matches!(usage, Use::Read) {
+                    t.mark_srv_exposed();
+                }
                 return Ok(Side::Ours(t));
             }
             let Some(What::Texture { desc, address }) = resources::what(api) else { return Err("a texture that is none".into()) };
             let shape = Shape::of(&desc);
             // (One of the files' has a handle where others have an address.)
             let handle = Some(address).filter(|&a| files::is_handle(a));
-            if !matches!(usage, Use::Read) || shape.drawn() {
+            let is_read = matches!(usage, Use::Read);
+            if !is_read || shape.drawn() {
                 let t = r.textures.of(api, &desc).ok_or("a texture that could not be made")?;
+                if is_read {
+                    t.mark_srv_exposed();
+                }
                 if !shape.drawn() {
                     // From now on it is what we copy into it, not what the game's files say; and what is not copied into stays as they say.
                     let file = match handle {

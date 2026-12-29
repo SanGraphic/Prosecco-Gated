@@ -944,32 +944,40 @@ mod tests {
         drop(d2);
         let _ = std::fs::remove_dir_all(&at2);
 
-        // 3. Wave D2.9.2 post-relief adaptive PSO cap (`used >= 1,500 MiB`, `900 MiB` lift / `550 MiB` drop hysteresis) & kill-switch.
-        let phys = 6_144u64 << 20;
-        let used_boot = 250u64 << 20;
-        let used_850_free = phys - (850 << 20);
-        let used_900_free = phys - (900 << 20);
-        let used_600_free = phys - (600 << 20);
-        let used_549_free = phys - (549 << 20);
+        // 3. Wave D2.9.3 zero-churn PSO cap:
+        //    - `6 GB` cards (`physical < 7,500 MiB`) stay rock-steady at `5,120` regardless of headroom (0 oscillation).
+        //    - `8 GB` cards (`physical >= 7,500 MiB`) stay at `5,120` during loading (`used < 3,500 MiB`), lift to `5,632`
+        //      at `>= 900 MiB` free, hold at `600 MiB` free, and revert `< 550 MiB` free.
+        let phys_6g = 5_920u64 << 20;
+        let phys_8g = 8_000u64 << 20;
+        let used_loading = 1_704u64 << 20;
+        let used_850_free = phys_8g - (850 << 20);
+        let used_900_free = phys_8g - (900 << 20);
+        let used_600_free = phys_8g - (600 << 20);
+        let used_549_free = phys_8g - (549 << 20);
 
-        // Unknown, early boot (<1,500 MiB), or <900 MiB free stays at KEPT_SMALL_VRAM (5_120).
+        // 6 GB GPU never oscillates above 5,120 (even with 2,000+ MiB headroom during loading or calm play).
         assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, 0, 0, true), (KEPT_SMALL_VRAM, false));
-        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_boot, true), (KEPT_SMALL_VRAM, false));
-        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_850_free, true);
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_6g, 4_000 << 20, true), (KEPT_SMALL_VRAM, false));
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys_6g, 4_000 << 20, true), (KEPT_SMALL_VRAM, false));
+
+        // 8 GB GPU: world loading (< 3,500 MiB used) or < 900 MiB free stays at KEPT_SMALL_VRAM (5_120).
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_8g, used_loading, true), (KEPT_SMALL_VRAM, false));
+        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_8g, used_850_free, true);
         assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (5_120, false, 5_056, 4_800));
 
-        // World loaded (>=1,500 MiB) + >= 900 MiB free lifts to 5_632 (warm_ceiling = 5_568, ahead_ceiling = 5_312).
-        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_900_free, true);
+        // World loaded (>= 3,500 MiB) + >= 900 MiB free lifts to 5_632 (warm_ceiling = 5_568, ahead_ceiling = 5_312).
+        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_8g, used_900_free, true);
         assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (KEPT_SMALL_VRAM_LIFTED, true, 5_568, 5_312));
 
         // Hysteresis: 600 MiB free (>= 550 MiB) stays lifted.
-        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys, used_600_free, true), (KEPT_SMALL_VRAM_LIFTED, true));
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys_8g, used_600_free, true), (KEPT_SMALL_VRAM_LIFTED, true));
 
         // Drop below 550 MiB reverts smoothly to 5_120.
-        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys, used_549_free, true), (KEPT_SMALL_VRAM, false));
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys_8g, used_549_free, true), (KEPT_SMALL_VRAM, false));
 
         // Kill-switch (`LARP_PC_PSO_ADAPTIVE_CAP=0`) keeps 5_120 even with abundant headroom.
-        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_900_free, false), (KEPT_SMALL_VRAM, false));
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_8g, used_900_free, false), (KEPT_SMALL_VRAM, false));
 
         // 4. Bounded 1.5 s splash spawn-sync: capped at 400, bounded timeout never hangs, one-shot only.
         let sync = SpawnCriticalSync::new(900);

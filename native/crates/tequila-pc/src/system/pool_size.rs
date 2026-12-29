@@ -37,6 +37,11 @@ const HYSTERESIS_BYTES: u64 = 96 << 20;
 const STEP_DOWN: u64 = 32 << 20;
 const STEP_INTERVAL_FRAMES: u64 = 15;
 const RELAX_CALM_FRAMES: u64 = 60;
+/// Wave D2.9.3: rate-limited soft `place::STARVED = 1` hint parameters (never lowers hard `place::BUDGET`,
+/// so `Pool::allowed()` NEVER refuses mandatory allocations / 0 freezes).
+const STARVE_PULSE_MIN_STREAM_USED: u64 = 1_792 << 20;
+const STARVE_PULSE_INTERVAL_FRAMES: u64 = 30;
+const STARVE_PULSE_MAX_UNACKED: u64 = 3;
 
 fn on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
@@ -46,6 +51,12 @@ fn on(name: &str) -> bool {
 pub(crate) fn stream_clamp_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| on("PROSECCO_STREAM_CLAMP"))
+}
+
+/// Independent kill-switch: `PROSECCO_STREAM_STARVE_PULSE=0` disables soft `place::STARVED = 1` eviction nudges.
+pub(crate) fn starve_pulse_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| stream_clamp_enabled() && on("PROSECCO_STREAM_STARVE_PULSE"))
 }
 
 /// What a card of `card` bytes begins with in the place of the engine's `own`, in a pool with `addresses` for so many bytes; nothing: with that.
@@ -108,6 +119,74 @@ static CLAMP_HITS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_TARGET_CAP: AtomicU64 = AtomicU64::new(0);
 static CLAMP_STEP_COOLDOWN: AtomicU64 = AtomicU64::new(0);
 static CLAMP_RELAX_CALM: AtomicU64 = AtomicU64::new(0);
+static STARVE_COOLDOWN: AtomicU64 = AtomicU64::new(0);
+static STARVE_WAITING_ACK: AtomicBool = AtomicBool::new(false);
+static STARVE_UNACKED_STREAK: AtomicU64 = AtomicU64::new(0);
+static STARVE_PULSES: AtomicU64 = AtomicU64::new(0);
+static STARVE_ACKS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StarvePulseState {
+    cooldown: u64,
+    waiting_ack: bool,
+    unacked_streak: u64,
+    pulses: u64,
+    acks: u64,
+}
+
+/// Pure per-frame state machine for Wave D2.9.3 soft `place::STARVED = 1` nudging:
+/// - Only fires on `< 12 GiB` GPUs when `local_used > headroom_target` AND `stream_used > 1,792 MiB`.
+/// - Rate-limited to `<= 1 Hz` (`STARVE_PULSE_INTERVAL_FRAMES = 30`).
+/// - Tracks whether RAGE actually clears `place::STARVED` back to `0` (`acks`), auto-pausing after
+///   `STARVE_PULSE_MAX_UNACKED` ignored intervals so it never spams an unconsumed flag.
+/// - Never lowers hard `place::BUDGET` (`Pool::allowed()` stays 0-refusal).
+fn starve_pulse_step(
+    local_used: u64,
+    headroom_target: u64,
+    stream_used: u64,
+    physical: u64,
+    enabled: bool,
+    cur_starved: u8,
+    state: &mut StarvePulseState,
+) -> bool {
+    if state.waiting_ack && cur_starved == 0 {
+        state.acks = state.acks.saturating_add(1);
+        state.waiting_ack = false;
+        state.unacked_streak = 0;
+    }
+    if !enabled || physical == 0 || physical >= SMALL_VRAM_THRESHOLD || headroom_target == 0 || local_used == 0 {
+        state.cooldown = 0;
+        return false;
+    }
+    if state.cooldown > 0 {
+        state.cooldown -= 1;
+    }
+    if local_used <= headroom_target || stream_used <= STARVE_PULSE_MIN_STREAM_USED {
+        if !state.waiting_ack {
+            state.unacked_streak = 0;
+        }
+        return false;
+    }
+    if state.cooldown > 0 {
+        return false;
+    }
+    if state.waiting_ack {
+        state.unacked_streak = state.unacked_streak.saturating_add(1);
+        state.cooldown = STARVE_PULSE_INTERVAL_FRAMES;
+        return false;
+    }
+    if state.unacked_streak >= STARVE_PULSE_MAX_UNACKED {
+        return false;
+    }
+    if cur_starved != 0 {
+        state.cooldown = STARVE_PULSE_INTERVAL_FRAMES;
+        return false;
+    }
+    state.pulses = state.pulses.saturating_add(1);
+    state.waiting_ack = true;
+    state.cooldown = STARVE_PULSE_INTERVAL_FRAMES;
+    true
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ClampState {
@@ -232,6 +311,37 @@ pub(crate) fn card_local(local_used: u64, stream_vram_used: u64, headroom_target
 
 pub(crate) fn clamp_hits() -> u64 {
     CLAMP_HITS.load(Relaxed)
+}
+
+/// Evaluates whether `streamed::frame()` should softly pulse `place::STARVED = 1` on this frame.
+pub(super) fn should_pulse_starved(stream_used: u64, cur_starved: u8) -> bool {
+    let mut state = StarvePulseState {
+        cooldown: STARVE_COOLDOWN.load(Relaxed),
+        waiting_ack: STARVE_WAITING_ACK.load(Relaxed),
+        unacked_streak: STARVE_UNACKED_STREAK.load(Relaxed),
+        pulses: STARVE_PULSES.load(Relaxed),
+        acks: STARVE_ACKS.load(Relaxed),
+    };
+    let pulse = starve_pulse_step(
+        LOCAL_USED.load(Relaxed),
+        HEADROOM_TARGET.load(Relaxed),
+        stream_used,
+        PHYSICAL_VRAM.load(Relaxed),
+        starve_pulse_enabled(),
+        cur_starved,
+        &mut state,
+    );
+    STARVE_COOLDOWN.store(state.cooldown, Relaxed);
+    STARVE_WAITING_ACK.store(state.waiting_ack, Relaxed);
+    STARVE_UNACKED_STREAK.store(state.unacked_streak, Relaxed);
+    STARVE_PULSES.store(state.pulses, Relaxed);
+    STARVE_ACKS.store(state.acks, Relaxed);
+    pulse
+}
+
+/// Telemetry counters `(starve_pulses, starve_acks)` for `streamed::line()`.
+pub(crate) fn starve_stats() -> (u64, u64) {
+    (STARVE_PULSES.load(Relaxed), STARVE_ACKS.load(Relaxed))
 }
 
 /// Proactive per-frame clamp over RAGE's native `place::SHARES` streaming eviction target (`base_target` = `1,717 MiB`
@@ -445,6 +555,55 @@ mod tests {
         }
         let s60 = proactive_clamp_step(budget, own, calm_used, stream_vram, headroom, phys, true, &mut state).unwrap();
         assert_eq!(s60.next_budget, STREAM_FLOOR + STEP_DOWN);
+    }
+
+    #[test]
+    fn wave_d293_soft_starve_pulse_rate_limit_ack_and_floor() {
+        let phys = 5_920 << 20;
+        let headroom = 5_408 << 20;
+        let over_local = 5_600 << 20;
+        let heavy_stream = 2_800 << 20;
+        let lean_stream = 1_600 << 20;
+        let mut st = StarvePulseState::default();
+
+        // 1. >= 12 GiB card bypasses completely.
+        assert!(!starve_pulse_step(15 << 30, 14 << 30, heavy_stream, 16 << 30, true, 0, &mut st));
+        assert_eq!((st.pulses, st.acks), (0, 0));
+
+        // 2. Kill-switch (`PROSECCO_STREAM_STARVE_PULSE=0`) bypasses completely.
+        assert!(!starve_pulse_step(over_local, headroom, heavy_stream, phys, false, 0, &mut st));
+        assert_eq!((st.pulses, st.acks), (0, 0));
+
+        // 3. Lean stream pool (<= 1,792 MiB) or under-headroom local VRAM never pulses.
+        assert!(!starve_pulse_step(over_local, headroom, lean_stream, phys, true, 0, &mut st));
+        assert!(!starve_pulse_step(headroom, headroom, heavy_stream, phys, true, 0, &mut st));
+        assert_eq!((st.pulses, st.acks), (0, 0));
+
+        // 4. Pressure over headroom + stream > 1,792 MiB pulses once, then enforces 30-frame cooldown.
+        assert!(starve_pulse_step(over_local, headroom, heavy_stream, phys, true, 0, &mut st));
+        assert_eq!((st.pulses, st.acks, st.waiting_ack), (1, 0, true));
+
+        // Frame 5: RAGE clears STARVED back to 0 -> ack increments immediately, but cooldown still blocks until frame 30.
+        for f in 1..STARVE_PULSE_INTERVAL_FRAMES {
+            let cur_starved = if f < 5 { 1 } else { 0 };
+            assert!(!starve_pulse_step(over_local, headroom, heavy_stream, phys, true, cur_starved, &mut st));
+        }
+        assert_eq!((st.pulses, st.acks, st.waiting_ack), (1, 1, false));
+
+        // Frame 30: cooldown expired + still pressured -> emits second pulse cleanly.
+        assert!(starve_pulse_step(over_local, headroom, heavy_stream, phys, true, 0, &mut st));
+        assert_eq!((st.pulses, st.acks, st.waiting_ack), (2, 1, true));
+
+        // 5. If RAGE leaves STARVED = 1 unacknowledged across multiple intervals, never double-pulse!
+        for _ in 0..(STARVE_PULSE_INTERVAL_FRAMES * 5) {
+            assert!(!starve_pulse_step(over_local, headroom, heavy_stream, phys, true, 1, &mut st));
+        }
+        assert_eq!(st.pulses, 2, "must never spam when RAGE has not cleared previous STARVED flag");
+        assert!(st.unacked_streak >= STARVE_PULSE_MAX_UNACKED);
+
+        // Once RAGE finally clears STARVED = 0, ack registers and streak resets cleanly.
+        assert!(!starve_pulse_step(headroom, headroom, heavy_stream, phys, true, 0, &mut st));
+        assert_eq!((st.acks, st.unacked_streak), (2, 0));
     }
 
     /// With the game's program: `TEQUILA_TEST_PROGRAM=<its exe>`, which is only read.

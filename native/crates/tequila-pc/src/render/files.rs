@@ -64,8 +64,25 @@ const KEPT_RESERVE_MAX: u64 = 2 << 30;
 const KEPT_CAP_SMALL: u64 = 256 << 20;
 const KEPT_CAP_MIDDLE: u64 = 768 << 20;
 const KEPT_CAP_LARGE: u64 = 1536 << 20;
+/// Wave D2.9.3: graduated pre-cliff soft kept-texture floor (`32 MiB`) when `< 12 GiB` local VRAM exceeds
+/// `headroom_target` (frees up to `224 MiB` proactively without camera-turn mip thrash; collapses to `0 MiB`
+/// above `physical - 192 MiB`).
+const KEPT_SOFT_FLOOR_PRE_CLIFF: u64 = 32 << 20;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
+
+fn proactive_kept_cap(base_most: u64, local_used: u64, headroom_target: u64, physical: u64, clamp_enabled: bool) -> u64 {
+    if !clamp_enabled || physical == 0 || physical >= (12 << 30) {
+        return base_most;
+    }
+    if local_used > physical.saturating_sub(192 << 20) {
+        0
+    } else if headroom_target > 0 && local_used > headroom_target {
+        base_most.min(KEPT_SOFT_FLOOR_PRE_CLIFF)
+    } else {
+        base_most
+    }
+}
 
 fn kept_reserve(budget: u64) -> u64 {
     (budget / 7).clamp(RESERVE, KEPT_RESERVE_MAX)
@@ -1559,15 +1576,14 @@ impl Files {
             crate::system::pool_size::card(used.saturating_sub(spare + kept), budget.saturating_sub(RESERVE));
         }
         crate::system::pool_size::card_local(local.used, files_local, local.headroom_target, local.physical);
-        let collapse_kept = crate::system::pool_size::stream_clamp_enabled()
-            && local.physical > 0
-            && local.physical < (12 << 30)
-            && local.used > local.physical.saturating_sub(384 << 20);
-        let most = if collapse_kept {
-            0
-        } else {
-            kept_most(budget, spare, kept, beside, kept_asked(), memory_v7()).min(super::promise::may_stay(kept, spare))
-        };
+        let base_most = kept_most(budget, spare, kept, beside, kept_asked(), memory_v7()).min(super::promise::may_stay(kept, spare));
+        let most = proactive_kept_cap(
+            base_most,
+            local.used,
+            local.headroom_target,
+            local.physical,
+            crate::system::pool_size::stream_clamp_enabled(),
+        );
         let gone = if stream_opt() { books.store.trim_into(most, Some(&mut retired)) } else { books.store.trim(most) };
         drop(books);
         drop(retired);
@@ -2153,5 +2169,22 @@ mod scheduling_tests {
         assert_eq!(r.flying, 0);
         assert!(Arc::ptr_eq(&old, r.shown.as_ref().unwrap()));
         std::hint::black_box(bytes);
+    }
+
+    #[test]
+    fn wave_d293_graduated_proactive_kept_cap() {
+        let base = 256u64 << 20;
+        let phys = 5_920u64 << 20;
+        let headroom = 5_408u64 << 20;
+        // 1. >= 12 GiB GPU or kill-switch OFF leaves base_most untouched.
+        assert_eq!(proactive_kept_cap(base, 15 << 30, 14 << 30, 16 << 30, true), base);
+        assert_eq!(proactive_kept_cap(base, 5_800 << 20, headroom, phys, false), base);
+        // 2. Under headroom_target: full base_most retained.
+        assert_eq!(proactive_kept_cap(base, headroom, headroom, phys, true), base);
+        // 3. Over headroom_target (5,408 MiB) but below physical - 192 MiB (5,728 MiB): soft 32 MiB anti-thrash floor.
+        assert_eq!(proactive_kept_cap(base, 5_500 << 20, headroom, phys, true), KEPT_SOFT_FLOOR_PRE_CLIFF);
+        assert_eq!(proactive_kept_cap(16 << 20, 5_500 << 20, headroom, phys, true), 16 << 20);
+        // 4. Emergency > physical - 192 MiB (5,728 MiB): collapses to 0 MiB.
+        assert_eq!(proactive_kept_cap(base, 5_729 << 20, headroom, phys, true), 0);
     }
 }

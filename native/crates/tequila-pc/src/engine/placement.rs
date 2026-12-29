@@ -284,6 +284,16 @@ struct Zen4SingleCcdProfile {
     bg_cpus: Vec<u32>,
 }
 
+impl Zen4SingleCcdProfile {
+    /// Soft `SetThreadIdealProcessor` core-pinning only helps when enough physical cores exist to isolate
+    /// background threads without squeezing 6–8C/12–16T render + RAGE job pools against Windows CPPC.
+    /// On 6C/12T and 8C/16T single-CCD CPUs, priority-only separation avoids the +9.7 ms recording regression.
+    #[inline]
+    fn use_core_pinning(&self) -> bool {
+        self.phys_cores >= 10
+    }
+}
+
 fn zen4_enabled(asked: Option<&str>) -> bool {
     !off(asked)
 }
@@ -293,7 +303,7 @@ fn zen4_placement_enabled() -> bool {
     *ON.get_or_init(|| zen4_enabled(std::env::var("LARP_ZEN4_PLACEMENT").ok().as_deref()))
 }
 
-/// Detects homogeneous single-CCD 6..=8 physical-core SMT topologies (1 L3 domain, `logical == 2 * physical`).
+/// Detects homogeneous single-CCD `>= 6` physical-core SMT topologies (1 L3 domain, `logical == 2 * physical`).
 /// Auto-bypasses when disabled (`LARP_ZEN4_PLACEMENT=0`), `<= 4` physical cores, hybrid CPUs, or multi-CCD.
 fn zen4_single_ccd_profile(
     cores: &[(u8, u64)],
@@ -317,7 +327,7 @@ fn zen4_single_ccd_profile(
         })
         .collect();
     let phys_cores = active.len();
-    if !(6..=8).contains(&phys_cores) {
+    if phys_cores < 6 {
         return None;
     }
     if !active.iter().all(|&m| m.count_ones() == 2) {
@@ -370,14 +380,22 @@ fn zen4_profile() -> Option<&'static Zen4SingleCcdProfile> {
             let (cores, caches) = topology();
             let profile = zen4_single_ccd_profile(&cores, &caches, allowed as u64, mode, true);
             if let Some(ref p) = profile {
-                let fmt = |cpus: &[u32]| cpus.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                tracing::info!(
-                    "placement: zen4-single-ccd {}C/{}T render=[{}] bg=[{}]",
-                    p.phys_cores,
-                    p.logical_cores,
-                    fmt(&p.render_cpus),
-                    fmt(&p.bg_cpus),
-                );
+                if p.use_core_pinning() {
+                    let fmt = |cpus: &[u32]| cpus.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                    tracing::info!(
+                        "placement: zen4-single-ccd {}C/{}T mode=core-pin+priority render=[{}] bg=[{}]",
+                        p.phys_cores,
+                        p.logical_cores,
+                        fmt(&p.render_cpus),
+                        fmt(&p.bg_cpus),
+                    );
+                } else {
+                    tracing::info!(
+                        "placement: zen4-single-ccd {}C/{}T mode=priority-only (no core pin)",
+                        p.phys_cores,
+                        p.logical_cores,
+                    );
+                }
             }
             profile
         })
@@ -399,28 +417,31 @@ pub(crate) fn zen4_placement_active() -> bool {
     zen4_profile().is_some()
 }
 
-/// Biases a render/present/recording worker `thread` onto physical cores `0..(phys_cores - 1)` via soft `SetThreadIdealProcessor`.
+/// Biases a render/present/recording worker `thread` onto physical cores `0..(phys_cores - 1)` via soft
+/// `SetThreadIdealProcessor` ONLY on `>= 10C` single-CCD topologies (`6C/12T` & `8C/16T` let Windows CPPC schedule freely).
 pub(crate) fn bias_render_thread_on(thread: HANDLE, worker_idx: usize) {
-    if let Some(profile) = zen4_profile() {
+    if let Some(profile) = zen4_profile().filter(|p| p.use_core_pinning()) {
         let cpu = profile.render_cpus[worker_idx % profile.render_cpus.len()];
         set_ideal_processor(thread, cpu);
     }
 }
 
-/// Biases the calling render/present/recording worker onto physical cores `0..(phys_cores - 1)` via soft `SetThreadIdealProcessor`.
+/// Biases the calling render/present/recording worker onto physical cores `0..(phys_cores - 1)` when core pinning is active.
 pub(crate) fn bias_render_thread(worker_idx: usize) {
     // SAFETY: the calling thread.
     bias_render_thread_on(unsafe { GetCurrentThread() }, worker_idx);
 }
 
-/// Biases the calling background worker (decode, `pc-ahead`, async drop) onto the last physical core + SMT siblings
-/// at `THREAD_PRIORITY_BELOW_NORMAL` when Zen 4 single-CCD placement is active.
+/// Biases the calling background worker (`pc-ahead`, PSO compile, burst decode helpers) to `THREAD_PRIORITY_BELOW_NORMAL`
+/// when Zen 4 single-CCD placement is active, applying soft `SetThreadIdealProcessor` ONLY on `>= 10C` single-CCD CPUs.
 pub(crate) fn bias_background_thread(worker_idx: usize) {
     if let Some(profile) = zen4_profile() {
-        let cpu = profile.bg_cpus[worker_idx % profile.bg_cpus.len()];
         // SAFETY: the calling thread.
         let me = unsafe { GetCurrentThread() };
-        set_ideal_processor(me, cpu);
+        if profile.use_core_pinning() {
+            let cpu = profile.bg_cpus[worker_idx % profile.bg_cpus.len()];
+            set_ideal_processor(me, cpu);
+        }
         // SAFETY: the calling thread.
         unsafe { SetThreadPriority(me, THREAD_PRIORITY_BELOW_NORMAL) };
     }
@@ -553,7 +574,7 @@ thread_local! {
 /// world is loaded everything waits for it.
 pub(crate) fn behind(can_wait: bool) {
     let Some(mask) = placement().behind else {
-        if let Some(profile) = zen4_profile() {
+        if let Some(profile) = zen4_profile().filter(|p| p.use_core_pinning()) {
             let there = can_wait && super::jobs::plays();
             if there && BEFORE_IDEAL.get() == u32::MAX {
                 let cpu = profile.bg_cpus[BG_WORKER_IDX.fetch_add(1, Relaxed) % profile.bg_cpus.len()];
@@ -842,24 +863,33 @@ mod tests {
 
     #[test]
     fn wave_d29_zen4_single_ccd_profile_and_killswitch() {
-        // 6C/12T single-CCD Zen 4 (e.g. Ryzen 5 8645HS): hard masks remain None; soft ideal processors split cleanly.
+        // 6C/12T single-CCD Zen 4 (e.g. Ryzen 5 8645HS): priority-only (NO SetThreadIdealProcessor core pinning).
         let c6 = cores(0, 0, 6, 2);
         let l3_6 = [(16, 0x0FFF)];
         assert_eq!(select(&c6, &l3_6, 0x0FFF, Mode::Auto), Placement::default());
         let p6 = zen4_single_ccd_profile(&c6, &l3_6, 0x0FFF, Mode::Auto, true).expect("6C/12T single-CCD profile");
         assert_eq!(p6.phys_cores, 6);
         assert_eq!(p6.logical_cores, 12);
+        assert!(!p6.use_core_pinning(), "6C/12T must use priority-only without SetThreadIdealProcessor pinning");
         assert_eq!(p6.render_cpus, vec![0, 2, 4, 6, 8, 10]);
         assert_eq!(p6.bg_cpus, vec![10, 11]);
 
-        // 8C/16T single-CCD Zen 4: all 8 primaries for render, last 2 physical cores [12,13,14,15] for bg (zero SMT noise on cores 0..5).
+        // 8C/16T single-CCD Zen 4: also priority-only (NO core pinning) to preserve full Windows CPPC scheduling.
         let c8 = cores(0, 0, 8, 2);
         let l3_8 = [(32, 0xFFFF)];
         let p8 = zen4_single_ccd_profile(&c8, &l3_8, 0xFFFF, Mode::Auto, true).expect("8C/16T single-CCD profile");
         assert_eq!(p8.phys_cores, 8);
         assert_eq!(p8.logical_cores, 16);
+        assert!(!p8.use_core_pinning(), "8C/16T must use priority-only without SetThreadIdealProcessor pinning");
         assert_eq!(p8.render_cpus, vec![0, 2, 4, 6, 8, 10, 12, 14]);
         assert_eq!(p8.bg_cpus, vec![12, 13, 14, 15]);
+
+        // 12C/24T single-CCD: enough physical cores to enable soft core pinning + priority separation.
+        let c12_single = cores(0, 0, 12, 2);
+        let l3_12_single = [(48, 0xFF_FFFF)];
+        let p12 = zen4_single_ccd_profile(&c12_single, &l3_12_single, 0xFF_FFFF, Mode::Auto, true).expect("12C/24T single-CCD profile");
+        assert_eq!(p12.phys_cores, 12);
+        assert!(p12.use_core_pinning(), "12C/24T single-CCD enables soft core pinning");
 
         // <= 4C auto-bypass.
         let c4 = cores(0, 0, 4, 2);

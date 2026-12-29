@@ -200,6 +200,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         super::crash::ask(Box::new(move |va| space.what_is(va)));
     }
     let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);
+    lists.attach_alias(textures.alias().clone());
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };

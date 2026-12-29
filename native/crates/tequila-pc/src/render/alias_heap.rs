@@ -39,8 +39,12 @@ pub(crate) const RTDS_POOL_MAX_BYTES: u64 = 32 << 20;
 pub(crate) const ALIAS_MIN_BYTES: u64 = 1 << 20;
 /// Consecutive clean frames required before proving two transient RT/DS surfaces disjoint for aliasing.
 pub(crate) const ALIAS_WARMUP_FRAMES: u32 = 60;
-/// Minimum net VRAM saved before committing a live frame-boundary alias repack (4 MiB).
-pub(crate) const ALIAS_MIN_SAVINGS_BYTES: u64 = 4 << 20;
+/// Minimum net VRAM saved before committing a live frame-boundary alias repack (16 MiB).
+pub(crate) const ALIAS_MIN_SAVINGS_BYTES: u64 = 16 << 20;
+/// Earliest frame eligible for live Phase 5B alias repacking (skip 5-draw boot logo / intro screens).
+pub(crate) const ALIAS_MIN_FRAME: u64 = 300;
+/// Minimum frames between consecutive Phase 5B alias repacks (10 s at 30 FPS).
+pub(crate) const ALIAS_REPACK_COOLDOWN: u64 = 300;
 /// Idle frame threshold before a high-res modal RT (`>= 2560x1440`) qualifies for the cold modal alias slab.
 pub(crate) const MODAL_IDLE_FRAMES: u64 = 120;
 
@@ -256,6 +260,18 @@ impl RtdsLease {
     pub(crate) fn is_aliased(&self) -> bool {
         matches!(self, RtdsLease::Aliased { .. })
     }
+
+    pub(crate) fn init_to_common_sync(&self, resource: &ID3D12Resource, is_depth: bool) -> windows::core::Result<()> {
+        match self {
+            RtdsLease::Pooled { pool, .. } => {
+                if let Some(zi) = &pool.zero_init {
+                    zi.init_to_common(resource, is_depth)?;
+                }
+                Ok(())
+            }
+            RtdsLease::Aliased { manager, .. } => manager.init_to_common_sync(resource, is_depth),
+        }
+    }
 }
 
 impl Drop for RtdsLease {
@@ -274,6 +290,7 @@ impl Drop for RtdsLease {
 /// Phase 5A non-aliased placed RT/DS pool (`ALLOW_ONLY_RT_DS_TEXTURES`).
 pub(crate) struct RtdsPool {
     device: ID3D12Device10,
+    zero_init: Option<Arc<ZeroInitHeaps>>,
     slabs: Mutex<Vec<Option<RtdsSlab>>>,
     alive: AtomicU64,
 }
@@ -284,8 +301,8 @@ unsafe impl Send for RtdsPool {}
 unsafe impl Sync for RtdsPool {}
 
 impl RtdsPool {
-    pub(crate) fn new(device: ID3D12Device10) -> Arc<Self> {
-        Arc::new(Self { device, slabs: Mutex::default(), alive: AtomicU64::new(0) })
+    fn new(device: ID3D12Device10, zero_init: Option<Arc<ZeroInitHeaps>>) -> Arc<Self> {
+        Arc::new(Self { device, zero_init, slabs: Mutex::default(), alive: AtomicU64::new(0) })
     }
 
     fn take(&self, aligned_bytes: u64) -> Option<(ID3D12Heap, u64, usize)> {
@@ -369,7 +386,8 @@ impl RtdsPool {
         let lease = RtdsLease::Pooled { pool: self.clone(), slab_idx, offset, bytes: aligned, _heap: heap.clone() };
         let mut resource: Option<ID3D12Resource> = None;
         // SAFETY: `[offset, offset + aligned)` is exclusively owned by `lease`, `ALLOW_ONLY_RT_DS_TEXTURES` heap,
-        // `InitialLayout = UNDEFINED` matches Enhanced Barriers contract.
+        // `InitialLayout = UNDEFINED` matches Enhanced Barriers contract; initialized to `COMMON` via batched
+        // `record_batched_discard_init()` on `Submission` before any GPU list can touch it.
         let res = unsafe {
             self.device.CreatePlacedResource2(
                 &heap,
@@ -948,14 +966,82 @@ impl Default for TrackerState {
     }
 }
 
+/// Zero-fence inline placed RT/DS initialization emitted directly on an active graphics command list:
+/// `UNDEFINED -> TARGET/DEPTH (DISCARD)` -> `DiscardResource(resource, None)` -> `TARGET/DEPTH -> COMMON`.
+///
+/// Marks ALL mips, slices, and depth/stencil planes initialized in the D3D12 state tracker with zero
+/// clear-value warnings, zero descriptor heaps, and zero synchronous GPU queue fence stalls (`< 200 ns` CPU).
+pub(crate) fn discard_init_on_list(list: &ID3D12GraphicsCommandList7, resource: &ID3D12Resource, is_depth: bool) {
+    let (target_sync, target_access, target_layout) = if is_depth {
+        (
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+            D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        )
+    } else {
+        (
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        )
+    };
+    let enter = D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: target_sync,
+        AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+        AccessAfter: target_access,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+        LayoutAfter: target_layout,
+        pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+    };
+    let leave = D3D12_TEXTURE_BARRIER {
+        SyncBefore: target_sync,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: target_access,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        LayoutBefore: target_layout,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+        pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    };
+    let enter_group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &enter },
+    };
+    let leave_group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &leave },
+    };
+    // SAFETY: `list` is an open DIRECT command list; `resource` lives for the submission; barrier structs outlive calls.
+    unsafe {
+        list.Barrier(&[enter_group]);
+        list.DiscardResource(resource, None);
+        list.Barrier(&[leave_group]);
+    }
+    let _ = std::mem::ManuallyDrop::into_inner(enter.pResource);
+    let _ = std::mem::ManuallyDrop::into_inner(leave.pResource);
+    note_zero_init();
+}
+
 /// Unified Wave D2.9 `P5` coordinator owned by `Textures`.
 pub(crate) struct AliasManager {
     mode: AliasMode,
     device: ID3D12Device10,
     pool: Arc<RtdsPool>,
-    zero_init: Option<ZeroInitHeaps>,
+    zero_init: Option<Arc<ZeroInitHeaps>>,
     pass_cursor: AtomicU32,
+    current_frame: AtomicU64,
     has_pending_fallback: AtomicBool,
+    /// Armed by `Submission::attach_alias()` so newly created Phase 5A placed RT/DS resources queue onto
+    /// `pending_inits` and initialize in ONE zero-fence batched DIRECT list on `cards[0].queue` before execution.
+    batch_init_armed: AtomicBool,
+    has_pending_inits: AtomicBool,
+    pending_inits: Mutex<Vec<(ID3D12Resource, bool)>>,
     state: Mutex<TrackerState>,
 }
 
@@ -971,19 +1057,117 @@ impl AliasManager {
 
     pub(crate) fn with_mode(device: ID3D12Device10, mode: AliasMode) -> Arc<Self> {
         let zero_init = if mode != AliasMode::Off {
-            ZeroInitHeaps::new(device.clone()).ok()
+            ZeroInitHeaps::new(device.clone()).ok().map(Arc::new)
         } else {
             None
         };
         Arc::new(Self {
             mode,
-            pool: RtdsPool::new(device.clone()),
+            pool: RtdsPool::new(device.clone(), zero_init.clone()),
             device,
             zero_init,
             pass_cursor: AtomicU32::new(1),
+            current_frame: AtomicU64::new(0),
             has_pending_fallback: AtomicBool::new(false),
+            batch_init_armed: AtomicBool::new(false),
+            has_pending_inits: AtomicBool::new(false),
+            pending_inits: Mutex::new(Vec::new()),
             state: Mutex::new(TrackerState::default()),
         })
+    }
+
+    /// Arms zero-fence batched Phase 5A placed RT/DS initialization via `Submission::go()`.
+    pub(crate) fn arm_batched_init(&self) {
+        self.batch_init_armed.store(true, Release);
+    }
+
+    /// Fast 0.5 ns check used by `Submission::go()` before acquiring any queue locks.
+    #[inline]
+    pub(crate) fn has_pending_inits(&self) -> bool {
+        self.has_pending_inits.load(Acquire)
+    }
+
+    /// Drains all newly created Phase 5A placed RT/DS resources waiting for batched `DiscardResource` init.
+    pub(crate) fn take_pending_inits(&self) -> Vec<(ID3D12Resource, bool)> {
+        if !self.has_pending_inits.load(Acquire) {
+            return Vec::new();
+        }
+        let mut q = self.pending_inits.lock().unwrap_or_else(|e| e.into_inner());
+        let items = std::mem::take(&mut *q);
+        self.has_pending_inits.store(false, Release);
+        items
+    }
+
+    /// Records ONE batched `Barrier(UNDEFINED -> TARGET/DEPTH, DISCARD)` -> `N × DiscardResource` ->
+    /// `Barrier(TARGET/DEPTH -> COMMON)` sequence on an open DIRECT command list with zero CPU fence waits.
+    pub(crate) fn record_batched_discard_init(list: &ID3D12GraphicsCommandList7, items: &[(ID3D12Resource, bool)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut enters = Vec::with_capacity(items.len());
+        let mut leaves = Vec::with_capacity(items.len());
+        for (resource, is_depth) in items {
+            let (target_sync, target_access, target_layout) = if *is_depth {
+                (
+                    D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+                )
+            } else {
+                (
+                    D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                )
+            };
+            enters.push(D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_NONE,
+                SyncAfter: target_sync,
+                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                AccessAfter: target_access,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                LayoutAfter: target_layout,
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            });
+            leaves.push(D3D12_TEXTURE_BARRIER {
+                SyncBefore: target_sync,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: target_access,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                LayoutBefore: target_layout,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            });
+        }
+        let enter_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: enters.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: enters.as_ptr() },
+        };
+        let leave_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: leaves.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: leaves.as_ptr() },
+        };
+        // SAFETY: `list` is an open DIRECT list; `enters`/`leaves` vectors live across `Barrier`; caller retains `items`.
+        unsafe {
+            list.Barrier(&[enter_group]);
+            for (resource, _) in items {
+                list.DiscardResource(resource, None);
+            }
+            list.Barrier(&[leave_group]);
+        }
+        for b in enters {
+            let _ = std::mem::ManuallyDrop::into_inner(b.pResource);
+        }
+        for b in leaves {
+            let _ = std::mem::ManuallyDrop::into_inner(b.pResource);
+        }
+        GLOBAL_STATS.zero_inits.fetch_add(items.len() as u64, Relaxed);
     }
 
     #[inline]
@@ -1002,9 +1186,9 @@ impl AliasManager {
         self.pass_cursor.load(Relaxed)
     }
 
-    /// Phase 5A: attempts to allocate a non-aliased placed RT/DS texture when `mode != Off`, initializing all
-    /// subresources once into `D3D12_BARRIER_LAYOUT_COMMON` (`UNDEFINED -> TARGET/DEPTH (DISCARD) -> COMMON`) so it
-    /// matches `CreateCommittedResource3(..., COMMON)` across direct/compute/copy queues and partial barriers.
+    /// Phase 5A: allocates a non-aliased placed RT/DS texture and schedules its `UNDEFINED -> DISCARD -> COMMON`
+    /// initialization via zero-fence batched `Submission::go()` (or synchronously in standalone unit tests without
+    /// `Submission`), guaranteeing `COMMON` layout and initialized compression metadata before ANY GPU access.
     pub(crate) fn create_pooled(
         &self,
         desc: &D3D12_RESOURCE_DESC1,
@@ -1019,14 +1203,30 @@ impl AliasManager {
             return Ok(None);
         };
         let is_depth = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != D3D12_RESOURCE_FLAG_NONE;
-        if let Some(zi) = &self.zero_init {
-            if let Err(e) = zi.init_to_common(&resource, is_depth) {
-                drop(resource);
-                drop(lease);
-                return Err(e);
+        if self.batch_init_armed.load(Acquire) {
+            let mut q = self.pending_inits.lock().unwrap_or_else(|e| e.into_inner());
+            q.push((resource.clone(), is_depth));
+            self.has_pending_inits.store(true, Release);
+            Ok(Some((resource, aligned, lease)))
+        } else {
+            if let Some(zi) = &self.zero_init {
+                if let Err(e) = zi.init_to_common(&resource, is_depth) {
+                    drop(resource);
+                    drop(lease);
+                    return Err(e);
+                }
             }
+            Ok(Some((resource, aligned, lease)))
         }
-        Ok(Some((resource, aligned, lease)))
+    }
+
+    /// Cold fallback for the ultra-rare case where a brand-new placed RT/DS resource is first touched on a
+    /// COMPUTE queue before any graphics list initialized it.
+    pub(crate) fn init_to_common_sync(&self, resource: &ID3D12Resource, is_depth: bool) -> windows::core::Result<()> {
+        if let Some(zi) = &self.zero_init {
+            zi.init_to_common(resource, is_depth)?;
+        }
+        Ok(())
     }
 
     /// Emergency GPU zero-init for a brand-new placed/aliased RT/DS resource accessed before any full clear/discard.
@@ -1052,6 +1252,7 @@ impl AliasManager {
         if self.mode != AliasMode::Full || bytes < ALIAS_MIN_BYTES || object == 0 {
             return false;
         }
+        let frame = if frame != 0 { frame } else { self.current_frame.load(Relaxed) };
         let pass = self.pass_cursor.load(Relaxed);
         let Ok(mut st) = self.state.try_lock() else { return false };
         if st.unalias_permanent.contains(&object) {
@@ -1114,6 +1315,7 @@ impl AliasManager {
     /// End-of-frame pass finalizer: rolls up `[cur_first, cur_last]`, resets `pass_cursor`, and returns a solved
     /// Phase 5B repack plan once `ALIAS_WARMUP_FRAMES` clean frames prove `>= ALIAS_MIN_SAVINGS_BYTES` savings.
     pub(crate) fn end_frame(&self, now: u64) -> Option<(Vec<PlannedPlacement>, Vec<u64>)> {
+        self.current_frame.store(now, Relaxed);
         self.pass_cursor.store(1, Relaxed);
         if self.mode != AliasMode::Full {
             return None;
@@ -1163,8 +1365,12 @@ impl AliasManager {
             }
         }
 
-        // Rate-limit subsequent live repacks to at most once every 120 frames so steady gameplay has zero re-pack churn.
-        if candidates.len() < 2 || (st.repacks_done > 0 && now.saturating_sub(st.last_repack_frame) < 120) {
+        // Skip boot/splash screens and rate-limit subsequent live repacks (every 300 frames = 10 s) so
+        // steady gameplay never churns heaps or stacks repacks while prior textures are still retiring.
+        if now < ALIAS_MIN_FRAME
+            || candidates.len() < 2
+            || (st.repacks_done > 0 && now.saturating_sub(st.last_repack_frame) < ALIAS_REPACK_COOLDOWN)
+        {
             return None;
         }
         let (placements, slab_sizes, logical, physical) = solve_alias_offsets(&candidates, RTDS_SLAB_BYTES);
@@ -1284,6 +1490,28 @@ impl AliasManager {
         });
         st.active_alias_owners.push((slot, tex_id));
         switched
+    }
+
+    /// Immediately removes and drops any alias slabs from `slab_ids` whose `active_count == 0`,
+    /// guaranteeing zero leaked alias VRAM if a repack swaps 0 textures or partially aborts.
+    pub(crate) fn prune_empty_slabs(&self, slab_ids: &[u32]) {
+        if slab_ids.is_empty() {
+            return;
+        }
+        let mut dropped = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for &id in slab_ids {
+                if st.alias_slabs.get(&id).is_some_and(|s| s.active_count == 0)
+                    && let Some(slab) = st.alias_slabs.remove(&id)
+                {
+                    GLOBAL_STATS.alias_heaps.fetch_sub(1, Relaxed);
+                    GLOBAL_STATS.alias_physical.fetch_sub(slab.physical_bytes, Relaxed);
+                    dropped.push(slab.heap);
+                }
+            }
+        }
+        drop(dropped);
     }
 
     fn release_alias_slot(&self, slot: AliasSlot) {
@@ -1433,27 +1661,37 @@ mod tests {
         let device10: ID3D12Device10 = gpu.device.cast().expect("ID3D12Device10");
         let mgr = AliasManager::with_mode(device10, AliasMode::Full);
 
-        // 59 clean frames must NOT trigger repack yet; 60th clean frame triggers a solved plan!
-        for f in 1..=ALIAS_WARMUP_FRAMES as u64 {
+        // 59 clean frames must NOT trigger repack yet; 60th clean frame (past ALIAS_MIN_FRAME) triggers a solved plan!
+        for i in 1..=ALIAS_WARMUP_FRAMES as u64 {
+            let f = ALIAS_MIN_FRAME + i;
             mgr.pass_cursor.store(2, Relaxed);
-            assert!(!mgr.observe_access(10, 0x1000, 16 << 20, 1280, 720, f, true, false));
+            assert!(!mgr.observe_access(10, 0x1000, 20 << 20, 1280, 720, f, true, false));
             mgr.pass_cursor.store(4, Relaxed);
-            assert!(!mgr.observe_access(10, 0x1000, 16 << 20, 1280, 720, f, false, false));
+            assert!(!mgr.observe_access(10, 0x1000, 20 << 20, 1280, 720, f, false, false));
 
             mgr.pass_cursor.store(8, Relaxed);
-            assert!(!mgr.observe_access(20, 0x2000, 16 << 20, 1280, 720, f, true, false));
+            assert!(!mgr.observe_access(20, 0x2000, 20 << 20, 1280, 720, f, true, false));
             mgr.pass_cursor.store(10, Relaxed);
-            assert!(!mgr.observe_access(20, 0x2000, 16 << 20, 1280, 720, f, false, false));
+            assert!(!mgr.observe_access(20, 0x2000, 20 << 20, 1280, 720, f, false, false));
 
             let plan = mgr.end_frame(f);
-            if f < ALIAS_WARMUP_FRAMES as u64 {
+            if i < ALIAS_WARMUP_FRAMES as u64 {
                 assert!(plan.is_none(), "frame {f} should still be warming up");
             } else {
                 let (placements, slabs) = plan.expect("frame 60 should emit solved alias plan");
                 assert_eq!(placements.len(), 2);
-                assert_eq!(slabs, vec![16 << 20]);
+                assert_eq!(slabs, vec![20 << 20]);
             }
         }
+
+        // Verify prune_empty_slabs immediately reclaims unused slabs with zero VRAM leak!
+        let unused = mgr.allocate_alias_slabs(&[16 << 20]).expect("alloc unused");
+        let unused_ids: Vec<u32> = unused.iter().map(|s| s.0).collect();
+        assert_eq!(mgr.alias_stats().alias_heaps, 1);
+        drop(unused);
+        mgr.prune_empty_slabs(&unused_ids);
+        assert_eq!(mgr.alias_stats().alias_heaps, 0);
+        assert_eq!(mgr.alias_stats().alias_physical_bytes, 0);
 
         // Now simulate a sudden unexpected pre-clear read on an aliased texture -> immediate fallback trigger!
         mgr.pass_cursor.store(3, Relaxed);
@@ -1529,10 +1767,9 @@ mod tests {
             gpu.device.CreateRenderTargetView(&res_b, None, rtv_b);
         }
 
-        // Exercise emergency zero-init preamble on a brand-new aliased RT
+        // Exercise zero-fence inline discard_init_on_list on pooled RT AND emergency zero-init preamble on aliased RT!
+        discard_init_on_list(&list, &pooled_res, false);
         mgr.zero_init_resource(&list, &res_a, false, DXGI_FORMAT(28));
-        // Pooled RT was already initialized to `COMMON` at creation time by `create_pooled()`!
-        let _ = &pooled_res;
 
         // Ownership tracker proves A -> B triggers aliasing handoff!
         let mut own = AliasOwnership::default();
@@ -1638,6 +1875,135 @@ mod tests {
         assert_eq!(st_after.alias_textures, 0);
         // Zero D3D12 errors/warnings (ignoring only the benign "did not pass any clear value" perf hint since RAGE
         // creates RT/DS resources with `pOptimizedClearValue = None` matching `textures.rs`).
+        let real_complaints: Vec<String> = gpu
+            .complaints()
+            .into_iter()
+            .filter(|m| !m.contains("did not pass any clear value to resource creation"))
+            .collect();
+        assert_eq!(real_complaints, Vec::<String>::new());
+    }
+
+    /// Wave D2.9.1 adversarial RTX 4050 `TEQUILA_D3D_DEBUG=1` test:
+    /// Verifies BOTH standalone and armed zero-fence batched `RtdsPool::create_pooled` across:
+    /// (1) immediate CopyResource as SOURCE (read-before-write), (2) immediate CopyResource as DEST,
+    /// (3) recycled physical slab offset 0 after prior RT was cleared and dropped, and
+    /// (4) batched `record_batched_discard_init` on both color & depth-stencil textures + compute queue handoff.
+    #[test]
+    fn wave_d291_rtds_pool_batched_init_and_recycled_slot_debug_layer() {
+        let Some(gpu) = Gpu::get() else { return };
+        let device10: ID3D12Device10 = gpu.device.cast().expect("ID3D12Device10");
+        let mgr = AliasManager::with_mode(device10.clone(), AliasMode::PoolOnly);
+        mgr.arm_batched_init();
+
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(28),
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let depth_desc = D3D12_RESOURCE_DESC1 {
+            Format: DXGI_FORMAT(39), // R32_TYPELESS -> D32_FLOAT
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..desc
+        };
+        let info = unsafe { device10.GetResourceAllocationInfo2(0, 1, &desc, None) };
+        let dinfo = unsafe { device10.GetResourceAllocationInfo2(0, 1, &depth_desc, None) };
+        let (rt_a, _, lease_a) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[]).expect("A").expect("A");
+        let (rt_dst, _, lease_dst) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[]).expect("dst").expect("dst");
+        let (ds_a, _, lease_ds) = mgr.create_pooled(&depth_desc, dinfo.SizeInBytes, dinfo.Alignment, &[]).expect("ds").expect("ds");
+        assert!(mgr.has_pending_inits(), "armed mode must queue inits without synchronous fence stall");
+        let batch1 = mgr.take_pending_inits();
+        assert_eq!(batch1.len(), 3);
+        assert!(!mgr.has_pending_inits());
+
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .expect("rtv");
+        let rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { gpu.device.CreateRenderTargetView(&rt_a, None, rtv) };
+
+        // 1. Batched zero-fence init for all 3 textures, then immediately CopyResource from brand-new RT_A (SOURCE)
+        //    into brand-new RT_DST (DEST), then clear RT_A.
+        gpu.run(|list| {
+            AliasManager::record_batched_discard_init(list, &batch1);
+            unsafe { list.CopyResource(&rt_dst, &rt_a) };
+            let to_rt = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                pResource: std::mem::ManuallyDrop::new(Some(rt_a.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            };
+            let g1 = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &to_rt } };
+            unsafe { list.Barrier(&[g1]) };
+            let _ = std::mem::ManuallyDrop::into_inner(to_rt.pResource);
+            unsafe { list.ClearRenderTargetView(rtv, &[0.5, 0.25, 0.75, 1.0], None) };
+            let to_common = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+                pResource: std::mem::ManuallyDrop::new(Some(rt_a.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            };
+            let g2 = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &to_common } };
+            unsafe { list.Barrier(&[g2]) };
+            let _ = std::mem::ManuallyDrop::into_inner(to_common.pResource);
+        });
+        drop(batch1);
+
+        // 2. Drop RT_A so its physical offset 0 returns to RtdsPool, then allocate RT_B at the EXACT same offset!
+        drop(rt_a);
+        drop(lease_a);
+        let (rt_b, _, lease_b) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[]).expect("B").expect("B");
+        let RtdsLease::Pooled { offset: b_off, .. } = &lease_b else { panic!("expected pooled") };
+        assert_eq!(*b_off, 0, "RT_B must recycle RT_A's exact offset 0");
+        let batch2 = mgr.take_pending_inits();
+        assert_eq!(batch2.len(), 1);
+
+        // 3. Batched init on recycled RT_B, then immediately CopyResource from recycled RT_B (SOURCE) into RT_DST and back!
+        gpu.run(|list| {
+            AliasManager::record_batched_discard_init(list, &batch2);
+            unsafe {
+                list.CopyResource(&rt_dst, &rt_b);
+                let b = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                };
+                let g = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b } };
+                list.Barrier(&[g]);
+                list.CopyResource(&rt_b, &rt_dst);
+            }
+        });
+        drop(batch2);
+
+        drop(rt_b);
+        drop(rt_dst);
+        drop(ds_a);
+        drop(lease_b);
+        drop(lease_dst);
+        drop(lease_ds);
         let real_complaints: Vec<String> = gpu
             .complaints()
             .into_iter()

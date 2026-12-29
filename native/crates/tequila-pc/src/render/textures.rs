@@ -724,6 +724,14 @@ impl Tex {
         self.needs_init.swap(false, AcqRel)
     }
 
+    /// Cold fallback for compute-first access to an uninitialized placed RT/DS texture.
+    pub(crate) fn init_to_common_sync(&self) -> windows::core::Result<()> {
+        if let Some(lease) = &self._rtds_lease {
+            lease.init_to_common_sync(&self.resource, self.depth())?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn object(&self) -> usize {
         self.twin_object.load(Acquire)
@@ -1355,6 +1363,8 @@ pub(crate) struct Textures {
     frame: AtomicU64,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
+    /// Is told `(old_id, object)` when a live RT/DS texture is repacked into an Alias Heap or promoted back (`object == 0` = retired).
+    rebind: OnceLock<Box<dyn Fn(u32, usize) + Send + Sync>>,
     /// Is told the objects of depth textures whose lazy UAV twins were just materialized.
     twin_born: Arc<OnceLock<Box<dyn Fn(usize) + Send + Sync>>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
@@ -1446,6 +1456,7 @@ impl Textures {
             retained_after_retire: AtomicU64::new(0),
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
+            rebind: OnceLock::new(),
             twin_born: Arc::new(OnceLock::new()),
             left: OnceLock::new(),
         })
@@ -1454,6 +1465,11 @@ impl Textures {
     /// Who is told the object of each texture that is made, on the thread that needed it. (Once.)
     pub(crate) fn on_birth(&self, tell: Box<dyn Fn(usize) + Send + Sync>) {
         let _ = self.born.set(tell);
+    }
+
+    /// Who refreshes persistent SRV/UAV slots when a live RT/DS texture is repacked (`object != 0`) or forgets it (`object == 0`). (Once.)
+    pub(crate) fn on_rebind(&self, tell: Box<dyn Fn(u32, usize) + Send + Sync>) {
+        let _ = self.rebind.set(tell);
     }
 
     /// Who is told the object of each depth texture when its lazy UAV twin is materialized. (Once.)
@@ -1774,8 +1790,9 @@ impl Textures {
             // SAFETY: a texture just made; the name is copied.
             let _ = unsafe { resource.SetName(&name) };
         }
-        // Phase 5A pooled RTs are already initialized into `D3D12_BARRIER_LAYOUT_COMMON` at creation time;
-        // only Phase 5B aliased RTs defer initialization to their first `UNDEFINED + DISCARD` / zero-init pass.
+        // Phase 5B aliased RT/DS textures start in `D3D12_BARRIER_LAYOUT_UNDEFINED` and initialize inline on first GPU
+        // use (`UNDEFINED + DISCARD` clear or `discard_init_on_list`); Phase 5A non-aliased `RtdsPool` textures start
+        // directly in `D3D12_BARRIER_LAYOUT_COMMON` just like committed RTs (zero creation fence stalls).
         let needs_init = rtds_lease.as_ref().is_some_and(RtdsLease::is_aliased);
         Ok(Tex {
             resource,
@@ -2118,6 +2135,9 @@ impl Textures {
 
     fn retire(&self, t: Arc<Tex>) {
         self.alias.forget_texture(t.id);
+        if let Some(rebind) = self.rebind.get() {
+            rebind(t.id, 0);
+        }
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);
@@ -2441,13 +2461,9 @@ impl Textures {
     }
 
     /// Reverts any aliased RT/DS object that experienced an unexpected pre-clear read back to dedicated committed storage
-    /// under `Submission::still` (zero in-flight lists, views detached, zero corruption).
+    /// without stalling on `Submission::still()` (`Views::rebind_texture` refreshes persistent SRVs while `retire()` keeps
+    /// the old resource alive across `FRAMES = 6` in-flight frames).
     fn promote_alias_fallbacks(&self, fallbacks: &[(usize, u32)]) {
-        let Some(room) = self.room.get() else { return };
-        let old_ids: HashSet<u32> = fallbacks.iter().map(|&(_, id)| id).collect();
-        if room(&old_ids).is_err() {
-            return;
-        }
         for &(object, expected_id) in fallbacks {
             let Some(old) = self.get_raw(object).filter(|t| t.id == expected_id && t.is_aliased()) else { continue };
             let Ok(mut replacement) = self.make_placed_mode(old.title, None, true) else { continue };
@@ -2464,6 +2480,9 @@ impl Textures {
                     Published::Already(_) => None,
                 }
             };
+            if let Some(rebind) = self.rebind.get() {
+                rebind(expected_id, object);
+            }
             if let Some(tell) = self.born.get() {
                 tell(object);
             }
@@ -2473,9 +2492,9 @@ impl Textures {
         }
     }
 
-    /// Atomically migrates proven disjoint transient RT/DS targets into overlapping physical Alias Heaps under `Submission::still`.
+    /// Migrates proven disjoint single-mip transient RT/DS targets into overlapping physical Alias Heaps with
+    /// zero `Submission::still()` frame stalls and guaranteed zero-leak cleanup via `prune_empty_slabs`.
     fn apply_alias_repack(&self, placements: &[PlannedPlacement], slab_sizes: &[u64]) {
-        let Some(room) = self.room.get() else { return };
         // Snapshot still-live targets matching the exact proven `tex_id` and eligible criteria.
         let mut live_targets: Vec<(PlannedPlacement, Arc<Tex>)> = Vec::with_capacity(placements.len());
         {
@@ -2498,13 +2517,9 @@ impl Textures {
             return;
         }
         let Ok(slabs) = self.alias.allocate_alias_slabs(slab_sizes) else { return };
-        let old_ids: HashSet<u32> = live_targets.iter().map(|(_, t)| t.id).collect();
-        if room(&old_ids).is_err() {
-            return;
-        }
+        let slab_ids: Vec<u32> = slabs.iter().map(|s| s.0).collect();
         let mut swapped = 0usize;
         let mut logical_sum = 0u64;
-        let mut retired_now: Vec<Arc<Tex>> = Vec::with_capacity(live_targets.len());
         for (p, old) in live_targets {
             let Some(&(slab_id, ref heap, _)) = slabs.get(p.slab_idx) else { continue };
             let Ok(mut new_tex) = self.make_placed_mode(old.title, Some((slab_id, heap, p.offset, p.bytes)), false) else {
@@ -2526,23 +2541,23 @@ impl Textures {
             };
             if let Some(prev) = replaced {
                 self.alias.mark_aliased(old.id, new_id);
+                if let Some(rebind) = self.rebind.get() {
+                    rebind(old.id, p.object);
+                }
                 if let Some(tell) = self.born.get() {
                     tell(p.object);
                 }
                 logical_sum += p.bytes;
                 swapped += 1;
-                // Because `Submission::still` proved 0 in-flight lists and detached views, release immediately if unheld,
-                // else fall back to standard `retire`.
-                if Arc::strong_count(&prev) == 1 {
-                    retired_now.push(prev);
-                } else {
-                    self.retire(prev);
-                }
+                // Retire safely across `FRAMES = 6` in-flight GPU frames so active lists finish cleanly on `prev`,
+                // then drop `prev` and free its `RtdsPool` slab slices back to WDDM with zero frame stall!
+                self.retire(prev);
             }
         }
         let phys_sum: u64 = slabs.iter().map(|s| s.2).sum();
         drop(slabs);
-        drop(retired_now);
+        // Unconditionally prune any alias slab with `active_count == 0` so a partial/aborted repack can NEVER leak VRAM!
+        self.alias.prune_empty_slabs(&slab_ids);
         if swapped > 0 {
             tracing::info!(
                 swapped,
@@ -3308,7 +3323,7 @@ mod tests {
         let alias_on = super::super::alias_heap::alias_mode() != AliasMode::Off;
         assert_eq!(t1.is_rtds_placed(), alias_on, "1024x1024 RT placement must match LARP_PC_RTDS_ALIAS");
         assert_eq!(t2.is_rtds_placed(), alias_on);
-        assert!(!t1.needs_init(), "Phase 5A pooled RTs are initialized into COMMON at creation time");
+        assert!(!t1.needs_init(), "Phase 5A pooled RTs are guaranteed COMMON before first GPU access");
 
         // Pooled RT/DS textures MUST be excluded from reactive W0 cold demotion.
         let demoted = all.demote_cold_rtds(all.current_frame() + 2_000, 1);

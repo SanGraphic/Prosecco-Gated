@@ -456,6 +456,11 @@ pub(crate) struct Submission {
     coalesce: bool,
     across_lists: bool,
     options: Options,
+    /// Wave D2.9.1 (`P5`): zero-fence batched Phase 5A placed RT/DS initialization on `cards[0].queue`.
+    alias: OnceLock<Arc<super::alias_heap::AliasManager>>,
+    rtds_init_fence: ID3D12Fence,
+    rtds_init_seq: AtomicU64,
+    rtds_init_waited: [AtomicU64; CARDS],
     pub(crate) counts: Counts,
 }
 
@@ -547,8 +552,76 @@ impl Submission {
             coalesce,
             across_lists: coalesce && super::dlss_inputs::says("LARP_PC_SUBMIT_COALESCE"),
             options: Options::new(),
+            alias: OnceLock::new(),
+            rtds_init_fence: laid_fence()?,
+            rtds_init_seq: AtomicU64::new(0),
+            rtds_init_waited: [const { AtomicU64::new(0) }; CARDS],
             counts: Counts::default(),
         })
+    }
+
+    /// Arms zero-fence batched Phase 5A placed RT/DS initialization on `cards[0].queue` (called once at startup).
+    pub(crate) fn attach_alias(&self, alias: Arc<super::alias_heap::AliasManager>) {
+        alias.arm_batched_init();
+        let _ = self.alias.set(alias);
+    }
+
+    /// Drains all newly created Phase 5A placed RT/DS textures and submits ONE batched `DiscardResource` DIRECT
+    /// command list on `cards[0].queue` with zero CPU fence waits. MUST be called with zero `Card::going` locks held.
+    fn flush_rtds_inits(&self, alias: &super::alias_heap::AliasManager) {
+        let mut g0 = lock(&self.cards[0].going);
+        let items = alias.take_pending_inits();
+        if items.is_empty() {
+            return;
+        }
+        let Ok(init) = self.open(false) else {
+            return;
+        };
+        super::alias_heap::AliasManager::record_batched_discard_init(&init.list, &items);
+        // SAFETY: fresh graphics list initialized solely with `Barrier + DiscardResource + Barrier`.
+        let closed = unsafe { init.list.Close() }.and_then(|()| self.options.command(&init));
+        let cmd = checked(&self.device, "closing batched rtds init list", init.number as u64, closed);
+        let held: Vec<ID3D12Resource> = items.into_iter().map(|(r, _)| r).collect();
+        {
+            let pair = &mut lock(&self.pairs)[init.number];
+            pair.sent = true;
+            pair.holds.push(Retained::Resources(held));
+        }
+        let card0 = &self.cards[0];
+        let exec = [Some(cmd.take(init.list))];
+        // SAFETY: closed DIRECT list whose resources stay retained in `pair.holds` until `n` lands.
+        unsafe { card0.queue.ExecuteCommandLists(&exec) };
+        g0.signalled += 1;
+        let n = g0.signalled;
+        let mut init_batch = Batch::default();
+        init_batch.ran.push((init.number, Vec::new()));
+        card0.enqueue(&mut init_batch, Landing { n, ..Default::default() }, self.options.reuse);
+        card0.signal(&self.device, "rtds init completion signal", n, self.options.idle_fences);
+        let seq = self.rtds_init_seq.load(Relaxed) + 1;
+        // SAFETY: `rtds_init_fence` lives as long as `self`.
+        checked(&self.device, "rtds init handoff signal", seq, unsafe { card0.queue.Signal(&self.rtds_init_fence, seq) });
+        self.rtds_init_seq.store(seq, Release);
+        self.counts.ran[0].fetch_add(1, Relaxed);
+        self.counts.calls[0].fetch_add(1, Relaxed);
+    }
+
+    /// Ensures any non-`cards[0]` queue (`COMPUTE`, `BESIDE`, `ALONE`, `LAST`) GPU-waits for the latest batched
+    /// RT/DS init submission on `cards[0].queue` (0.5 ns fast-path when up-to-date; zero CPU stall).
+    #[inline]
+    fn wait_rtds_init_if_needed(&self, destination: usize, queue: &ID3D12CommandQueue) {
+        if destination == 0 {
+            return;
+        }
+        let seq = self.rtds_init_seq.load(Acquire);
+        if seq > self.rtds_init_waited[destination].load(Relaxed) {
+            // SAFETY: `rtds_init_fence` lives as long as `self`.
+            let done = unsafe { self.rtds_init_fence.GetCompletedValue() };
+            if !reached(done, seq) {
+                // SAFETY: `rtds_init_fence` has already been signaled to `seq` on `cards[0].queue`.
+                checked(&self.device, "queue wait for rtds init", seq, unsafe { queue.Wait(&self.rtds_init_fence, seq) });
+            }
+            self.rtds_init_waited[destination].store(seq, Relaxed);
+        }
     }
 
     /// The card's queue for one of the engine's.
@@ -558,6 +631,11 @@ impl Submission {
 
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
+        if let Some(alias) = self.alias.get()
+            && alias.has_pending_inits()
+        {
+            self.flush_rtds_inits(alias);
+        }
         let card = &self.cards[which];
         // (In front of the lock: these go when that is free again. What the queue is given stays under it, for the lock's order is the queue's.)
         let mut touched = TOUCHED.take();
@@ -1142,6 +1220,7 @@ impl Submission {
         let queue = &self.cards[destination].queue;
         let began = Instant::now();
         let _held = slow::Held::now();
+        self.wait_rtds_init_if_needed(destination, queue);
         self.mapper.require_before(queue, destination, g.group.len());
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };

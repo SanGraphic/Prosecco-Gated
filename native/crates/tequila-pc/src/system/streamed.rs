@@ -847,6 +847,16 @@ static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
 static LIVE_FIGURES: OnceLock<(&'static AtomicU64, &'static AtomicU64)> = OnceLock::new();
 
+/// Baseline and live-clamped RAGE `place::SHARES[0..10]` streaming eviction target (`1,717 MiB` on 6 GB).
+struct ShareTarget {
+    shares: [&'static AtomicU64; 10],
+    base_shares: [u64; 10],
+    base_target: u64,
+    current_target: AtomicU64,
+}
+
+static SHARE_TARGET: OnceLock<ShareTarget> = OnceLock::new();
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StreamPoolStats {
     pub(crate) used: u64,
@@ -855,15 +865,16 @@ pub(crate) struct StreamPoolStats {
     pub(crate) clamp_hits: u64,
 }
 
-/// Lock-free snapshot of live stream pool usage, active budget cap, slack, and proactive clamp hits.
+/// Lock-free snapshot of live stream pool usage, active target cap, slack, and proactive clamp hits.
 pub(crate) fn stream_pool_stats() -> StreamPoolStats {
-    let (used, cap) = LIVE_FIGURES
+    let (used, budget) = LIVE_FIGURES
         .get()
         .map_or((0, 0), |(used, budget)| (used.load(Relaxed), budget.load(Relaxed)));
+    let cap = SHARE_TARGET.get().map_or(budget, |s| s.current_target.load(Relaxed));
     StreamPoolStats {
         used,
         cap,
-        slack: cap.saturating_sub(used),
+        slack: budget.saturating_sub(used),
         clamp_hits: super::pool_size::clamp_hits(),
     }
 }
@@ -989,10 +1000,20 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         }
         // The engine shows less detail of what matters least of a kind that is over its budget. The pool itself stays as large as it is: what has to
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
+        let mut initial_target = budget;
         if let Some(target) = asked.and_then(|asked| asked.target).filter(|&target| target < budget) {
             shares(target, budget);
+            initial_target = target;
             tracing::info!("streamed memory: the engine aims for {} MiB, in a pool of {} MiB", target >> 20, budget >> 20);
         }
+        let share_ptrs: [&'static AtomicU64; 10] = std::array::from_fn(|i| figure(place::SHARES + 8 * i));
+        let base_shares: [u64; 10] = std::array::from_fn(|i| share_ptrs[i].load(Relaxed));
+        let _ = SHARE_TARGET.set(ShareTarget {
+            shares: share_ptrs,
+            base_shares,
+            base_target: initial_target,
+            current_target: AtomicU64::new(initial_target),
+        });
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
         let kept = kept_bytes();
         let mut pool = Pool::new(at, bytes, figures, awaited, kept);
@@ -1010,6 +1031,18 @@ pub(super) fn larger_than(bytes: u64) -> bool {
 
 /// A frame is over. (If somebody is at the pool just now, the next one is early enough.)
 pub(super) fn frame() {
+    if let Some(st) = SHARE_TARGET.get()
+        && st.base_target != 0
+    {
+        let cur = st.current_target.load(Relaxed);
+        let next = super::pool_size::target_frame(cur, st.base_target);
+        if next != cur {
+            for i in 0..10 {
+                st.shares[i].store(part_of(st.base_shares[i], next, st.base_target), Relaxed);
+            }
+            st.current_target.store(next, Relaxed);
+        }
+    }
     let Some(pool) = POOL.get().and_then(|pool| pool.try_lock().ok()) else { return };
     let now = pool.figures.budget.load(Relaxed);
     let next = super::pool_size::frame(now, pool.figures.used.load(Relaxed));

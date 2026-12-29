@@ -453,6 +453,16 @@ impl Renderer {
             }
         }));
         let of = Arc::downgrade(&views);
+        textures.on_rebind(Box::new(move |old_id, object| {
+            if let Some(views) = of.upgrade() {
+                if object != 0 {
+                    views.rebind_texture(old_id, object);
+                } else {
+                    views.forget_texture_views(old_id);
+                }
+            }
+        }));
+        let of = Arc::downgrade(&views);
         textures.on_twin(Box::new(move |object| {
             if let Some(views) = of.upgrade() {
                 views.twins_born(object);

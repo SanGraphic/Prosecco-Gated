@@ -238,6 +238,10 @@ pub(super) fn copy_pipeline_on() -> bool {
 const FINER_A_FRAME: u64 = 48 << 20;
 const FINER_A_FRAME_FAST: u64 = 96 << 20;
 const FINER_A_FRAME_OVER: u64 = 12 << 20;
+/// Gentle non-zero finer mip-upgrade cap when proactive local-VRAM clamping is active (`4 MiB/f` = 120 MiB/s):
+/// throttles speculative upgrades 3x below `FINER_A_FRAME_OVER` while guaranteeing the 16 staging `Chunk` buffers
+/// ALWAYS drain forward (preventing circular `reads` worker deadlock) and nearby walk-over textures stay sharp.
+const FINER_A_FRAME_CLAMPED: u64 = 4 << 20;
 const FINER_PAUSE_HYSTERESIS: u64 = 70 << 20;
 const SMALL_VRAM_THRESHOLD: u64 = 12 << 30;
 
@@ -298,7 +302,7 @@ fn pace_budgets_with_pause(
     at_once_mb: Option<u64>,
 ) -> (u64, u64) {
     let (finer, at_once) = pace_budgets(short, over_budget, finer_mb, at_once_mb);
-    if finer_paused { (0, at_once) } else { (finer, at_once) }
+    if finer_paused { (finer.min(FINER_A_FRAME_CLAMPED), at_once) } else { (finer, at_once) }
 }
 /// When none begins for so long, as while the game loads, the next frame is taken to have begun.
 const FRAME_MOST: Duration = Duration::from_millis(250);
@@ -1990,7 +1994,7 @@ impl Pace {
             }
             let paced = finer
                 && bytes > 0
-                && (finer_budget == 0 || self.spent > 0)
+                && self.spent > 0
                 && self.spent + bytes > finer_budget
                 && !urgent
                 && !self.hurried.contains(&handle);
@@ -2872,16 +2876,18 @@ mod tests {
         paused = update_finer_pause(paused, true, snap(headroom_target - (70 << 20)));
         assert!(!paused);
 
-        // 3. While paused (finer = 0), speculative finer upgrades pause while mandatory base loads still run immediately!
+        // 3. While throttled (`FINER_A_FRAME_CLAMPED = 4 MiB/f`, NEVER 0 so 16 staging Chunks can never deadlock!),
+        //    the first finer upgrade still drains forward to guarantee progress, subsequent finer upgrades pace to
+        //    the next frame, and mandatory base loads ALWAYS run immediately!
         let (finer_budget, at_once) = pace_budgets_with_pause(true, true, true, None, None);
-        assert_eq!((finer_budget, at_once), (0, AT_ONCE_OVER));
+        assert_eq!((finer_budget, at_once), (FINER_A_FRAME_CLAMPED, AT_ONCE_OVER));
         let mut pace = Pace::default();
         pace.turn(1, Instant::now());
-        // Job 1: speculative finer upgrade (paused)
+        // Job 1: first finer upgrade (4 MiB -> drains forward so staging chunks never stall!)
         // Job 2: mandatory base load (must run!)
-        // Job 3: speculative finer upgrade (paused)
+        // Job 3: second finer upgrade (exceeds 4 MiB/f -> paced to next frame!)
         // Job 4: mandatory base load (must run!)
-        let jobs = [(1, true, 8 << 20), (2, false, 4 << 20), (3, true, 8 << 20), (4, false, 4 << 20)];
-        assert_eq!(pace.picks_with(jobs.into_iter(), finer_budget, at_once), vec![false, true, false, true]);
+        let jobs = [(1, true, 4 << 20), (2, false, 4 << 20), (3, true, 8 << 20), (4, false, 4 << 20)];
+        assert_eq!(pace.picks_with(jobs.into_iter(), finer_budget, at_once), vec![true, true, false, true]);
     }
 }

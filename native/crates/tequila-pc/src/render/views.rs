@@ -542,6 +542,9 @@ pub(crate) struct Views {
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Persistent UAV views of depth textures whose lazy UAV twins have not been materialized yet.
     unborn_twins: Mutex<Map<usize, Vec<Unborn>>>,
+    /// Persistent SRV/UAV slots pointing to live RT/DS textures (`tex.id`), so Phase 5B live alias repacking
+    /// and fallback promotion can atomically rebind descriptors without stalling on `Submission::still()`.
+    ours_views: Mutex<Map<u32, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
     /// The handle each slot shows, or showed last, a texture of the files of.
@@ -724,6 +727,7 @@ impl Views {
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             unborn: Mutex::default(),
             unborn_twins: Mutex::default(),
+            ours_views: Mutex::default(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
@@ -1791,6 +1795,29 @@ impl Views {
         n
     }
 
+    /// Refreshes any persistent SRV/UAV slots currently showing `old_id` onto the new texture published for `object`
+    /// (used by Wave D2.9 Phase 5B live alias repacking & fallback promotion without stalling on `Submission::still()`).
+    pub(crate) fn rebind_texture(&self, old_id: u32, object: usize) {
+        let Some(all) = self.ours_views.lock().unwrap_or_else(|e| e.into_inner()).remove(&old_id) else { return };
+        for v in all {
+            {
+                let _making = self.places.making(v.slot);
+                if self.turns[v.slot as usize].load(Relaxed) != v.turn {
+                    continue;
+                }
+                self.own(v.slot, object, &v.shape, v.words.as_ref(), v.unordered);
+            }
+            self.tell_borrowers(v.slot);
+        }
+    }
+
+    /// Drops stale tracked descriptor records when an RT/DS texture retires cleanly.
+    pub(crate) fn forget_texture_views(&self, id: u32) {
+        if let Ok(mut tracked) = self.ours_views.try_lock() {
+            tracked.remove(&id);
+        }
+    }
+
     /// Something is done with the texture of an object for the first time: the slots that were to show it do from now on.
     pub(crate) fn born(&self, object: usize) {
         let Some(all) = self.unborn().remove(&object) else { return };
@@ -2244,13 +2271,22 @@ impl Views {
                 return;
             }
         }
+        let orig_words = words;
         if let Some(tex) = &tex
             && let Some((words, part)) = tex.view(words, unordered)
         {
             if self.options.ring && Self::of_ring(slot) {
                 self.texture_of[slot as usize].store(tex.id, Relaxed);
             } else {
-                self.turn(slot, Some(Keep::Ours(tex.clone())));
+                let turn = self.turn(slot, Some(Keep::Ours(tex.clone())));
+                if tex.flags & (super::textures::TARGET | super::textures::DEPTH) != 0 {
+                    let mut tracked = self.ours_views.lock().unwrap_or_else(|e| e.into_inner());
+                    let list = tracked.entry(tex.id).or_default();
+                    if list.len() > 64 {
+                        list.retain(|v| self.turns[v.slot as usize].load(Relaxed) == v.turn);
+                    }
+                    list.push(Unborn { slot, turn, shape: *shape, words: orig_words.copied(), unordered });
+                }
             }
             self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
         } else {

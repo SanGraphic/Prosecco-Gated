@@ -16,7 +16,6 @@
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::alias_heap::{AliasManager, AliasOwnership, AliasSlot};
 use super::decode::Part;
@@ -1429,12 +1428,14 @@ impl Tracker {
     /// The same in front of a draw or dispatch of the engine's: what waits is what it said.
     pub(crate) fn emit_said(&mut self, list: &ID3D12GraphicsCommandList7) {
         if !self.pending_zero_init.is_empty() {
-            if let Some(alias) = &self.alias {
-                for tex in self.pending_zero_init.drain(..) {
-                    if tex.take_needs_init() {
-                        if !self.compute {
-                            alias.zero_init_resource(list, &tex.resource, tex.depth(), DXGI_FORMAT(tex.format as i32));
-                        }
+            for tex in self.pending_zero_init.drain(..) {
+                if tex.take_needs_init() {
+                    if !self.compute {
+                        super::alias_heap::discard_init_on_list(list, &tex.resource, tex.depth());
+                    } else {
+                        let _ = tex.init_to_common_sync();
+                    }
+                    if let Some(alias) = &self.alias {
                         alias.observe_access(
                             tex.id,
                             tex.object(),
@@ -1447,8 +1448,6 @@ impl Tracker {
                         );
                     }
                 }
-            } else {
-                self.pending_zero_init.clear();
             }
         }
         if self.pending.changes.is_empty() && self.waits.none() {
@@ -1481,17 +1480,19 @@ impl Tracker {
                     let tex = &state.tex;
                     let is_rtds = tex.flags & (super::textures::TARGET | super::textures::DEPTH) != 0;
                     if is_rtds {
-                        let is_clear_enter = c.from == Layout::Home && matches!(c.to, Layout::Target | Layout::Depth) && c.discard;
+                        let is_clear_enter =
+                            c.from == Layout::Home && matches!(c.to, Layout::Target | Layout::Depth) && c.discard && c.range.is_none();
                         if tex.needs_init() {
                             if is_clear_enter {
-                                // First GPU use is an unconditional clear/discard: `UNDEFINED + DISCARD` initializes metadata for free!
+                                // First GPU use is an unconditional whole-resource clear: `UNDEFINED + DISCARD` initializes metadata for free!
                                 tex.take_needs_init();
                                 force_undefined = true;
-                            } else if !compute
-                                && let Some(alias) = &self.alias
-                                && tex.take_needs_init()
-                            {
-                                alias.zero_init_resource(list, &tex.resource, tex.depth(), DXGI_FORMAT(tex.format as i32));
+                            } else if !compute {
+                                if tex.take_needs_init() {
+                                    super::alias_heap::discard_init_on_list(list, &tex.resource, tex.depth());
+                                }
+                            } else if tex.take_needs_init() {
+                                let _ = tex.init_to_common_sync();
                             }
                         }
                         if let Some(slot) = c.alias_slot

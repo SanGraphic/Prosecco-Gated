@@ -30,7 +30,9 @@ const SHORT_OF_MEMORY: [u64; 2] = [2 * GIB, 3 * GIB];
 /// The engine keeps the free pages of 64 KiB as a number of 16 bits with a sign.
 const MOST_FREE_PAGES: u64 = 0x7fff;
 const SMALL_VRAM_THRESHOLD: u64 = 12 * GIB;
-const STREAM_FLOOR: u64 = 1152 << 20;
+/// Minimum proactive `place::SHARES` streaming eviction target on 6 GB cards (1,280 MiB — matches cnf's ~1.3–1.5 GB
+/// band while keeping near-camera textures crisp and NEVER clamping hard `place::BUDGET`).
+const STREAM_FLOOR: u64 = 1280 << 20;
 const HYSTERESIS_BYTES: u64 = 96 << 20;
 const STEP_DOWN: u64 = 32 << 20;
 const STEP_INTERVAL_FRAMES: u64 = 15;
@@ -232,17 +234,16 @@ pub(crate) fn clamp_hits() -> u64 {
     CLAMP_HITS.load(Relaxed)
 }
 
-/// A frame is over: how large the pool is to be now that it is `now`, with `used` bytes in use.
-pub(super) fn frame(now: u64, used: u64) -> u64 {
-    static SEEN: AtomicU64 = AtomicU64::new(0);
-    let own = OWN.load(Relaxed);
+/// Proactive per-frame clamp over RAGE's native `place::SHARES` streaming eviction target (`base_target` = `1,717 MiB`
+/// on 6 GB) while leaving the hard `place::BUDGET` (`3,977 MiB`) untouched so mandatory allocations never refuse/deadlock.
+pub(super) fn target_frame(cur_target: u64, base_target: u64) -> u64 {
     let mut state = ClampState {
         step_cooldown: CLAMP_STEP_COOLDOWN.load(Relaxed),
         relax_calm: CLAMP_RELAX_CALM.load(Relaxed),
     };
     if let Some(step) = proactive_clamp_step(
-        now,
-        own,
+        cur_target,
+        base_target,
         LOCAL_USED.load(Relaxed),
         STREAM_VRAM_USED.load(Relaxed),
         HEADROOM_TARGET.load(Relaxed),
@@ -261,7 +262,15 @@ pub(super) fn frame(now: u64, used: u64) -> u64 {
     CLAMP_STEP_COOLDOWN.store(0, Relaxed);
     CLAMP_RELAX_CALM.store(0, Relaxed);
     ACTIVE_TARGET_CAP.store(0, Relaxed);
+    base_target
+}
 
+/// A frame is over: how large the hard pool (`place::BUDGET`) is to be now that it is `now`, with `used` bytes in use.
+/// Note: on `< 12 GiB` GPUs, `place::BUDGET` stays untouched (`BEGAN`) while proactive clamping scales `place::SHARES`
+/// via [`target_frame`] so mandatory world/car/map/phone allocations never hard-fail.
+pub(super) fn frame(now: u64, used: u64) -> u64 {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let own = OWN.load(Relaxed);
     let (usual, may) = (BEGAN.load(Acquire), CARD[1].load(Relaxed));
     if usual == 0 || may == 0 {
         return now;

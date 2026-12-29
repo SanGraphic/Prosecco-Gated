@@ -16,7 +16,9 @@
 use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
+use super::alias_heap::{AliasManager, AliasOwnership, AliasSlot};
 use super::decode::Part;
 use super::fast::Map;
 use super::textures::Tex;
@@ -307,6 +309,8 @@ struct Change {
     deny_srv: bool,
     /// The previous list left this UAV at home. No command in this list has needed it yet.
     restored: bool,
+    /// Wave D2.9 (`P5`): optional physical alias placement slot when backed by `TransientAliasHeap`.
+    alias_slot: Option<AliasSlot>,
 }
 
 /// What a dispatch does to a plane of a depth texture whose twins shaders write.
@@ -501,12 +505,27 @@ impl Pending {
     }
 }
 
-/// One texture barrier.
-fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>, discard: bool, compute: bool, wide_home: bool, deny_srv: bool) -> D3D12_TEXTURE_BARRIER {
+/// One texture barrier. When `force_undefined` is true (placed/aliased RT/DS first-use or alias handoff),
+/// ALWAYS emits `LayoutBefore = UNDEFINED, AccessBefore = NO_ACCESS, Flags = DISCARD` regardless of `narrow()`.
+fn barrier(
+    resource: usize,
+    from: Layout,
+    to: Layout,
+    range: Option<Range>,
+    discard: bool,
+    compute: bool,
+    wide_home: bool,
+    deny_srv: bool,
+    force_undefined: bool,
+) -> D3D12_TEXTURE_BARRIER {
     let use_narrow = !wide_home && narrow();
-    if use_narrow && discard && from == Layout::Home && matches!(to, Layout::Target | Layout::Depth) {
-        let (before_sync, _) = from.uses_narrow(compute, deny_srv);
-        let (after, does) = to.uses_narrow(compute, deny_srv);
+    if (force_undefined || (use_narrow && discard)) && from == Layout::Home && matches!(to, Layout::Target | Layout::Depth) {
+        let before_sync = if force_undefined {
+            D3D12_BARRIER_SYNC_ALL
+        } else {
+            from.uses_narrow(compute, deny_srv).0
+        };
+        let (after, does) = if use_narrow { to.uses_narrow(compute, deny_srv) } else { to.uses() };
         return D3D12_TEXTURE_BARRIER {
             SyncBefore: before_sync,
             SyncAfter: after,
@@ -618,6 +637,7 @@ impl Change {
             discard: false,
             deny_srv: tex.flags & (D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as u32) != 0,
             restored: false,
+            alias_slot: tex.alias_slot(),
         }
     }
 
@@ -660,7 +680,7 @@ impl Change {
     fn of_twins(&self, from: Layout, to: Layout, compute: bool) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
         let (twins, of, parts) = (self.twins, self.range, self.parts());
         (parts.planes[0]..parts.planes[0] + parts.planes[1])
-            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r }), false, compute, false, false))
+            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r }), false, compute, false, false, false))
     }
 
     /// Whether the two have a subresource in common (of the same texture).
@@ -745,10 +765,20 @@ pub(crate) struct Tracker {
     scratch_before: Vec<D3D12_TEXTURE_BARRIER>,
     scratch_after: Vec<D3D12_TEXTURE_BARRIER>,
     scratch_starts: Vec<usize>,
+    /// Wave D2.9 (`P5`): pass-lifetime observer & per-list alias slab active-owner tracker.
+    alias: Option<Arc<AliasManager>>,
+    alias_owners: AliasOwnership,
+    pending_zero_init: Vec<Arc<Tex>>,
     pub(crate) counts: Counts,
 }
 
 impl Tracker {
+    /// Attaches the shared RT/DS `AliasManager` so `Tracker` records pass lifetimes, runs first-use zero-init
+    /// preambles for uninitialized placed RT/DS targets read before clear, and emits aliasing handoff barriers.
+    pub(crate) fn with_alias(mut self, alias: Arc<AliasManager>) -> Self {
+        self.alias = Some(alias);
+        self
+    }
     /// Compute lists return UAVs to COMMON before bring_rows, even when the engine splits a list.
     pub(crate) fn recording(compute_queue: bool) -> Self {
         let elide = super::dlss_inputs::says("LARP_PC_LAYOUT_ELIDE");
@@ -953,6 +983,9 @@ impl Tracker {
     /// (so a per-texture `D3D12_TEXTURE_BARRIER` or `UAV_SELF` wait strictly covers it without needing a redundant full-GPU global barrier).
     #[inline]
     pub(crate) fn state(&mut self, tex: &Arc<Tex>, range: Range, written: bool, now: bool) -> bool {
+        if !written && tex.needs_init() {
+            self.pending_zero_init.push(tex.clone());
+        }
         // Lighting begins with hundreds of first reads before the first write.
         // No texture can have left Home or be bound without an entry.
         if self.lighting && !written && self.states.is_empty() {
@@ -1102,6 +1135,9 @@ impl Tracker {
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
+        if tex.needs_init() {
+            self.pending_zero_init.push(tex.clone());
+        }
         if let Some(state) = self.states.get_mut(&tex.id) {
             Self::turn(&mut self.pending, &mut self.waits, &mut self.in_place_wrote, state, range, self.compute, |_, _| Layout::Home);
         }
@@ -1157,6 +1193,9 @@ impl Tracker {
     fn begin_list(&mut self, waited: bool, lazy: bool) {
         self.emitted = false;
         self.settled = false;
+        if !self.carried {
+            self.alias_owners.clear();
+        }
         if self.carried {
             for state in self.states.values_mut() {
                 for i in 0..state.now.len() {
@@ -1256,6 +1295,8 @@ impl Tracker {
     /// A list ends: everything goes home. Its [`Self::written`].
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
         self.carried = false;
+        self.alias_owners.clear();
+        self.pending_zero_init.clear();
         self.sleeping.clear();
         let written = self.written();
         self.bound.clear();
@@ -1278,6 +1319,8 @@ impl Tracker {
         self.sleeping.clear();
         self.pending.clear();
         self.waits.clear();
+        self.alias_owners.clear();
+        self.pending_zero_init.clear();
     }
 
     /// The textures that left home in this segment.
@@ -1385,6 +1428,29 @@ impl Tracker {
 
     /// The same in front of a draw or dispatch of the engine's: what waits is what it said.
     pub(crate) fn emit_said(&mut self, list: &ID3D12GraphicsCommandList7) {
+        if !self.pending_zero_init.is_empty() {
+            if let Some(alias) = &self.alias {
+                for tex in self.pending_zero_init.drain(..) {
+                    if tex.take_needs_init() {
+                        if !self.compute {
+                            alias.zero_init_resource(list, &tex.resource, tex.depth(), DXGI_FORMAT(tex.format as i32));
+                        }
+                        alias.observe_access(
+                            tex.id,
+                            tex.object(),
+                            tex.bytes,
+                            tex.title.width,
+                            tex.title.height,
+                            0,
+                            false,
+                            tex.is_aliased(),
+                        );
+                    }
+                }
+            } else {
+                self.pending_zero_init.clear();
+            }
+        }
         if self.pending.changes.is_empty() && self.waits.none() {
             return;
         }
@@ -1408,28 +1474,92 @@ impl Tracker {
             // What hands texels to twins or back has the copy between two barriers: both sides at home, then where they go.
             self.scratch_before.clear();
             self.scratch_after.clear();
+            let mut need_alias_flush = false;
             for c in of {
+                let mut force_undefined = false;
+                if let Some(state) = self.states.get(&c.id) {
+                    let tex = &state.tex;
+                    let is_rtds = tex.flags & (super::textures::TARGET | super::textures::DEPTH) != 0;
+                    if is_rtds {
+                        let is_clear_enter = c.from == Layout::Home && matches!(c.to, Layout::Target | Layout::Depth) && c.discard;
+                        if tex.needs_init() {
+                            if is_clear_enter {
+                                // First GPU use is an unconditional clear/discard: `UNDEFINED + DISCARD` initializes metadata for free!
+                                tex.take_needs_init();
+                                force_undefined = true;
+                            } else if !compute
+                                && let Some(alias) = &self.alias
+                                && tex.take_needs_init()
+                            {
+                                alias.zero_init_resource(list, &tex.resource, tex.depth(), DXGI_FORMAT(tex.format as i32));
+                            }
+                        }
+                        if let Some(slot) = c.alias_slot
+                            && c.from == Layout::Home
+                            && matches!(c.to, Layout::Target | Layout::Depth)
+                        {
+                            let list_switched = self.alias_owners.activate(slot, c.id);
+                            let global_switched = self.alias.as_ref().is_some_and(|a| a.activate_alias_owner(slot, c.id));
+                            if list_switched || global_switched {
+                                need_alias_flush = true;
+                                force_undefined = true;
+                            } else if c.discard {
+                                force_undefined = true;
+                            }
+                        }
+                        if let Some(alias) = &self.alias
+                            && c.to != Layout::Home
+                        {
+                            alias.observe_access(
+                                tex.id,
+                                tex.object(),
+                                tex.bytes,
+                                tex.title.width,
+                                tex.title.height,
+                                0,
+                                is_clear_enter,
+                                tex.is_aliased(),
+                            );
+                        }
+                    }
+                }
                 if !c.hands_over() {
-                    if c.discard && narrow() && c.from == Layout::Home && matches!(c.to, Layout::Target | Layout::Depth) {
+                    if (force_undefined || (c.discard && narrow())) && c.from == Layout::Home && matches!(c.to, Layout::Target | Layout::Depth) {
                         self.counts.discarded += 1;
                     }
-                    self.scratch_before.push(barrier(c.resource, c.from, c.to, c.range, c.discard, compute, false, c.deny_srv));
+                    self.scratch_before.push(barrier(c.resource, c.from, c.to, c.range, c.discard, compute, false, c.deny_srv, force_undefined));
                     continue;
                 }
                 match (c.from, c.to) {
                     (Layout::Written, to) => {
                         self.scratch_before.extend(c.of_twins(Layout::Written, Layout::Home, compute));
                         if to != Layout::Home {
-                            self.scratch_after.push(barrier(c.resource, Layout::Home, to, c.range, false, compute, false, c.deny_srv));
+                            self.scratch_after.push(barrier(c.resource, Layout::Home, to, c.range, false, compute, false, c.deny_srv, false));
                         }
                     }
                     (from, _) => {
                         if from != Layout::Home {
-                            self.scratch_before.push(barrier(c.resource, from, Layout::Home, c.range, false, compute, false, c.deny_srv));
+                            self.scratch_before.push(barrier(c.resource, from, Layout::Home, c.range, false, compute, false, c.deny_srv, false));
                         }
                         self.scratch_after.extend(c.of_twins(Layout::Home, Layout::Written, compute));
                     }
                 }
+            }
+            if need_alias_flush {
+                // Enhanced Barriers aliasing flush: synchronize & invalidate prior overlapping alias owner's writes.
+                let flush = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                };
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &flush },
+                };
+                // SAFETY: `flush` lives for the duration of the Barrier call.
+                unsafe { list.Barrier(&[group]) };
             }
             let hands = of.iter().filter(|c| c.copies()).count() as u64;
             if hands == 0 {

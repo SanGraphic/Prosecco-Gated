@@ -4,7 +4,7 @@
 //! before anything is made: a card that is not enough is named together with all it lacks.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -102,19 +102,67 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
+/// Safety headroom kept below physical VRAM on < 12 GiB cards before proactive stream clamping triggers.
+pub(crate) const SAFETY_HEADROOM_BYTES: u64 = 350 << 20;
+const SMALL_VRAM_THRESHOLD: u64 = 12 << 30;
+const DXGI_SLACK_CAP_BYTES: u64 = 450 << 20;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LocalVram {
+    pub(crate) used: u64,
+    pub(crate) dxgi_budget: u64,
+    pub(crate) physical: u64,
+    pub(crate) headroom_target: u64,
+}
+
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 /// Cached bytes by which local VRAM usage exceeds the DXGI budget (`used.saturating_sub(room)`).
-static OVER_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 /// Cached latest local VRAM usage (bytes) from DXGI local-memory queries.
-static LAST_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_USED: AtomicU64 = AtomicU64::new(0);
+/// Cached latest local DXGI budget (bytes, after any player limit).
+static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
+/// Cached proactive headroom target (bytes) computed from physical VRAM and DXGI budget.
+static LAST_HEADROOM: AtomicU64 = AtomicU64::new(0);
 
 /// Until when it counts as short whatever Windows says, for memory was refused ([`again`]).
 static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Updates cached over-budget pressure from a fresh DXGI local-memory query.
+pub(crate) fn compute_headroom_target(dxgi_budget: u64, physical: u64) -> u64 {
+    if physical > 0 && physical < SMALL_VRAM_THRESHOLD {
+        let phys_cap = physical.saturating_sub(SAFETY_HEADROOM_BYTES);
+        if dxgi_budget > 0 {
+            phys_cap.min(dxgi_budget.saturating_add(DXGI_SLACK_CAP_BYTES))
+        } else {
+            phys_cap
+        }
+    } else {
+        dxgi_budget
+    }
+}
+
+/// Updates cached over-budget pressure and proactive headroom snapshot from a fresh DXGI local-memory query.
 pub(super) fn note_memory(used: u64, room: u64) {
+    let physical = physical_vram_bytes();
+    let headroom = compute_headroom_target(room, physical);
     LAST_USED.store(used, Relaxed);
+    LAST_BUDGET.store(room, Relaxed);
+    LAST_HEADROOM.store(headroom, Relaxed);
     OVER_BUDGET.store(used.saturating_sub(room), Relaxed);
+}
+
+/// Lock-free snapshot of the card's latest local VRAM usage, DXGI budget, physical VRAM, and headroom target.
+pub(crate) fn local_vram_snapshot() -> LocalVram {
+    let used = LAST_USED.load(Relaxed);
+    let dxgi_budget = LAST_BUDGET.load(Relaxed);
+    let physical = physical_vram_bytes();
+    let stored_headroom = LAST_HEADROOM.load(Relaxed);
+    let headroom_target = if stored_headroom > 0 {
+        stored_headroom
+    } else {
+        compute_headroom_target(dxgi_budget, physical)
+    };
+    LocalVram { used, dxgi_budget, physical, headroom_target }
 }
 
 /// Cached bytes over the local DXGI budget (`0` while within budget).
@@ -998,6 +1046,18 @@ mod tests {
         }
         assert_eq!(space.bytes_on_card() > 0, direct);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wave_d29_local_vram_headroom_target_calculation() {
+        // RTX 4050 6 GB: 5,920 MiB physical, 5,152 MiB DXGI budget -> min(5920-350, 5152+450) = 5,570 MiB.
+        assert_eq!(compute_headroom_target(5152 << 20, 5920 << 20), 5570 << 20);
+        // If Windows lowers DXGI budget under background pressure, dxgi_budget + 450 MiB governs.
+        assert_eq!(compute_headroom_target(4800 << 20, 5920 << 20), 5250 << 20);
+        // Zero DXGI budget falls back to physical - 350 MiB.
+        assert_eq!(compute_headroom_target(0, 5920 << 20), 5570 << 20);
+        // >= 12 GiB cards pass through DXGI budget directly (proactive clamping inactive).
+        assert_eq!(compute_headroom_target(14_000 << 20, 16 << 30), 14_000 << 20);
     }
 
     #[test]

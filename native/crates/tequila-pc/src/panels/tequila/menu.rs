@@ -11,7 +11,7 @@ use tequila_input::mnk;
 use tequila_overlay::overlay::{self, Band, MenuHit, Panel, Row, Span, Tone, advisor};
 
 use super::controls;
-use crate::panels::f1;
+use crate::panels::{f1, vram_delta};
 use crate::render;
 use crate::render::shafts::{self, AirStatus, Delivery};
 use crate::settings::{self, Shown};
@@ -90,7 +90,18 @@ pub(super) struct Menu {
 fn page_of(def: &Setting) -> usize {
     use larp_game::settings::Page;
     match def.key {
-        "rr_preset" => return PICTURE_PAGE,
+        "rr_preset"
+        | "global_illumination_quality"
+        | "reflection_quality"
+        | "rt_local_shadows"
+        | "rt_directional_shadows"
+        | "bvh_quality"
+        | "volumetrics_raymarch_resolution_unclamped"
+        | "directional_shadow_quality"
+        | "local_shadow_quality"
+        | "shadow_soft_shadows"
+        | "shadow_alpha_shadow_quality"
+        | "shadow_particle_shadows" => return PICTURE_PAGE,
         "exposure" | "hdr_brightness_multiplier" | "hdr_peak_nits" => return HDR_FX_PAGE,
         _ => {}
     }
@@ -157,6 +168,29 @@ fn text(o: &Shown, pick: Pick) -> String {
         None if target.in_block() => format!("title ({})", o.usual),
         None => format!("default ({})", o.usual),
     }
+}
+
+fn raw_choice_text(o: &Shown, pick: Pick) -> &str {
+    pick.map_or("default", |i| o.def.choices[i].text)
+}
+
+fn delta_tone(delta_mib: i32) -> Tone {
+    if delta_mib < 0 {
+        Tone::Now
+    } else if delta_mib > 0 {
+        Tone::Rgb([255, 132, 102])
+    } else {
+        Tone::Value
+    }
+}
+
+fn preview_delta(o: &Shown, edit: Option<usize>, res: [u32; 2]) -> Option<i32> {
+    if !vram_delta::enabled() || o.fixed.is_some() {
+        return None;
+    }
+    let baseline = raw_choice_text(o, o.running);
+    let candidate = edit.map_or_else(|| raw_choice_text(o, o.pick), |e| raw_choice_text(o, pick(e)));
+    vram_delta::delta_mib(o.def.key, baseline, candidate, res)
 }
 
 /// What the player sees at once while he goes through the choices, before one is kept.
@@ -582,14 +616,35 @@ impl Menu {
         let list = on_page(self.page);
         let at = self.cursor[self.page].min(list.len().saturating_sub(1));
         let top = self.top[self.page].min(at);
+        let res = settings::current_output_size();
+        let selected = list.get(at);
+        let active_edit = self.edit;
+        let est_mib = vram_delta::estimated_total_mib(res, |key| {
+            if let (Some(sel), Some(e)) = (selected, active_edit)
+                && sel.def.key == key
+                && sel.fixed.is_none()
+            {
+                return Some(raw_choice_text(sel, pick(e)).to_owned());
+            }
+            settings::running_value(key)
+        });
+        let active_delta = selected.and_then(|o| preview_delta(o, active_edit, res));
         let about = match self.page {
-            PICTURE_PAGE => "Display, performance, upscaling, and world density.",
+            PICTURE_PAGE => "Display, upscaling, RT, and world density.",
             HDR_FX_PAGE => "HDR, camera, screen effects, and overlay options.",
             UNTESTED_PAGE => "Read by the title; their effect on this host is not known.",
             _ => "Options only the native way to run the game has.",
         };
+        let subtitle = if vram_delta::enabled() && matches!(self.page, PICTURE_PAGE | UNTESTED_PAGE) {
+            match active_delta.filter(|&d| d != 0) {
+                Some(d) => format!("Est. VRAM: {est_mib} MB ({}) | {about}", vram_delta::format_delta(d)),
+                None => format!("Est. VRAM: {est_mib} MB | {about}"),
+            }
+        } else {
+            about.to_owned()
+        };
         let count = span(WHEN_AT + 6, format!("{}/{}", (at + 1).min(list.len()), list.len()), Tone::Dim);
-        let mut rows = vec![title_bar(self.page), limiter_row(), row(Band::Plain, vec![span(1, about, Tone::Dim), count]), rule()];
+        let mut rows = vec![title_bar(self.page), limiter_row(), row(Band::Plain, vec![span(1, subtitle, Tone::Dim), count]), rule()];
         for slot in 0..VISIBLE {
             let selected = top + slot == at;
             let Some(o) = list.get(top + slot) else {
@@ -609,16 +664,31 @@ impl Menu {
                 spans.push(span(VALUE_AT, value.clone(), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             } else {
-                spans.push(span(VALUE_AT, edit.map_or_else(|| text(o, o.pick), |e| format!("< {} >", text(o, pick(e)))), Tone::Value));
+                let row_delta = preview_delta(o, edit, res);
+                let (val_text, val_tone) = match edit {
+                    Some(e) => match row_delta.filter(|&d| d != 0) {
+                        Some(d) => (format!("< {} ({}) >", text(o, pick(e)), vram_delta::format_delta(d)), delta_tone(d)),
+                        None => (format!("< {} >", text(o, pick(e))), Tone::Value),
+                    },
+                    None => {
+                        let base_text = text(o, o.pick);
+                        match row_delta.filter(|&d| d != 0) {
+                            Some(d) if !matches!(base_text.as_str(), "on" | "off" | "default (on)" | "default (off)") => {
+                                (format!("{base_text} ({})", vram_delta::format_delta(d)), delta_tone(d))
+                            }
+                            _ => (base_text, Tone::Value),
+                        }
+                    }
+                };
+                spans.push(span(VALUE_AT, val_text, val_tone));
                 let (when, tone) = when_text(when_of(o.def));
                 spans.push(span(WHEN_AT, when, tone));
             }
             rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
         }
         rows.push(rule());
-        let selected = list.get(at);
         rows.extend(wrapped(selected.map_or("", |o| o.def.about), ABOUT_ROWS, Tone::Text));
-        let (effect, tone, state) = match selected {
+        let (effect, tone, mut state) = match selected {
             Some(o) => match (&o.fixed, when_of(o.def)) {
                 (Some((value, by)), _) => (format!("Fixed by {by}={value} in the environment; the file's value is not used."), Tone::Fixed, String::new()),
                 (None, _) if previews(o.def) => ("Preview live. Confirm to save to settings.ini.".into(), Tone::Now, status(o)),
@@ -629,8 +699,21 @@ impl Menu {
             },
             None => (String::new(), Tone::Dim, String::new()),
         };
+        let mut note_tone = Tone::Later;
+        if let Some(_o) = selected
+            && let Some(d) = active_delta
+            && (d != 0 || self.edit.is_some())
+        {
+            let vram_note = format!("Pre-Apply VRAM: {} (est. {est_mib} MB).", vram_delta::format_delta(d));
+            if state.is_empty() {
+                state = vram_note;
+                note_tone = delta_tone(d);
+            } else {
+                state = format!("{state} {vram_note}");
+            }
+        }
         rows.extend(wrapped(&effect, EFFECT_ROWS, tone));
-        rows.push(row(Band::Plain, vec![span(1, self.note.clone().unwrap_or(state), Tone::Later)]));
+        rows.push(row(Band::Plain, vec![span(1, self.note.clone().unwrap_or(state), note_tone)]));
         rows.push(rule());
         let hints = match selected {
             Some(o) if self.edit.is_some() && o.def.target == Target::FirstPersonFov => "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel",
@@ -700,4 +783,37 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
         span(WHEN_AT + 10, "now", Tone::Now),
     ];
     row(Band::Slider { selected, start: START, end: END, mark }, spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_d29_f10_menu_surfaces_rage_cvars_and_pre_apply_vram_deltas() {
+        let dir_shadow = SETTINGS.iter().find(|s| s.key == "directional_shadow_quality").unwrap();
+        let gi = SETTINGS.iter().find(|s| s.key == "global_illumination_quality").unwrap();
+        let vol = SETTINGS.iter().find(|s| s.key == "volumetrics_quality").unwrap();
+        assert_eq!(page_of(dir_shadow), PICTURE_PAGE);
+        assert_eq!(page_of(gi), PICTURE_PAGE);
+        // Atmosphere test contract expects volumetrics_quality on Untested.
+        assert_eq!(page_of(vol), UNTESTED_PAGE);
+
+        let shown = Shown {
+            def: dir_shadow,
+            usual: String::new(),
+            pick: Some(2),    // high
+            running: Some(2), // high
+            fixed: None,
+        };
+        // Cycling from high (index 2 -> edit 3) down to medium (index 1 -> edit 2): -130 MB green (None when PROSECCO_VRAM_DELTAS=0).
+        let delta = preview_delta(&shown, Some(2), [1920, 1080]);
+        if crate::panels::vram_delta::enabled() {
+            assert_eq!(delta, Some(-130));
+        } else {
+            assert_eq!(delta, None);
+        }
+        assert_eq!(delta_tone(-130), Tone::Now);
+        assert_eq!(delta_tone(85), Tone::Rgb([255, 132, 102]));
+    }
 }

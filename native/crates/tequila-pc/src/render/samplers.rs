@@ -4,7 +4,7 @@
 //! does not fit. So what is written there is a number: which one of those made so far it is. What the player has added to the level it reads
 //! ([`super::mip_bias`]) goes by how much is drawn for the screen, so it is added when the card is told of the sampler, and again when that changes.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use larp_game::settings::MIP_STABLE;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -37,7 +37,27 @@ impl Samplers {
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
-        let d = self.finer.apply(described);
+        let (d, class) = self.finer.apply_classified(described);
+        match class {
+            AnisoClass::World16x => {
+                WORLD_16X.fetch_add(1, Relaxed);
+            }
+            AnisoClass::Clamped8x => {
+                CLAMPED_8X.fetch_add(1, Relaxed);
+            }
+            AnisoClass::Untouched => {
+                UNTOUCHED.fetch_add(1, Relaxed);
+            }
+        }
+        if self.finer.scope == AnisoScope::Smart {
+            let w = WORLD_16X.load(Relaxed);
+            let c = CLAMPED_8X.load(Relaxed);
+            let u = UNTOUCHED.load(Relaxed);
+            let total = w + c + u;
+            if total >= 16 && total.is_power_of_two() {
+                tracing::info!("aniso_smart: 16x_world={w} 8x_clamped={c} untouched={u}");
+            }
+        }
         // SAFETY: 52 bytes of numbers.
         let words = unsafe { (&raw const d).cast::<Desc>().read() };
         let mut said = [described[12]; 14];
@@ -54,40 +74,151 @@ impl Samplers {
     }
 }
 
+static WORLD_16X: AtomicU64 = AtomicU64::new(0);
+static CLAMPED_8X: AtomicU64 = AtomicU64::new(0);
+static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free snapshot `(world_16x, clamped_8x, untouched)` of smart dynamic sampler AF classifications.
+#[cfg(test)]
+pub(crate) fn smart_aniso_counts() -> (u64, u64, u64) {
+    (WORLD_16X.load(Relaxed), CLAMPED_8X.load(Relaxed), UNTOUCHED.load(Relaxed))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnisoScope {
+    AuthoredOnly,
+    RepeatingMaterials,
+    Smart,
+    AllVisual,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnisoClass {
+    World16x,
+    Clamped8x,
+    Untouched,
+}
+
 /// Preserve the Native baseline unless the player explicitly requests a setting.
 #[derive(Clone, Copy)]
 struct Anisotropy {
     samples: u32,
-    explicit: bool,
-    all: bool,
+    scope: AnisoScope,
 }
 
 impl Anisotropy {
     fn requested(samples: Option<&str>, force_16: Option<&str>, all: Option<&str>) -> Self {
+        Self::requested_with_scope(samples, force_16, all, None)
+    }
+
+    fn requested_with_scope(samples: Option<&str>, force_16: Option<&str>, all: Option<&str>, scope: Option<&str>) -> Self {
         let samples = samples.and_then(|v| v.trim().parse::<u32>().ok());
         let on = force_16.map(str::trim).map(str::to_ascii_lowercase);
-        let off = on.as_deref().is_some_and(|v| matches!(v, "0" | "off" | "false" | "no"));
-        let all = all.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-        let explicit = samples.is_some()
-            || on.as_deref().is_some_and(|v| matches!(v, "1" | "on" | "true" | "yes"))
-            || all;
-        Self { samples: samples.map_or(if off { 0 } else { 16 }, |n| n.min(16)), explicit, all }
+        let force_off = on.as_deref().is_some_and(|v| matches!(v, "0" | "off" | "false" | "no"));
+        let force_on = on.as_deref().is_some_and(|v| matches!(v, "1" | "on" | "true" | "yes"));
+        let all_norm = all.map(str::trim).map(str::to_ascii_lowercase);
+        let all_off = all_norm.as_deref().is_some_and(|v| matches!(v, "0" | "off" | "false" | "no"));
+        let all_on = all_norm.as_deref().is_some_and(|v| matches!(v, "1" | "on" | "true" | "yes"));
+        let scope_norm = scope.map(str::trim).map(str::to_ascii_lowercase);
+
+        if force_off {
+            return Self { samples: 0, scope: AnisoScope::AuthoredOnly };
+        }
+
+        let resolved_samples = samples.map_or(16, |n| n.min(16));
+        let resolved_scope = match scope_norm.as_deref() {
+            Some("off") => AnisoScope::Off,
+            Some("all") if !all_off => AnisoScope::AllVisual,
+            Some("smart") if !all_off => AnisoScope::Smart,
+            _ if all_off => AnisoScope::Off,
+            _ if all_on => AnisoScope::Smart,
+            _ if samples.is_some() || force_on => AnisoScope::RepeatingMaterials,
+            _ => AnisoScope::AuthoredOnly,
+        };
+        Self { samples: resolved_samples, scope: resolved_scope }
     }
 
     fn apply(self, described: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-        let sampler = plain(described);
-        if self.all {
-            // Skip `BORDER` (4) samplers (shadow/post-process border masks) even under `LARP_ANISO_ALL=1` so
-            // 16x AF focuses strictly on visual wrap/mirror/clamp material & decal samplers without wasting bandwidth.
-            if described[6..8].contains(&4) {
-                return sampler;
+        self.apply_classified(described).0
+    }
+
+    fn apply_classified(self, described: &[u32; 27]) -> (D3D12_SAMPLER_DESC, AnisoClass) {
+        let mut sampler = plain(described);
+        match self.scope {
+            AnisoScope::Smart => {
+                // Single-mip / point / comparison / min-max / LUT / BORDER(4) samplers stay 100% untouched.
+                let u = sampler.AddressU.0;
+                let v = sampler.AddressV.0;
+                let has_border = u == 4 || v == 4;
+                let lod_eligible = sampler.MinLOD.is_finite()
+                    && sampler.MaxLOD.is_finite()
+                    && sampler.MaxLOD > sampler.MinLOD + 0.5;
+                if has_border || !looks(&sampler) || !lod_eligible {
+                    return (sampler, AnisoClass::Untouched);
+                }
+                let filter = sampler.Filter.0;
+                // Explicit title anisotropic samplers (Filter == 0x55 / D3D12_FILTER_ANISOTROPIC): 16x AF.
+                if filter == D3D12_FILTER_ANISOTROPIC.0 || (filter & 0x40) != 0 {
+                    if self.samples >= 2 {
+                        sampler.Filter = D3D12_FILTER_ANISOTROPIC;
+                        sampler.MaxAnisotropy = sampler.MaxAnisotropy.max(self.samples).min(16);
+                        return (sampler, AnisoClass::World16x);
+                    }
+                    return (sampler, AnisoClass::Untouched);
+                }
+                // Linear mipmapped visual samplers (MIN_MAG_MIP_LINEAR == 0x15).
+                if (filter & 0x15) == 0x15 && self.samples >= 2 {
+                    let repeating = matches!(u, 1 | 2 | 5) || matches!(v, 1 | 2 | 5);
+                    if repeating {
+                        sampler.Filter = D3D12_FILTER_ANISOTROPIC;
+                        sampler.MaxAnisotropy = sampler.MaxAnisotropy.max(self.samples).min(16);
+                        return (sampler, AnisoClass::World16x);
+                    }
+                    if u == 3 && v == 3 {
+                        sampler.Filter = D3D12_FILTER_ANISOTROPIC;
+                        sampler.MaxAnisotropy = sampler.MaxAnisotropy.max(self.samples.min(8)).min(8);
+                        return (sampler, AnisoClass::Clamped8x);
+                    }
+                }
+                (sampler, AnisoClass::Untouched)
             }
-            return sharpened(sampler, (self.samples, true));
+            AnisoScope::AllVisual => {
+                // Skip `BORDER` (4) samplers (shadow/post-process border masks) even under `LARP_ANISO_SCOPE=all` so
+                // 16x AF focuses strictly on visual wrap/mirror/clamp material & decal samplers without wasting bandwidth.
+                if described[6..8].contains(&4) {
+                    return (sampler, AnisoClass::Untouched);
+                }
+                let promoted = sharpened(sampler, (self.samples, true));
+                let class = if promoted.Filter == D3D12_FILTER_ANISOTROPIC {
+                    AnisoClass::World16x
+                } else {
+                    AnisoClass::Untouched
+                };
+                (promoted, class)
+            }
+            AnisoScope::RepeatingMaterials => {
+                if !material_sampler(described, &sampler) {
+                    return (sampler, AnisoClass::Untouched);
+                }
+                let promoted = sharpened(sampler, (self.samples, true));
+                let class = if promoted.Filter == D3D12_FILTER_ANISOTROPIC {
+                    AnisoClass::World16x
+                } else {
+                    AnisoClass::Untouched
+                };
+                (promoted, class)
+            }
+            AnisoScope::AuthoredOnly | AnisoScope::Off => {
+                let promoted = sharpened(sampler, (self.samples, false));
+                let class = if promoted.Filter == D3D12_FILTER_ANISOTROPIC {
+                    AnisoClass::World16x
+                } else {
+                    AnisoClass::Untouched
+                };
+                (promoted, class)
+            }
         }
-        if self.explicit && !material_sampler(described, &sampler) {
-            return sampler;
-        }
-        sharpened(sampler, (self.samples, self.explicit))
     }
 }
 
@@ -108,12 +239,20 @@ fn finer() -> Anisotropy {
     static SAID: OnceLock<Anisotropy> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        let a = Anisotropy::requested(var("LARP_ANISO").as_deref(), var("LARP_ANISO_16").as_deref(), var("LARP_ANISO_ALL").as_deref());
-        tracing::info!(
-            "PC renderer: samplers anisotropy={}x scope={}",
-            a.samples,
-            if a.all { "all_visual" } else if a.explicit { "repeating_materials" } else { "authored_only" }
+        let a = Anisotropy::requested_with_scope(
+            var("LARP_ANISO").as_deref(),
+            var("LARP_ANISO_16").as_deref(),
+            var("LARP_ANISO_ALL").as_deref(),
+            var("LARP_ANISO_SCOPE").as_deref(),
         );
+        let scope_name = match a.scope {
+            AnisoScope::Smart => "smart",
+            AnisoScope::AllVisual => "all_visual",
+            AnisoScope::RepeatingMaterials => "repeating_materials",
+            AnisoScope::AuthoredOnly => "authored_only",
+            AnisoScope::Off => "off",
+        };
+        tracing::info!("PC renderer: samplers anisotropy={}x scope={scope_name}", a.samples);
         a
     })
 }
@@ -337,7 +476,7 @@ mod tests {
 
     #[test]
     fn v7_aniso_all_promotes_clamped_visual_samplers_but_skips_border_and_non_visual_samplers() {
-        let all = Anisotropy::requested(None, Some("1"), Some("1"));
+        let all = Anisotropy::requested_with_scope(None, Some("1"), Some("1"), Some("all"));
         let mut clamped_trilinear = described([1, 1, 2], 0, 0);
         clamped_trilinear[6] = 3; // AddressU = CLAMP
         clamped_trilinear[7] = 3; // AddressV = CLAMP
@@ -350,11 +489,76 @@ mod tests {
         let border_orig = plain(&border_trilinear);
         let border_got = all.apply(&border_trilinear);
         assert_eq!((border_got.Filter, border_got.MaxAnisotropy), (border_orig.Filter, border_orig.MaxAnisotropy));
-        // Comparison, min/max, point, and single-mip samplers remain untouched even under LARP_ANISO_ALL=1.
+        // Comparison, min/max, point, and single-mip samplers remain untouched even under LARP_ANISO_SCOPE=all.
         for bad in [described([1, 1, 2], 0, 4), described([1, 1, 2], 1, 0), described([0, 0, 2], 0, 0), described([1, 1, 0], 0, 0)] {
             let orig = plain(&bad);
             let got = all.apply(&bad);
             assert_eq!((got.Filter, got.MaxAnisotropy), (orig.Filter, orig.MaxAnisotropy));
+        }
+    }
+
+    #[test]
+    fn wave_d29_smart_aniso_scope_classification() {
+        // Default LARP_ANISO_ALL=1 resolves to `smart` mode when LARP_ANISO_SCOPE is unset.
+        let smart = Anisotropy::requested(None, None, Some("1"));
+        assert_eq!(smart.scope, AnisoScope::Smart);
+
+        // 1. Repeating world/road/decal/material samplers (WRAP=1, MIRROR=2, MIRROR_ONCE=5 on U or V) -> 16x AF.
+        for (u, v) in [(1, 1), (1, 3), (3, 2), (5, 3)] {
+            let mut w = described([1, 1, 2], 0, 0);
+            w[6] = u;
+            w[7] = v;
+            let (d, class) = smart.apply_classified(&w);
+            assert_eq!((d.Filter, d.MaxAnisotropy, class), (D3D12_FILTER_ANISOTROPIC, 16, AnisoClass::World16x));
+        }
+
+        // 2. Explicit title anisotropic sampler (Filter == 0x55 / D3D12_FILTER_ANISOTROPIC), even clamped -> 16x AF.
+        let mut explicit_aniso = described([3, 3, 2], 0, 0);
+        explicit_aniso[6] = 3;
+        explicit_aniso[7] = 3;
+        let (d, class) = smart.apply_classified(&explicit_aniso);
+        assert_eq!((d.Filter, d.MaxAnisotropy, class), (D3D12_FILTER_ANISOTROPIC, 16, AnisoClass::World16x));
+
+        // 3. Non-repeating clamped secondary visual samplers (CLAMP=3 & CLAMP=3, mipmapped linear) -> capped to 8x AF.
+        let mut clamped = described([1, 1, 2], 0, 0);
+        clamped[6] = 3;
+        clamped[7] = 3;
+        let (d, class) = smart.apply_classified(&clamped);
+        assert_eq!((d.Filter, d.MaxAnisotropy, class), (D3D12_FILTER_ANISOTROPIC, 8, AnisoClass::Clamped8x));
+
+        // 4. Single-mip (MaxLOD <= MinLOD + 0.5), point, comparison, min/max, and BORDER(4) samplers -> 100% untouched.
+        let mut narrow_lod = described([1, 1, 2], 0, 0);
+        narrow_lod[10] = 0.5f32.to_bits(); // MaxLOD = 0.5 == MinLOD + 0.5
+        let mut border = described([1, 1, 2], 0, 0);
+        border[6] = 4;
+        border[7] = 1;
+        for bad in [
+            narrow_lod,
+            border,
+            described([1, 1, 0], 0, 0),
+            described([0, 0, 2], 0, 0),
+            described([1, 1, 2], 0, 4),
+            described([1, 1, 2], 1, 0),
+        ] {
+            let orig = plain(&bad);
+            let (got, class) = smart.apply_classified(&bad);
+            assert_eq!((got.Filter, got.MaxAnisotropy, class), (orig.Filter, orig.MaxAnisotropy, AnisoClass::Untouched));
+        }
+
+        // 5. LARP_ANISO_SCOPE=all promotes clamped mipmapped to 16x AF.
+        let all = Anisotropy::requested_with_scope(None, None, Some("1"), Some("all"));
+        assert_eq!(all.scope, AnisoScope::AllVisual);
+        assert_eq!(all.apply(&clamped).MaxAnisotropy, 16);
+
+        // 6. LARP_ANISO_SCOPE=off and LARP_ANISO_ALL=0 disable dynamic promotion.
+        for off_mode in [
+            Anisotropy::requested_with_scope(None, None, Some("1"), Some("off")),
+            Anisotropy::requested(None, None, Some("0")),
+        ] {
+            assert_eq!(off_mode.scope, AnisoScope::Off);
+            let wrap = described([1, 1, 2], 0, 0);
+            assert_eq!(off_mode.apply(&wrap).Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+            assert_eq!(off_mode.apply(&clamped).Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
         }
     }
 }

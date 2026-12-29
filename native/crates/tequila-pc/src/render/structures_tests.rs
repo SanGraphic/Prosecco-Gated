@@ -260,7 +260,12 @@ fn hf29_engine_order_mixed_28_update_and_6_new() {
     let counts = &s.d.r.rays.counts;
     assert_eq!(counts.apart.load(Relaxed), 0);
     if guarded {
-        assert_eq!(counts.hf29_rebuilds.load(Relaxed), 16);
+        if crate::render::rays::smart_refit_on() {
+            assert_eq!(counts.hf29_compact_updates.load(Relaxed), 16);
+            assert_eq!(counts.hf29_rebuilds.load(Relaxed), 0);
+        } else {
+            assert_eq!(counts.hf29_rebuilds.load(Relaxed), 16);
+        }
     }
     s.d.rec.segment();
     s.d.quiet();
@@ -299,6 +304,120 @@ fn shared_packed_inputs_follow_refits_and_same_address_rebuilds() {
     assert_eq!(c.updated.load(Relaxed), 4);
     if crate::render::recorder::structures::beside_on() {
         assert_eq!(c.copied.load(Relaxed), 72 * if sharing { 4 } else { 8 });
+    }
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+#[test]
+fn wave_d29_hf29_smart_refit_and_static_file_compaction() {
+    let Some(mut s) = Scene::new() else { return };
+    let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let stats0 = crate::render::rays::rt_pool_stats();
+
+    // Part A: Dynamic HF29 `0xb` build -> `0x9` initial -> `0x29` refits -> periodic clean full rebuild.
+    let (plain, numbers) = (HIGH + 0x100, HIGH + 0x400);
+    s.d.write(plain, &floats(&corners(0.0, 5.0)));
+    s.d.write(numbers, &[1 << 16, 2]);
+    let one = s.geometry([57, 6], [3, 3], 0, numbers, plain, 12);
+    let dyn_flags = ALLOW_UPDATE | ALLOW_COMPACTION | 8;
+    let guarded = s.d.r.rays.guarded(&Inputs::new(1, dyn_flags, 1, 0));
+    let smart = crate::render::rays::smart_refit_on();
+    let (dyn_rec, dyn_va) = s.record(dyn_flags, &[one], 0);
+    // SAFETY: valid test record and destination VA.
+    unsafe { s.d.rec.build(&[dyn_rec], &[dyn_va], &[0]) };
+    s.top(&[(0.0, 1, dyn_va)]);
+    assert_eq!(s.hits()[0], hit(10000, 5.0, 1, 0.0));
+    if guarded && smart {
+        let initial = s.d.r.rays.at(dyn_va).unwrap().1.unwrap();
+        assert_eq!(initial.flags, ALLOW_UPDATE | 8);
+        assert_eq!(initial.refit_streak, 0);
+
+        let period = crate::render::rays::hf29_refit_period();
+        for step in 1..=period {
+            let z = 5.0 + 0.01 * f32::from(step);
+            if step == 1 || step == period {
+                s.d.rec.end();
+                s.d.write(plain, &floats(&corners(0.0, z)));
+            }
+            // SAFETY: valid test record and synchronized vertex data.
+            unsafe { s.d.rec.build(&[dyn_rec], &[dyn_va], &[1]) };
+            let built = s.d.r.rays.at(dyn_va).unwrap().1.unwrap();
+            assert_eq!(built.refit_streak, step);
+            if step == 1 || step == period {
+                s.top(&[(0.0, 1, dyn_va)]);
+                assert_eq!(s.hits()[0], hit(10000, z, 1, 0.0));
+            }
+        }
+        // One more update after `period` triggers periodic clean full rebuild and resets `refit_streak = 0`.
+        let z_rebuild = 6.5;
+        s.d.rec.end();
+        s.d.write(plain, &floats(&corners(0.0, z_rebuild)));
+        // SAFETY: valid test record.
+        unsafe { s.d.rec.build(&[dyn_rec], &[dyn_va], &[1]) };
+        let rebuilt = s.d.r.rays.at(dyn_va).unwrap().1.unwrap();
+        assert_eq!(rebuilt.refit_streak, 0);
+        s.top(&[(0.0, 2, dyn_va)]);
+        assert_eq!(s.hits()[0], hit(20000, z_rebuild, 1, 0.0));
+        let stats1 = crate::render::rays::rt_pool_stats();
+        assert!(stats1.refits >= stats0.refits + u64::from(period));
+        assert!(stats1.full_rebuilds >= stats0.full_rebuilds + 1);
+    }
+
+    // Part B: Static `of_file` >= 64 KiB -> geometry-key dedup -> internal POSTBUILD_INFO_COMPACTED_SIZE -> MODE_COMPACT.
+    const TRIS: usize = 4096;
+    let mut verts: Vec<[f32; 3]> = Vec::with_capacity(TRIS + 2);
+    verts.push([0.0, 0.0, 5.0]);
+    verts.push([1.0, 0.0, 5.0]);
+    verts.push([0.0, 1.0, 5.0]);
+    for i in 3..TRIS + 2 {
+        let x = 20.0 + (i % 128) as f32 * 0.5;
+        let y = ((i / 128) as f32) * 0.5;
+        verts.push([x, y, 5.0 + ((i & 7) as f32) * 0.25]);
+    }
+    let mut idx16: Vec<u16> = Vec::with_capacity(TRIS * 3);
+    idx16.extend_from_slice(&[0, 1, 2]);
+    for t in 1..TRIS {
+        let base = t as u16;
+        idx16.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    let idx_words: Vec<u32> = idx16.chunks_exact(2).map(|c| u32::from(c[0]) | (u32::from(c[1]) << 16)).collect();
+    let static_verts = HIGH + 0x1_8000;
+    let static_idx = HIGH + 0x1_0000;
+    s.d.write(static_verts, &floats(&verts));
+    s.d.write(static_idx, &idx_words);
+    let static_geom = s.geometry([57, 6], [(TRIS * 3) as u32, verts.len() as u32], 0, static_idx, static_verts, 12);
+    let (static_rec, static_va) = s.record(4, &[static_geom], 0);
+    let (room, _) = s.d.r.rays.at(static_va).expect("static blas slot");
+    assert!(room >= (64 << 10), "expected >= 64 KiB static BLAS for compaction test, got {room}");
+
+    // Initial static `of_file` unpack build + postbuild compacted-size readback.
+    // SAFETY: valid test records.
+    unsafe { s.d.rec.unpack(&[static_va], &[static_rec]) };
+    s.d.rec.end();
+    let repeated_before = s.d.r.rays.counts.repeated_files.load(Relaxed);
+    // Identical static `of_file` unpack at same VA with unchanged source bytes skips redundant rebuild.
+    // SAFETY: valid test records.
+    unsafe { s.d.rec.unpack(&[static_va], &[static_rec]) };
+    s.d.rec.end();
+    if crate::render::rays::static_blas_compact_on() {
+        assert_eq!(s.d.r.rays.counts.repeated_files.load(Relaxed), repeated_before + 1);
+    }
+
+    // Retire build fence frames, then compact ready static BLASes via internal readback + MODE_COMPACT.
+    (0..8).for_each(|_| s.d.r.frame());
+    // SAFETY: valid recording context.
+    unsafe { s.d.rec.compact_static_pending() };
+    s.d.rec.end();
+
+    // Trace the compacted static BLAS through TLAS and assert 0 D3D12 Debug Layer errors.
+    s.top(&[(0.0, 7, static_va)]);
+    let got = s.hits();
+    assert_eq!(got[0], hit(70000, 5.0, TRIS as u32, 0.0));
+    if crate::render::rays::static_blas_compact_on() {
+        let stats2 = crate::render::rays::rt_pool_stats();
+        assert!(stats2.static_compacted > stats0.static_compacted, "expected static auto-compaction win: {stats2:?}");
+        assert!(stats2.static_saved_bytes > stats0.static_saved_bytes, "expected non-zero saved bytes: {stats2:?}");
     }
     s.d.rec.segment();
     s.d.quiet();
@@ -407,8 +526,13 @@ fn exercise_rebuild_and_compaction(preference: u32, require_guard: bool) {
     s.d.rec.tell();
     let line = s.d.r.rays.line();
     if guarded {
-        assert!(line.contains("4 built (0 of the game's files, 2 in place of an update), 0 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
-        assert!(line.contains("V72_HF29 rebuilt=2 compact_updates=0"), "{line}");
+        if crate::render::rays::smart_refit_on() {
+            assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
+            assert!(line.contains("V72_HF29 rebuilt=0 compact_updates=2"), "{line}");
+        } else {
+            assert!(line.contains("4 built (0 of the game's files, 2 in place of an update), 0 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
+            assert!(line.contains("V72_HF29 rebuilt=2 compact_updates=0"), "{line}");
+        }
     } else {
         assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
     }

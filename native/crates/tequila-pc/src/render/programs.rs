@@ -3,13 +3,13 @@
 //! The engine draws with an object of its device's; what it described when it created the object was written down then
 //! ([`super::device::described`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 
-use super::ahead::{Drawn, Wanted, may_fade};
+use super::ahead::{Drawn, SPAWN_CRITICAL_CAP, SpawnCriticalSync, Wanted, may_fade, pso_boot_sync_on};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
@@ -227,6 +227,10 @@ pub(crate) struct Programs {
     ahead_ready: AtomicBool,
     /// `Seen::Known` pipelines observed by `pc-met` during boot before `mark_ahead_ready()`, drained right after `pc-ahead` finishes.
     pending_warm: Mutex<Vec<Pipeline>>,
+    /// One-shot bounded 1.5 s splash spawn-sync for `first_seen_early` PSOs.
+    spawn_sync: Arc<SpawnCriticalSync>,
+    boot_sync_checked: AtomicBool,
+    world_start_frame: OnceLock<u64>,
     pub(crate) counts: Counts,
     failed: Mutex<Vec<String>>,
 }
@@ -291,6 +295,9 @@ impl Programs {
             drawn: None,
             ahead_ready: AtomicBool::new(false),
             pending_warm: Mutex::new(Vec::new()),
+            spawn_sync: Arc::new(SpawnCriticalSync::new(0)),
+            boot_sync_checked: AtomicBool::new(false),
+            world_start_frame: OnceLock::new(),
             counts: Counts::default(),
             failed: Mutex::default(),
         }
@@ -298,6 +305,8 @@ impl Programs {
 
     /// Writes down from now on what is drawn with.
     pub(crate) fn noted_in(self, drawn: Option<Drawn>) -> Programs {
+        let target = drawn.as_ref().map_or(0, Drawn::early_count).min(SPAWN_CRITICAL_CAP);
+        self.spawn_sync.set_target(target);
         Programs { drawn, ..self }
     }
 
@@ -341,9 +350,46 @@ impl Programs {
     /// (plus dedicated dynamic warm-load headroom below [`warm_ceiling`]).
     /// `there`: so many were asked for this way already. Returned: how many are now.
     pub(crate) fn ahead(&self, before: &[Wanted], there: usize) -> usize {
+        if there == 0 {
+            crate::engine::placement::bias_background_thread(0);
+            self.pipelines.refresh_adaptive_cap();
+        }
         let room = ahead_ceiling(self.pipelines.most()).saturating_sub(there);
-        before.iter().take(room).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
-        there + before.len().min(room)
+        let queued = before.len().min(room);
+        if there == 0 {
+            let target = self.spawn_sync.target();
+            let critical = target.min(queued);
+            if critical < target {
+                self.spawn_sync.set_target(critical);
+            }
+            // Push in reverse with `prepare_critical` (`push_front`) so index 0 stands at the very front of `q.ahead`.
+            for (of, quad) in before[..critical].iter().rev() {
+                drop(self.pipelines.prepare_critical(of, *quad, &self.spawn_sync));
+            }
+            self.spawn_sync.mark_queued();
+            before[critical..queued].iter().for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        } else {
+            before[..queued].iter().for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        }
+        there + queued
+    }
+
+    /// One-shot bounded splash spawn-sync (`LARP_PC_PSO_BOOT_SYNC=1`), capped at `min(timeout, 1_500 ms)`.
+    /// Executes AT MOST ONCE right before first 3D world draws — never during gameplay and never blocks > 1.5 s.
+    pub(crate) fn wait_for_spawn_critical(&self, timeout: Duration) -> Option<(usize, usize, u64)> {
+        if self.boot_sync_checked.swap(true, AcqRel) {
+            return None;
+        }
+        if !pso_boot_sync_on() || self.spawn_sync.target() == 0 {
+            return None;
+        }
+        self.pipelines.hurry(true);
+        let result = self.spawn_sync.wait_for_spawn_critical(timeout.min(Duration::from_millis(1_500)));
+        self.pipelines.hurry(false);
+        if let Some((ready, total, ms)) = result {
+            tracing::info!("pso_boot_sync: ready {ready}/{total} early PSOs in {ms} ms");
+        }
+        result
     }
 
     /// Marks startup `pc-ahead` recency-ordered queueing complete so `pc-met` may warm-load additional known disk-cached pipelines during play.
@@ -381,6 +427,7 @@ impl Programs {
         if !disk_warm_on() || !self.ahead_ready.load(Acquire) {
             return 0;
         }
+        self.pipelines.refresh_adaptive_cap();
         let pending = std::mem::take(&mut *self.pending_warm.lock().unwrap_or_else(|e| e.into_inner()));
         let mut warmed = 0usize;
         let ceiling = warm_ceiling(self.pipelines.most());
@@ -464,12 +511,22 @@ impl Programs {
             && let Some(d) = &self.drawn
         {
             d.lately(&self.pipelines.wanted_since(now - LATELY));
+            d.note_hits(&self.pipelines.wanted_uses_since(now - LATELY));
         }
     }
 
     fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
         if let Some(d) = &self.drawn {
-            d.note(of, quad, words);
+            let frame = super::frames::so_far();
+            let early = if frame == 0 {
+                false
+            } else if super::frames::world_drawn() {
+                let world_start = *self.world_start_frame.get_or_init(|| frame);
+                frame.saturating_sub(world_start) < 300
+            } else {
+                frame <= 300
+            };
+            d.note_with_early(of, quad, words, early);
         }
     }
 
@@ -566,6 +623,9 @@ impl Programs {
 
     /// The pipeline to draw with now. `None`: not yet, or never (counted), or the player wants none of it.
     pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
+        if !self.boot_sync_checked.load(Relaxed) {
+            let _ = self.wait_for_spawn_critical(Duration::from_millis(1_500));
+        }
         if light::left_out(p.light) {
             return None;
         }
@@ -818,5 +878,113 @@ mod tests {
         descriptions.write().unwrap().pop();
         assert!(fast.get_at(&programs, 127, 13).is_none());
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wave_d29_pso_v2_migration_sort_adaptive_cap_and_sync_timeout() {
+        use super::super::ahead::{hit_bucket_of, name_of};
+        use super::super::compiled::tests::folder;
+        use super::super::pipelines::{KEPT_SMALL_VRAM, KEPT_SMALL_VRAM_LIFTED, adaptive_pso_cap_step};
+
+        let compute_words = |hash: u64| -> Vec<u8> {
+            let mut words = vec![1, 5];
+            words.extend(hash.to_le_bytes());
+            words.push(0);
+            words
+        };
+        // 1. Legacy v1 (`HPCDRAW1`) -> v2 (`HPCDRAW2`) seamless migration + zero data loss.
+        let at = folder("d29-pso-v2-mig");
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        // Build valid v1 records via `Drawn`, then rewrite the 8-byte header to `HPCDRAW1` to exercise v1 -> v2 migration.
+        {
+            let (d, _) = Drawn::open(&at).unwrap();
+            for h in [10u64, 20, 30] {
+                let w = compute_words(h);
+                d.note_with_early(&created::pipeline(&w).unwrap(), false, &w, false);
+            }
+            drop(d);
+            let mut raw = std::fs::read(at.join("drawn.bin")).unwrap();
+            assert_eq!(&raw[..8], b"HPCDRAW2");
+            raw[..8].copy_from_slice(b"HPCDRAW1");
+            std::fs::write(at.join("drawn.bin"), raw).unwrap();
+        }
+        let (migrated, before_v1) = Drawn::open(&at).unwrap();
+        drop(migrated);
+        let migrated_hashes: Vec<u64> = before_v1.iter().map(|(p, _)| p.compute.unwrap()).collect();
+        assert_eq!(migrated_hashes, vec![10, 20, 30]);
+        assert_eq!(&std::fs::read(at.join("drawn.bin")).unwrap()[..8], b"HPCDRAW2");
+        let _ = std::fs::remove_dir_all(&at);
+
+        // 2. Frequency x Recency x `first_seen_early` sort order:
+        //    `(first_seen_early DESC, hit_bucket DESC, recency DESC)`.
+        let at2 = folder("d29-pso-v2-sort");
+        let _ = std::fs::remove_dir_all(&at2);
+        {
+            let (d, _) = Drawn::open(&at2).unwrap();
+            let note = |h: u64, early: bool| {
+                let w = compute_words(h);
+                let p = created::pipeline(&w).unwrap();
+                d.note_with_early(&p, false, &w, early);
+                name_of(&p, false)
+            };
+            let n1 = note(1, false); // late, low hits
+            let n2 = note(2, false); // late, high hits
+            let n3 = note(3, true);  // early, low hits
+            let n4 = note(4, true);  // early, high hits
+            let n5 = note(5, true);  // early, low hits, newer than n3
+            d.note_hits(&[(n1, hit_bucket_of(1)), (n2, hit_bucket_of(64)), (n3, hit_bucket_of(1)), (n4, hit_bucket_of(128))]);
+            d.lately(&[n5, n1]);
+        }
+        let (d2, sorted) = Drawn::open(&at2).unwrap();
+        assert_eq!(d2.early_count(), 3);
+        let order: Vec<u64> = sorted.iter().map(|(p, _)| p.compute.unwrap()).collect();
+        // Early entries first: 4 (high bucket) -> 5 (lately recency) -> 3; then late entries: 2 (high bucket) -> 1.
+        assert_eq!(order, vec![4, 5, 3, 2, 1]);
+        drop(d2);
+        let _ = std::fs::remove_dir_all(&at2);
+
+        // 3. Post-relief adaptive PSO cap (`450 MiB` lift / `300 MiB` drop hysteresis) & kill-switch.
+        let phys = 6_144u64 << 20;
+        let used_399_free = phys - (399 << 20);
+        let used_450_free = phys - (450 << 20);
+        let used_320_free = phys - (320 << 20);
+        let used_299_free = phys - (299 << 20);
+
+        // Unknown / <450 MiB stays at KEPT_SMALL_VRAM (5_120).
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, 0, 0, true), (KEPT_SMALL_VRAM, false));
+        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_399_free, true);
+        assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (5_120, false, 5_056, 4_800));
+
+        // >= 450 MiB free lifts to 6_208 (warm_ceiling = 6_144, ahead_ceiling = 5_888).
+        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_450_free, true);
+        assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (KEPT_SMALL_VRAM_LIFTED, true, 6_144, 5_888));
+
+        // Hysteresis: 320 MiB free (>= 300 MiB) stays lifted.
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys, used_320_free, true), (KEPT_SMALL_VRAM_LIFTED, true));
+
+        // Drop below 300 MiB reverts smoothly to 5_120.
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys, used_299_free, true), (KEPT_SMALL_VRAM, false));
+
+        // Kill-switch (`LARP_PC_PSO_ADAPTIVE_CAP=0`) keeps 5_120 even with abundant headroom.
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_450_free, false), (KEPT_SMALL_VRAM, false));
+
+        // 4. Bounded 1.5 s splash spawn-sync: capped at 400, bounded timeout never hangs, one-shot only.
+        let sync = SpawnCriticalSync::new(900);
+        assert_eq!(sync.target(), 400);
+        let began = Instant::now();
+        let res = sync.wait_with_enabled(true, Duration::from_millis(25));
+        assert!(began.elapsed() < Duration::from_millis(500), "bounded sync hung: {:?}", began.elapsed());
+        assert_eq!(res.map(|(d, t, _)| (d, t)), Some((0, 400)));
+        // Second call is strictly a no-op (one-shot AtomicBool).
+        assert_eq!(sync.wait_with_enabled(true, Duration::from_millis(25)), None);
+
+        // Completion wakeup & kill-switch.
+        let sync_done = SpawnCriticalSync::new(2);
+        sync_done.note_one_done();
+        sync_done.note_one_done();
+        assert_eq!(sync_done.wait_with_enabled(true, Duration::from_millis(1_500)).map(|(d, t, _)| (d, t)), Some((2, 2)));
+        let sync_off = SpawnCriticalSync::new(10);
+        assert_eq!(sync_off.wait_with_enabled(false, Duration::from_millis(1_500)), None);
     }
 }

@@ -273,6 +273,7 @@ impl Facts {
             Piece { short: "FIL", name: "FILES' TEXTURES", amount: k.files, colour: [86, 156, 255] },
             Piece { short: "DRW", name: "DRAWN TEXTURES", amount: k.drawn, colour: [255, 146, 72] },
             Piece { short: "BUF", name: "BUFFERS", amount: k.buffers, colour: [184, 124, 255] },
+            Piece { short: "RAY", name: "RAY TRACING", amount: k.rays, colour: [88, 214, 170] },
             Piece { short: "FRE", name: "HEAPS' FREE SPACE", amount: k.free, colour: [112, 132, 162] },
         ];
         let mut pieces = largest_first(&all, LEAST_BYTES);
@@ -284,8 +285,43 @@ impl Facts {
         }
         all.sort_by_key(|p| std::cmp::Reverse(p.amount));
         let bar = Row::Bar { name: "VRAM", pieces, whole: named.max(given).max(used), mark: given, over: false };
-        let lines = all.iter().filter(|p| p.amount >= LINE_BYTES).map(|p| small(p.name, format!("{:.2} GB", gigabytes(p.amount)), p.colour));
-        [bar].into_iter().chain(lines).collect()
+        let mut rows: Vec<Row> = [bar]
+            .into_iter()
+            .chain(all.iter().filter(|p| p.amount >= LINE_BYTES).map(|p| small(p.name, format!("{:.2} GB", gigabytes(p.amount)), p.colour)))
+            .collect();
+        // Wave D2.9 (`P1`/`P4`/`P5`/`P6`): typed pool slack, stream cap, alias savings, and RT refit telemetry.
+        if k.stream_cap > 0 {
+            rows.push(small(
+                "STREAM POOL",
+                format!("{:.2} / {:.2} GB (slack {} MB)", gigabytes(k.stream_used), gigabytes(k.stream_cap), k.stream_slack >> 20),
+                [122, 192, 255],
+            ));
+        }
+        if k.alias_physical > 0 || k.alias_saved > 0 {
+            rows.push(small(
+                "ALIAS HEAPS",
+                format!("{} MB (saved {} MB)", k.alias_physical >> 20, k.alias_saved >> 20),
+                [112, 224, 168],
+            ));
+        }
+        let slack_total = k.space_slack + k.rtds_pool_slack;
+        if slack_total >= LINE_BYTES {
+            rows.push(small(
+                "POOL SLACK",
+                format!("space {} MB  rtds {} MB", k.space_slack >> 20, k.rtds_pool_slack >> 20),
+                [140, 156, 184],
+            ));
+        }
+        let rt_ops = k.rt_refits + k.rt_rebuilds;
+        if rt_ops > 0 {
+            let pct = (k.rt_refits * 100) / rt_ops;
+            rows.push(small(
+                "RT BLAS REFIT",
+                format!("{pct}% ({} refit / {} build)", k.rt_refits, k.rt_rebuilds),
+                [88, 214, 170],
+            ));
+        }
+        rows
     }
 }
 

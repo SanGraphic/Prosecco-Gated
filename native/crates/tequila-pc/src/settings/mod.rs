@@ -586,6 +586,28 @@ pub(crate) fn shown() -> Vec<Shown> {
     all.collect()
 }
 
+/// Output dimensions for the current run (`[1920, 1080]` before the first apply).
+pub(crate) fn current_output_size() -> [u32; 2] {
+    let guard = state();
+    if let Some(s) = guard.as_ref() {
+        if let Some((w, h)) = s.output {
+            return [w, h];
+        }
+        if let Some((shape, _)) = chosen(&s.opts) {
+            return [shape.output.0, shape.output.1];
+        }
+    }
+    [1920, 1080]
+}
+
+/// Currently running (active in VRAM) value string for `key`, or `None` when at Series S / title default.
+pub(crate) fn running_value(key: &str) -> Option<String> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let o = s.opts.iter().find(|o| o.def.key == key)?;
+    o.value().map(|v| o.text(v))
+}
+
 /// It changes nothing in a picture of this size.
 fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     match target {
@@ -797,6 +819,10 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                     && let Some(actual) = block.has(o.def.target)
                 {
                     tracing::info!("V708_AIR field={} startup_block={} requested={:?}", o.def.key, o.text(actual), o.value());
+                } else if larp_game::settings::is_rage_pass_cvar(o.def.key)
+                    && let Some(actual) = block.has(o.def.target)
+                {
+                    tracing::info!("V709_RAGE_PASS field={} startup_block={} requested={:?}", o.def.key, o.text(actual), o.value());
                 }
             }
         }
@@ -1557,5 +1583,32 @@ mod tests {
         assert!(choose("no such thing", None).is_err());
         assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));
         assert!(in_vain(Target::HudScale, (3840, 2160)) != engine::budget::apart() && !in_vain(Target::HudScale, (2560, 1440)));
+    }
+
+    #[test]
+    fn wave_d29_rage_pass_startup_helpers_preserve_defaults() {
+        let folder = std::env::temp_dir().join(format!("tequila-d29-helpers-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let initial = "[untested]\nglobal_illumination_quality = medium\ndirectional_shadow_quality = high\n";
+        std::fs::write(&path, initial).unwrap();
+        let before = state().replace(State {
+            path: path.clone(),
+            unread: None,
+            turned_off: None,
+            opts: opts(initial),
+            output: Some((1920, 1080)),
+            changed: Vec::new(),
+        });
+        assert_eq!(current_output_size(), [1920, 1080]);
+        assert_eq!(running_value("global_illumination_quality").as_deref(), Some("medium"));
+        assert_eq!(running_value("directional_shadow_quality").as_deref(), Some("high"));
+        assert_eq!(running_value("reflection_quality"), None);
+        // Choosing a restart-gated cvar keeps running_value at the live baseline until restart.
+        let low = named("global_illumination_quality", "low").unwrap();
+        choose("global_illumination_quality", low).unwrap();
+        assert_eq!(running_value("global_illumination_quality").as_deref(), Some("medium"));
+        let _ = std::mem::replace(&mut *state(), before);
+        std::fs::remove_dir_all(&folder).ok();
     }
 }

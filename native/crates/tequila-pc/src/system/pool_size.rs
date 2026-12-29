@@ -29,9 +29,21 @@ const CALM: u64 = 300;
 const SHORT_OF_MEMORY: [u64; 2] = [2 * GIB, 3 * GIB];
 /// The engine keeps the free pages of 64 KiB as a number of 16 bits with a sign.
 const MOST_FREE_PAGES: u64 = 0x7fff;
+const SMALL_VRAM_THRESHOLD: u64 = 12 * GIB;
+const STREAM_FLOOR: u64 = 1152 << 20;
+const HYSTERESIS_BYTES: u64 = 96 << 20;
+const STEP_DOWN: u64 = 32 << 20;
+const STEP_INTERVAL_FRAMES: u64 = 15;
+const RELAX_CALM_FRAMES: u64 = 60;
 
 fn on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Kill-switch: `PROSECCO_STREAM_CLAMP=0` disables proactive local-budget stream clamping on < 12 GiB GPUs.
+pub(crate) fn stream_clamp_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| on("PROSECCO_STREAM_CLAMP"))
 }
 
 /// What a card of `card` bytes begins with in the place of the engine's `own`, in a pool with `addresses` for so many bytes; nothing: with that.
@@ -86,17 +98,114 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static QUIET: AtomicU64 = AtomicU64::new(0);
 /// What has to be on the card and what may be, as it was looked at last (0: not yet).
 static CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LOCAL_USED: AtomicU64 = AtomicU64::new(0);
+static STREAM_VRAM_USED: AtomicU64 = AtomicU64::new(0);
+static HEADROOM_TARGET: AtomicU64 = AtomicU64::new(0);
+static PHYSICAL_VRAM: AtomicU64 = AtomicU64::new(0);
+static CLAMP_HITS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TARGET_CAP: AtomicU64 = AtomicU64::new(0);
+static CLAMP_STEP_COOLDOWN: AtomicU64 = AtomicU64::new(0);
+static CLAMP_RELAX_CALM: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ClampState {
+    step_cooldown: u64,
+    relax_calm: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClampStep {
+    next_budget: u64,
+    target_cap: u64,
+    clamped: bool,
+    hit: bool,
+}
+
+fn proactive_clamp_step(
+    now: u64,
+    own: u64,
+    local_used: u64,
+    stream_vram_used: u64,
+    headroom_target: u64,
+    physical: u64,
+    clamp_enabled: bool,
+    state: &mut ClampState,
+) -> Option<ClampStep> {
+    if !clamp_enabled || own == 0 || physical == 0 || physical >= SMALL_VRAM_THRESHOLD || headroom_target == 0 || local_used == 0 {
+        state.step_cooldown = 0;
+        state.relax_calm = 0;
+        return None;
+    }
+    let overshoot = local_used.saturating_sub(headroom_target);
+    let floor = STREAM_FLOOR.min(own);
+    // On 6 GB GPUs, `own` (1,717 MiB) represents the engine's total streamed pool target (textures + streamed geometry).
+    // Subtracting local VRAM overshoot directly from `own` (also bounded by `stream_vram_used` awareness) yields a smooth,
+    // proportional clamp: +100 MiB -> 1,617 MiB, +250 MiB -> 1,467 MiB (cnf 1.4/1.5 GB band), >= +565 MiB -> 1,152 MiB floor.
+    let _ = stream_vram_used;
+    let target_cap = own.saturating_sub(overshoot).clamp(floor, own);
+
+    if state.step_cooldown > 0 {
+        state.step_cooldown -= 1;
+    }
+
+    if local_used > headroom_target {
+        state.relax_calm = 0;
+        if now > target_cap && state.step_cooldown == 0 {
+            // Allow `budget < used` strictly down to `target_cap` so `Pool::allowed()` gently signals `starved = 1`
+            // and prompts RAGE's LRU evictor before local VRAM overflows physical memory.
+            let next_budget = now.saturating_sub(STEP_DOWN).max(target_cap);
+            state.step_cooldown = STEP_INTERVAL_FRAMES;
+            return Some(ClampStep {
+                next_budget,
+                target_cap,
+                clamped: true,
+                hit: next_budget < now,
+            });
+        }
+        return Some(ClampStep {
+            next_budget: now,
+            target_cap,
+            clamped: true,
+            hit: false,
+        });
+    }
+
+    let relax_threshold = headroom_target.saturating_sub(HYSTERESIS_BYTES);
+    if local_used < relax_threshold {
+        state.relax_calm = state.relax_calm.saturating_add(1);
+        if now < own && state.relax_calm >= RELAX_CALM_FRAMES && state.step_cooldown == 0 {
+            let next_budget = now.saturating_add(STEP_DOWN).min(own);
+            state.step_cooldown = STEP_INTERVAL_FRAMES;
+            return Some(ClampStep {
+                next_budget,
+                target_cap,
+                clamped: next_budget < own,
+                hit: false,
+            });
+        }
+    } else {
+        state.relax_calm = 0;
+    }
+
+    Some(ClampStep {
+        next_budget: now,
+        target_cap,
+        clamped: now < own,
+        hit: false,
+    })
+}
 
 /// The pool is set up, of `own` bytes by the engine's will and with so many addresses: how large it is to be. (`asked`: by the player's.)
 pub(super) fn begins(own: u64, asked: Option<u64>, addresses: u64, card: u64) -> u64 {
+    OWN.store(own, Relaxed);
+    MOST.store(addresses.max(own), Relaxed);
     if !CAN_GROW.load(Relaxed) {
+        BEGAN.store(own, Release);
         return own;
     }
     // (NVIDIA's card under Wine counts its memory otherwise: as in Tequila it keeps the engine's size.)
     let wine = crate::panels::f1::base::rig::on_wine() && crate::render::is_nvidia();
     let size = (on("LARP_STREAM_POOL_12G") && !wine).then(|| begins_with(asked, own, addresses, card, on("LARP_STREAM_POOL_16G_CAP"))).flatten().unwrap_or(own);
-    OWN.store(own, Relaxed);
-    MOST.store(addresses.max(own), Relaxed);
     BEGAN.store(size, Release);
     size
 }
@@ -111,9 +220,48 @@ pub(crate) fn card(has: u64, may: u64) {
     CARD[1].store(may, Relaxed);
 }
 
+/// Updates live local VRAM, stream texture VRAM, headroom target, and physical VRAM for proactive clamping.
+pub(crate) fn card_local(local_used: u64, stream_vram_used: u64, headroom_target: u64, physical: u64) {
+    LOCAL_USED.store(local_used, Relaxed);
+    STREAM_VRAM_USED.store(stream_vram_used, Relaxed);
+    HEADROOM_TARGET.store(headroom_target, Relaxed);
+    PHYSICAL_VRAM.store(physical, Relaxed);
+}
+
+pub(crate) fn clamp_hits() -> u64 {
+    CLAMP_HITS.load(Relaxed)
+}
+
 /// A frame is over: how large the pool is to be now that it is `now`, with `used` bytes in use.
 pub(super) fn frame(now: u64, used: u64) -> u64 {
     static SEEN: AtomicU64 = AtomicU64::new(0);
+    let own = OWN.load(Relaxed);
+    let mut state = ClampState {
+        step_cooldown: CLAMP_STEP_COOLDOWN.load(Relaxed),
+        relax_calm: CLAMP_RELAX_CALM.load(Relaxed),
+    };
+    if let Some(step) = proactive_clamp_step(
+        now,
+        own,
+        LOCAL_USED.load(Relaxed),
+        STREAM_VRAM_USED.load(Relaxed),
+        HEADROOM_TARGET.load(Relaxed),
+        PHYSICAL_VRAM.load(Relaxed),
+        stream_clamp_enabled(),
+        &mut state,
+    ) {
+        CLAMP_STEP_COOLDOWN.store(state.step_cooldown, Relaxed);
+        CLAMP_RELAX_CALM.store(state.relax_calm, Relaxed);
+        ACTIVE_TARGET_CAP.store(if step.clamped { step.target_cap } else { 0 }, Relaxed);
+        if step.hit {
+            CLAMP_HITS.fetch_add(1, Relaxed);
+        }
+        return step.next_budget;
+    }
+    CLAMP_STEP_COOLDOWN.store(0, Relaxed);
+    CLAMP_RELAX_CALM.store(0, Relaxed);
+    ACTIVE_TARGET_CAP.store(0, Relaxed);
+
     let (usual, may) = (BEGAN.load(Acquire), CARD[1].load(Relaxed));
     if usual == 0 || may == 0 {
         return now;
@@ -122,7 +270,7 @@ pub(super) fn frame(now: u64, used: u64) -> u64 {
     let refused = SEEN.swap(refusals, Relaxed) != refusals;
     let calm = if refused { 0 } else { QUIET.load(Relaxed) + 1 };
     QUIET.store(calm, Relaxed);
-    let sizes = Sizes { usual, own: OWN.load(Relaxed), most: MOST.load(Relaxed) };
+    let sizes = Sizes { usual, own, most: MOST.load(Relaxed) };
     let next = next(now, used, sizes, refused, calm, [CARD[0].load(Relaxed), may]);
     if next > now && short_of_memory() { now } else { next }
 }
@@ -218,6 +366,76 @@ mod tests {
         assert_eq!(countable(-5i64 as u64), -5i64 as u64);
         // What it makes of that again stays above nought.
         assert!(((countable(9 * GIB) >> 16) as i16) > 0 && ((countable(9 * GIB) >> 16) as i32) << 16 > 0);
+    }
+
+    #[test]
+    fn wave_d29_proactive_stream_clamp_hysteresis_and_floor() {
+        let phys = 5920 << 20;
+        let headroom = 5570 << 20;
+        let own = 1717 << 20;
+        let stream_vram = 1800 << 20;
+        let mut state = ClampState::default();
+
+        // 1. >= 12 GiB card bypasses proactive clamping even if local_used > headroom.
+        assert_eq!(
+            proactive_clamp_step(own, own, 15 << 30, 2 << 30, 14 << 30, 16 << 30, true, &mut state),
+            None
+        );
+
+        // 2. PROSECCO_STREAM_CLAMP=0 (clamp_enabled=false) bypasses proactive clamping (legacy parity).
+        assert_eq!(
+            proactive_clamp_step(own, own, 5700 << 20, stream_vram, headroom, phys, false, &mut state),
+            None
+        );
+
+        // 3. < 12 GiB overshoot: +130 MiB over 5,570 MiB -> target_cap = 1,717 - 130 = 1,587 MiB.
+        // Smooth stepper steps by at most 32 MiB every 15 frames, and allows budget < used!
+        let mut budget = own;
+        let mut hits = 0u64;
+        let s0 = proactive_clamp_step(budget, own, 5700 << 20, stream_vram, headroom, phys, true, &mut state).unwrap();
+        assert_eq!(s0.target_cap, 1587 << 20);
+        assert_eq!(s0.next_budget, own - STEP_DOWN);
+        assert!(s0.hit);
+        budget = s0.next_budget;
+        hits += u64::from(s0.hit);
+
+        // Next 14 frames must hold steady (no step faster than 15 frames).
+        for _ in 0..14 {
+            let s = proactive_clamp_step(budget, own, 5700 << 20, stream_vram, headroom, phys, true, &mut state).unwrap();
+            assert_eq!(s.next_budget, budget);
+            assert!(!s.hit);
+        }
+        // 15th frame steps down by another 32 MiB toward target_cap (1587 MiB), even though pool `used` may still be 1700 MiB.
+        let s15 = proactive_clamp_step(budget, own, 5700 << 20, stream_vram, headroom, phys, true, &mut state).unwrap();
+        assert_eq!(s15.next_budget, own - 2 * STEP_DOWN);
+        assert!(s15.hit);
+        budget = s15.next_budget;
+        hits += u64::from(s15.hit);
+        assert_eq!(hits, 2);
+
+        // 4. Hard floor at 1,152 MiB: extreme overshoot (6,300 MiB used -> +730 MiB overshoot -> 987 MiB raw) clamps at 1,152 MiB.
+        for _ in 0..300 {
+            let s = proactive_clamp_step(budget, own, 6300 << 20, stream_vram, headroom, phys, true, &mut state).unwrap();
+            assert_eq!(s.target_cap, STREAM_FLOOR);
+            budget = s.next_budget;
+        }
+        assert_eq!(budget, STREAM_FLOOR);
+
+        // 5. Anti-oscillation hysteresis: sitting inside [headroom - 96 MiB, headroom] never relaxes upward.
+        let deadband_used = headroom - (50 << 20);
+        for _ in 0..120 {
+            let s = proactive_clamp_step(budget, own, deadband_used, stream_vram, headroom, phys, true, &mut state).unwrap();
+            assert_eq!(s.next_budget, STREAM_FLOOR, "must not relax inside 96 MiB hysteresis deadband");
+        }
+
+        // 6. Calm below headroom - 96 MiB for 59 frames must not relax yet; frame 60 steps up by 32 MiB!
+        let calm_used = headroom - HYSTERESIS_BYTES - (1 << 20);
+        for _ in 0..59 {
+            let s = proactive_clamp_step(budget, own, calm_used, stream_vram, headroom, phys, true, &mut state).unwrap();
+            assert_eq!(s.next_budget, STREAM_FLOOR);
+        }
+        let s60 = proactive_clamp_step(budget, own, calm_used, stream_vram, headroom, phys, true, &mut state).unwrap();
+        assert_eq!(s60.next_budget, STREAM_FLOOR + STEP_DOWN);
     }
 
     /// With the game's program: `TEQUILA_TEST_PROGRAM=<its exe>`, which is only read.

@@ -9,7 +9,8 @@ import type { Child, VNode } from '../ui'
 import { h } from '../ui'
 import { choose, icon, link, pills, toggle } from '../view'
 import { count, leaf } from '../words'
-import { aboutOf, combinationWarning, reflectionWarning, changed, chosen, current, definition, idle, kindOf, mfgChoice, needsAddon, xeChoice, nameOf, numberOf, ofLaunch, optionsOf, reflectionOverride, sayValue, standard, weighsOf } from './list'
+import { aboutOf, combinationWarning, reflectionWarning, changed, chosen, current, definition, idle, kindOf, mfgChoice, needsAddon, xeChoice, nameOf, numberOf, ofLaunch, optionsOf, outputOf, reflectionOverride, sayValue, standard, weighsOf } from './list'
+import { formatVramDelta, isVramTracked, previewVramDeltaMib, vramDeltaMib, vramDeltasEnabled } from '../fits'
 
 let switching = false
 
@@ -172,6 +173,57 @@ export function lit(text: string, wanted: string[]): Child {
 }
 
 let sliding: { key: string; at: number } | undefined
+let hovered: { key: string; value: string } | undefined
+
+function hoverOption(key: string, value: string): void {
+  if (hovered?.key === key && hovered.value === value) return
+  hovered = { key, value }
+  draw()
+}
+
+function clearHover(key: string): void {
+  if (hovered?.key !== key) return
+  hovered = undefined
+  draw()
+}
+
+function vramDeltaPill(key: string): Child {
+  if (!vramDeltasEnabled() || !isVramTracked(key)) return null
+  const res = outputOf()
+  const isHovered = hovered?.key === key
+  const isSliding = sliding?.key === key
+  let candidate: string
+  if (isHovered) {
+    candidate = hovered!.value
+  } else if (isSliding) {
+    const d = definition(key)
+    candidate = d?.choices[sliding!.at] ?? String(chosen(key))
+  } else {
+    candidate = key === 'resolution' ? `${res[0]}x${res[1]}` : String(chosen(key))
+  }
+
+  let delta: number | null
+  let suffix = ''
+  if (isHovered || isSliding) {
+    delta = previewVramDeltaMib(key, candidate, res)
+  } else {
+    delta = vramDeltaMib(key, 'default', candidate, res)
+    if (delta !== null && delta !== 0) suffix = ' vs default'
+  }
+  if (delta === null) return null
+
+  const label = `${formatVramDelta(delta)}${suffix}`
+  const toneStyle = delta < 0
+    ? 'color:#6EE7B7;background:rgba(34,197,94,0.14);border:1px solid rgba(110,231,183,0.35)'
+    : delta > 0
+      ? 'color:#FF9A85;background:rgba(255,154,133,0.14);border:1px solid rgba(255,154,133,0.35)'
+      : 'color:var(--muted);background:var(--card);border:1px solid var(--line)'
+  return h('span.vram-delta', {
+    'data-vram-delta': String(delta),
+    style: `display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;${toneStyle}`,
+    title: 'Estimated local VRAM delta before Apply',
+  }, label)
+}
 
 function slide(key: string, disabled: boolean): VNode {
   const { choices, defaultDetail } = definition(key)!
@@ -186,6 +238,7 @@ function slide(key: string, disabled: boolean): VNode {
       style: `--at:${(index / (choices.length - 1)) * 100}%`,
       oninput: (e: Event) => { sliding = { key, at: Number((e.target as HTMLInputElement).value) }; draw() },
       onchange: (e: Event) => { sliding = undefined; void set(key, choices[Number((e.target as HTMLInputElement).value)]) },
+      onmouseleave: () => { if (sliding?.key === key) { sliding = undefined; draw() } },
     }), h('output', null, text))
 }
 
@@ -217,7 +270,17 @@ function control(key: string, disabled: boolean): Child {
       const now = current(key)
       const base = definition(key)?.defaultDetail
       const on = typeof now === 'boolean' ? now : (now === 'default' ? base : now) === 'on'
-      return toggle(name, on, to => set(key, typeof now === 'boolean' ? to : (to ? 'on' : 'off') === base ? 'default' : to ? 'on' : 'off'), disabled)
+      const node = toggle(name, on, to => set(key, typeof now === 'boolean' ? to : (to ? 'on' : 'off') === base ? 'default' : to ? 'on' : 'off'), disabled)
+      if (!disabled && isVramTracked(key)) {
+        const nextVal = on ? 'off' : 'on'
+        Object.assign(node.props, {
+          onmouseenter: () => hoverOption(key, nextVal),
+          onfocus: () => hoverOption(key, nextVal),
+          onmouseleave: () => clearHover(key),
+          onblur: () => clearHover(key),
+        })
+      }
+      return node
     }
     case 'file': return link(current(key) ? leaf(String(current(key))) : 'Pick a file', async () => {
       const path = await open({ title: name, filters: [{ name: 'DLL', extensions: ['dll'] }] })
@@ -226,7 +289,31 @@ function control(key: string, disabled: boolean): Child {
     default: {
       const options = optionsOf(key)
       const short = options.length <= 4 && options.reduce((all, o) => all + o.label.length, 0) <= 25
-      return (short ? pills : choose)(name, chosen(key), options, to => set(key, to), disabled)
+      if (short) {
+        const node = pills(name, chosen(key), options, to => set(key, to), disabled)
+        if (isVramTracked(key)) {
+          for (const kid of node.kids) {
+            if (typeof kid === 'object' && kid && 'props' in kid) {
+              const val = String(kid.key ?? '')
+              Object.assign(kid.props, {
+                onmouseenter: () => hoverOption(key, val),
+                onfocus: () => hoverOption(key, val),
+                onmouseleave: () => clearHover(key),
+                onblur: () => clearHover(key),
+              })
+            }
+          }
+        }
+        return node
+      }
+      const res = outputOf()
+      const withDeltas = isVramTracked(key) && vramDeltasEnabled()
+        ? options.map(o => {
+          const d = previewVramDeltaMib(key, o.value, res)
+          return d !== null && d !== 0 ? { ...o, label: `${o.label} (${formatVramDelta(d)})` } : o
+        })
+        : options
+      return choose(name, chosen(key), withDeltas, to => set(key, to), disabled)
     }
   }
 }
@@ -249,6 +336,7 @@ export function setting(key: string, wanted: string[] = []): VNode {
   return h('li.row.set', { key, class: why ? 'off' : '' },
     h('div', null, h('strong', null, lit(nameOf(key), wanted), own && h('i', null, 'changed')), about && h('p', null, lit(about, wanted)), weight(key)),
     h('div.side', null,
+      vramDeltaPill(key),
       own && h('button.reset', { type: 'button', 'aria-label': `Put back: ${nameOf(key)}`, title: 'Back to how it came', onclick: () => key === 'console' ? usePreset(CONSOLES[0]) : set(key, standard(key)) }, icon('undo')),
       forced === undefined ? control(key, !!why && !own) : h('strong', null, sayValue(key, forced))))
 }

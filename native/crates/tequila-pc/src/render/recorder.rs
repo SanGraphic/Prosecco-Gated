@@ -1234,7 +1234,7 @@ fn peek<T: Copy>(place: usize) -> T {
 mod transfer;
 use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
-mod structures;
+pub(crate) mod structures;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
 use estimate::{Estimate, Role};
@@ -1246,6 +1246,7 @@ mod keep_draws;
 impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
     pub(crate) fn new(r: Arc<Renderer>, ctx: usize, compute_queue: bool, inbox: Arc<Inbox>) -> Result<Recorder, String> {
+        let alias = r.textures.alias().clone();
         Ok(Recorder {
             targets: Targets::new(&r.device)?,
             r,
@@ -1264,7 +1265,7 @@ impl Recorder {
             inbox,
             barrier_storage: Vec::new(),
             worked: false,
-            tracker: Tracker::recording(compute_queue),
+            tracker: Tracker::recording(compute_queue).with_alias(alias),
             tally: Tally::default(),
             sets: Default::default(),
             tables: Default::default(),
@@ -2981,6 +2982,7 @@ impl Recorder {
                 return Ok(());
             }
         } else {
+            r.textures.alias().advance_pass();
             self.targets_of = None;
             self.targets.room();
             self.bound.clear();

@@ -296,9 +296,42 @@ unsafe fn nt_copy_avx2(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
 }
 /// The first buffers use about 892 MiB here, over 400 MiB in one frame. Count heaps already taken towards that, too.
 const FIRST_HEAPS: u64 = (832 << 20) / HEAP;
+/// Bounded initial pre-warm for 6 GB (`card::short()`) GPUs: 256 MiB asynchronously at boot eliminates the 47 boot `at_once` stalls
+/// while preserving `>= 1,024 MiB` headroom below physical VRAM.
+const FIRST_HEAPS_SHORT_BYTES: u64 = 256 << 20;
+const FIRST_HEAPS_SHORT_RESERVE: u64 = 1024 << 20;
+
+/// Kill-switch for Wave D2.9 `P1` bounded 6 GB boot heap pre-warm (`LARP_PC_BOOT_PREWARM=0` reverts to skipping `first_heaps` on `card::short()`).
+pub(crate) fn boot_prewarm_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PC_BOOT_PREWARM")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn first_heaps_target_for(h_bytes: u64, short: bool, boot_prewarm: bool) -> u64 {
+    if !short {
+        (832 << 20) / h_bytes
+    } else if boot_prewarm {
+        FIRST_HEAPS_SHORT_BYTES / h_bytes
+    } else {
+        0
+    }
+}
+
+fn first_heaps_budget_ok(short: bool, local_used: u64, dxgi_room: u64, physical: u64) -> bool {
+    if !short {
+        dxgi_room.saturating_sub(local_used) >= 6 << 30
+    } else {
+        let ceiling = if physical > 0 { physical } else { dxgi_room };
+        ceiling > FIRST_HEAPS_SHORT_RESERVE && local_used <= ceiling.saturating_sub(FIRST_HEAPS_SHORT_RESERVE)
+    }
+}
 
 fn first_heaps(made: u64, frame: u64, world: bool, short: bool) -> bool {
-    made < FIRST_HEAPS && frame < 150 && !world && !short
+    let target = first_heaps_target_for(HEAP, short, boot_prewarm_on());
+    made < target && frame < 150 && !world
 }
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
@@ -1743,21 +1776,27 @@ impl Space {
     }
 
     /// Only at startup, on pc-memory. Make the first buffers' heaps while the engine starts, outside the lock that a large mapping holds.
+    /// Wave D2.9 (`P1`): on `card::short()` (6 GB) cards, pre-warms a bounded 256 MiB (`64 x 4 MiB`) pool while keeping `>= 1,024 MiB`
+    /// headroom below physical VRAM so boot eliminates `at_once` stalls without ever risking VRAM pressure.
     fn first_heaps(&self) {
         let began = Instant::now();
         let mut ahead = 0;
         let c = &self.counts;
         let h_bytes = dealt_heap_bytes();
-        let target = (832 << 20) / h_bytes;
+        let short = card::short();
+        let target = first_heaps_target_for(h_bytes, short, boot_prewarm_on());
         let check_every = ((64 << 20) / h_bytes).max(1);
         while c.ahead.load(Relaxed) + c.at_once.load(Relaxed) < target
             && self.frames() < 150
             && !super::frames::world_drawn()
-            && !card::short()
         {
-            // Check the player's limit as well as the current budget every 64 MiB. Leave small or busy cards to the ordinary worker.
-            if ahead % check_every == 0 && !card::memory_used().is_some_and(|[used, room]| room.saturating_sub(used) >= 6 << 30) {
-                break;
+            // Check the player's limit / physical headroom every 64 MiB.
+            if ahead % check_every == 0 {
+                let phys = card::physical_vram_bytes();
+                let ok = card::memory_used().is_some_and(|[used, room]| first_heaps_budget_ok(short, used, room, phys));
+                if !ok {
+                    break;
+                }
             }
             let Ok(heap) = self.dealt_heap() else { break };
             let mut b = self.lock();
@@ -1765,7 +1804,14 @@ impl Space {
             c.ahead.fetch_add(1, Relaxed);
             ahead += 1;
         }
-        tracing::info!(ahead, on_demand = c.at_once.load(Relaxed), ms = began.elapsed().as_millis() as u64, "pc-memory: first heaps");
+        tracing::info!(
+            ahead,
+            on_demand = c.at_once.load(Relaxed),
+            short,
+            target_mib = (target * h_bytes) >> 20,
+            ms = began.elapsed().as_millis() as u64,
+            "pc-memory: first heaps"
+        );
     }
 
     /// One round of that; `wait`: until there is something to do. Whether there was.
@@ -3051,6 +3097,13 @@ impl Space {
         self.counts.heaps.load(Relaxed).saturating_sub(self.counts.heaps_off_card.load(Relaxed))
     }
 
+    /// Lock-free free slack bytes inside card-resident `space` heaps (`on_card - backed`), for typed pool accounting (Wave D2.9 `P1`).
+    pub(crate) fn space_slack_bytes(&self) -> u64 {
+        let on_card = self.bytes_on_card();
+        let backed = self.counts.backed.load(Relaxed).saturating_sub(self.counts.given_back.load(Relaxed));
+        on_card.saturating_sub(backed)
+    }
+
     /// The counters in one line.
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
@@ -3578,7 +3631,9 @@ mod tests {
         assert!(!first_heaps(FIRST_HEAPS, 90, false, false));
         assert!(!first_heaps(1, 150, false, false));
         assert!(!first_heaps(1, 50, true, false));
-        assert!(!first_heaps(1, 50, false, true));
+        let short_target = first_heaps_target_for(HEAP, true, boot_prewarm_on());
+        assert_eq!(first_heaps(1, 50, false, true), short_target > 1);
+        assert!(!first_heaps(short_target, 50, false, true));
     }
 
     #[test]
@@ -4621,6 +4676,41 @@ mod tests {
         let (w2, o2) = space.place(seam).unwrap();
         assert_eq!(gpu.read_buffer(w1, o1, 4), pat_a);
         assert_eq!(gpu.read_buffer(w2, o2, 4), pat_b);
+        space.mapper.settle();
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wave_d29_boot_prewarm_and_slack_accounting() {
+        // 1. Short-card (6 GB) bounded 256 MiB boot pre-warm target & headroom gate (kill-switch parity).
+        assert_eq!(first_heaps_target_for(HEAP, false, true), FIRST_HEAPS);
+        assert_eq!(first_heaps_target_for(HEAP, true, true), FIRST_HEAPS_SHORT_BYTES / HEAP);
+        assert_eq!(first_heaps_target_for(HEAP, true, false), 0);
+        assert!(first_heaps_budget_ok(true, 3_500 << 20, 5_152 << 20, 5_920 << 20));
+        assert!(first_heaps_budget_ok(true, 4_896 << 20, 5_152 << 20, 5_920 << 20));
+        assert!(!first_heaps_budget_ok(true, 4_897 << 20, 5_152 << 20, 5_920 << 20));
+        assert!(!first_heaps_budget_ok(false, 2 << 30, 6 << 30, 8 << 30));
+        assert!(first_heaps_budget_ok(false, 2 << 30, 8 << 30, 12 << 30));
+
+        // 2. Live RTX 4050 `space_slack_bytes()` accounting invariant: strictly `<= bytes_on_card()` and drops when tiles back memory.
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        assert_eq!(space.space_slack_bytes(), 0);
+        let h = space.dealt_heap().expect("dealt heap");
+        let h_bytes = h.bytes;
+        let on_card = h.on_card;
+        {
+            let mut b = space.lock();
+            Space::deal(&mut b, 0, h);
+        }
+        if on_card {
+            assert_eq!(space.space_slack_bytes(), h_bytes);
+        }
+        space.hold(40u64 << 30, 2 * GRANULE).expect("hold 2 granules");
+        if on_card {
+            assert_eq!(space.space_slack_bytes(), h_bytes.saturating_sub(2 * GRANULE));
+            assert!(space.space_slack_bytes() <= space.bytes_on_card());
+        }
         space.mapper.settle();
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

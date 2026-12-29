@@ -238,6 +238,8 @@ pub(super) fn copy_pipeline_on() -> bool {
 const FINER_A_FRAME: u64 = 48 << 20;
 const FINER_A_FRAME_FAST: u64 = 96 << 20;
 const FINER_A_FRAME_OVER: u64 = 12 << 20;
+const FINER_PAUSE_HYSTERESIS: u64 = 70 << 20;
+const SMALL_VRAM_THRESHOLD: u64 = 12 << 30;
 
 fn finer_asked_mb() -> Option<u64> {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
@@ -273,6 +275,30 @@ fn pace_budgets(short: bool, over_budget: bool, finer_mb: Option<u64>, at_once_m
         None => AT_ONCE,
     };
     (finer, at_once)
+}
+
+fn update_finer_pause(was_paused: bool, clamp_enabled: bool, local: card::LocalVram) -> bool {
+    if !clamp_enabled || local.physical == 0 || local.physical >= SMALL_VRAM_THRESHOLD || local.headroom_target == 0 {
+        return false;
+    }
+    if local.used > local.headroom_target {
+        true
+    } else if was_paused && local.used > local.headroom_target.saturating_sub(FINER_PAUSE_HYSTERESIS) {
+        true
+    } else {
+        false
+    }
+}
+
+fn pace_budgets_with_pause(
+    short: bool,
+    over_budget: bool,
+    finer_paused: bool,
+    finer_mb: Option<u64>,
+    at_once_mb: Option<u64>,
+) -> (u64, u64) {
+    let (finer, at_once) = pace_budgets(short, over_budget, finer_mb, at_once_mb);
+    if finer_paused { (0, at_once) } else { (finer, at_once) }
 }
 /// When none begins for so long, as while the game loads, the next frame is taken to have begun.
 const FRAME_MOST: Duration = Duration::from_millis(250);
@@ -746,6 +772,8 @@ pub(super) struct Card {
     short: AtomicBool,
     /// Local VRAM usage currently exceeds the DXGI budget (`used > room`).
     over_budget: AtomicBool,
+    /// Proactive pre-cliff gate pausing speculative `finer` mip-upgrade promotions while preserving `base` loads.
+    finer_paused: AtomicBool,
     /// Cached excess bytes past the DXGI budget (`used.saturating_sub(room)`).
     over_budget_bytes: AtomicU64,
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
@@ -812,6 +840,7 @@ impl Card {
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
                 over_budget: AtomicBool::new(false),
+                finer_paused: AtomicBool::new(false),
                 over_budget_bytes: AtomicU64::new(0),
                 left: AtomicI64::new(i64::MAX),
                 room: Mutex::default(),
@@ -1514,7 +1543,8 @@ impl Card {
             }
         }
         let over_budget = self.over_budget.load(Relaxed) || card::over_budget_bytes() > 0;
-        let (finer_budget, at_once) = pace_budgets(self.short.load(Relaxed), over_budget, finer_asked_mb(), at_once_asked_mb());
+        let finer_paused = self.is_finer_paused();
+        let (finer_budget, at_once) = pace_budgets_with_pause(self.short.load(Relaxed), over_budget, finer_paused, finer_asked_mb(), at_once_asked_mb());
         let goes = pace.picks_with_limits(
             jobs.iter().map(|job| PaceJob {
                 handle: job.handle,
@@ -1547,7 +1577,8 @@ impl Card {
             return;
         }
         let over_budget = self.over_budget.load(Relaxed) || card::over_budget_bytes() > 0;
-        let (finer_budget, at_once) = pace_budgets(self.short.load(Relaxed), over_budget, finer_asked_mb(), at_once_asked_mb());
+        let finer_paused = self.finer_paused.load(Relaxed);
+        let (finer_budget, at_once) = pace_budgets_with_pause(self.short.load(Relaxed), over_budget, finer_paused, finer_asked_mb(), at_once_asked_mb());
         let cap = if self.pipeline { PIPELINE_BYTES.min(at_once) } else { at_once };
         let current_bytes: u64 = jobs.iter().map(Job::bytes).sum();
         let mut room = cap.saturating_sub(current_bytes).min(1 << 20);
@@ -1571,6 +1602,23 @@ impl Card {
         if jobs.len() != was {
             self.counts.batched.fetch_add((jobs.len() - was) as u64, Relaxed);
         }
+    }
+
+    /// Evaluates proactive pre-cliff `finer` pause with 70 MiB resume hysteresis on < 12 GiB GPUs.
+    fn is_finer_paused(&self) -> bool {
+        let was = self.finer_paused.load(Relaxed);
+        let local = card::local_vram_snapshot();
+        let now = update_finer_pause(was, crate::system::pool_size::stream_clamp_enabled(), local);
+        if now != was {
+            self.finer_paused.store(now, Relaxed);
+            tracing::info!(
+                paused = now,
+                used_mib = local.used >> 20,
+                headroom_mib = local.headroom_target >> 20,
+                "PC renderer: proactive finer mip-upgrade gate changed"
+            );
+        }
+        now
     }
 
     /// A frame begins: it has bytes for finer levels again, and whatever waits for them goes.
@@ -1940,7 +1988,12 @@ impl Pace {
             if full {
                 return false;
             }
-            let paced = finer && bytes > 0 && self.spent > 0 && self.spent + bytes > finer_budget && !urgent && !self.hurried.contains(&handle);
+            let paced = finer
+                && bytes > 0
+                && (finer_budget == 0 || self.spent > 0)
+                && self.spent + bytes > finer_budget
+                && !urgent
+                && !self.hurried.contains(&handle);
             if paced
                 || waiting.contains(&handle)
                 || into.is_some_and(|tex| textures.contains(&tex))
@@ -2790,5 +2843,45 @@ mod tests {
         assert_eq!((freed2, bytes2), (1, HEAP[1]));
         assert_eq!(card.memory().0, 0);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wave_d29_proactive_finer_pause_preserves_base_loads() {
+        let physical = 5920 << 20;
+        let dxgi_budget = 5152 << 20;
+        let headroom_target = 5570 << 20;
+        let snap = |used: u64| card::LocalVram { used, dxgi_budget, physical, headroom_target };
+
+        // 1. Disabled on >= 12 GiB or when PROSECCO_STREAM_CLAMP=0.
+        assert!(!update_finer_pause(false, false, snap(5600 << 20)));
+        assert!(!update_finer_pause(
+            false,
+            true,
+            card::LocalVram { used: 15 << 30, dxgi_budget: 14 << 30, physical: 16 << 30, headroom_target: 14 << 30 }
+        ));
+
+        // 2. Pauses speculative finer upgrades above headroom_target, keeps 70 MiB resume hysteresis.
+        let mut paused = update_finer_pause(false, true, snap(5570 << 20));
+        assert!(!paused);
+        paused = update_finer_pause(paused, true, snap(5571 << 20));
+        assert!(paused);
+        // Dropping 50 MiB below headroom stays paused (still > headroom - 70 MiB).
+        paused = update_finer_pause(paused, true, snap(headroom_target - (50 << 20)));
+        assert!(paused);
+        // Dropping by >= 70 MiB resumes finer upgrades cleanly.
+        paused = update_finer_pause(paused, true, snap(headroom_target - (70 << 20)));
+        assert!(!paused);
+
+        // 3. While paused (finer = 0), speculative finer upgrades pause while mandatory base loads still run immediately!
+        let (finer_budget, at_once) = pace_budgets_with_pause(true, true, true, None, None);
+        assert_eq!((finer_budget, at_once), (0, AT_ONCE_OVER));
+        let mut pace = Pace::default();
+        pace.turn(1, Instant::now());
+        // Job 1: speculative finer upgrade (paused)
+        // Job 2: mandatory base load (must run!)
+        // Job 3: speculative finer upgrade (paused)
+        // Job 4: mandatory base load (must run!)
+        let jobs = [(1, true, 8 << 20), (2, false, 4 << 20), (3, true, 8 << 20), (4, false, 4 << 20)];
+        assert_eq!(pace.picks_with(jobs.into_iter(), finer_budget, at_once), vec![false, true, false, true]);
     }
 }

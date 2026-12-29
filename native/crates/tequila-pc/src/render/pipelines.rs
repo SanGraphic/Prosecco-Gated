@@ -115,6 +115,8 @@ pub struct Made {
     uses: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
+    /// Optional bounded splash spawn-sync tracker for `first_seen_early` PSOs.
+    spawn_sync: OnceLock<Arc<super::ahead::SpawnCriticalSync>>,
 }
 
 /// What the driver is at for longer than this no draw waits for any more: every frame would, for as long as draws wait.
@@ -187,6 +189,39 @@ pub(crate) const KEPT_SMALL_VRAM: usize = 5120;
 pub(crate) const COLD_TURNS_DEFAULT: u32 = 600;
 /// Local VRAM budget threshold (bytes) below which small-VRAM PSO sizing and cold-only eviction engage automatically.
 pub(crate) const SMALL_VRAM_BUDGET: u64 = 6_500 << 20;
+/// Post-relief adaptive PSO cap on small-VRAM GPUs when local VRAM headroom >= 450 MiB
+/// (`warm_ceiling(6_208) = 6_144`, `ahead_ceiling(6_208) = 5_888`).
+pub(crate) const KEPT_SMALL_VRAM_LIFTED: usize = 6_208;
+pub(crate) const ADAPTIVE_LIFT_HEADROOM: u64 = 450 << 20;
+pub(crate) const ADAPTIVE_DROP_HEADROOM: u64 = 300 << 20;
+
+/// Kill-switch for adaptive post-relief PSO cap (`LARP_PC_PSO_ADAPTIVE_CAP=0` disables).
+pub(crate) fn adaptive_cap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_PSO_ADAPTIVE_CAP"))
+}
+
+/// Pure hysteresis step for post-relief small-VRAM PSO cap:
+/// lifts `5_120 -> 6_208` when `physical > 0 && physical - used >= 450 MiB`,
+/// and reverts smoothly to `5_120` only when headroom drops `< 300 MiB` (150 MiB hysteresis).
+pub(crate) fn adaptive_pso_cap_step(
+    base_most: usize,
+    currently_lifted: bool,
+    physical: u64,
+    used: u64,
+    enabled: bool,
+) -> (usize, bool) {
+    if !enabled || base_most != KEPT_SMALL_VRAM || physical == 0 {
+        return (base_most, false);
+    }
+    let headroom = physical.saturating_sub(used);
+    let next_lifted = if currently_lifted {
+        headroom >= ADAPTIVE_DROP_HEADROOM
+    } else {
+        headroom >= ADAPTIVE_LIFT_HEADROOM
+    };
+    (if next_lifted { KEPT_SMALL_VRAM_LIFTED } else { base_most }, next_lifted)
+}
 /// No state is taken away, however many there are ([`all_stay`]).
 static ALL_STAY: AtomicBool = AtomicBool::new(false);
 
@@ -333,6 +368,9 @@ impl Made {
             Err(why) => drop(self.failed.set(why)),
         }
         *done = true;
+        if let Some(sync) = self.spawn_sync.get() {
+            sync.note_one_done();
+        }
         self.told.notify_all();
     }
 
@@ -408,6 +446,7 @@ impl Made {
             last: AtomicU32::new(0),
             uses: AtomicU32::new(0),
             since: AtomicU64::new(0),
+            spawn_sync: OnceLock::new(),
         }
     }
 }
@@ -466,6 +505,7 @@ impl PsoDrops {
     fn new(capacity: usize) -> Option<Self> {
         let (send, receive) = sync_channel(capacity);
         let work = move || {
+            crate::engine::placement::bias_background_thread(0);
             for state in receive {
                 match state {
                     PsoDrop::Retired(batch) => drop(batch),
@@ -550,6 +590,9 @@ struct Shared {
     /// Who makes something ahead now, and [`Stats::raised`].
     makers: Mutex<Vec<Maker>>,
     raised: AtomicU64,
+    /// Effective resident PSO cap (updated adaptively when post-relief VRAM headroom >= 450 MiB).
+    effective_most: AtomicUsize,
+    adaptive_lifted: AtomicBool,
     /// Declared last so even states still in `there` or `going` are released first.
     device: ID3D12Device2,
 }
@@ -700,6 +743,8 @@ impl Pipelines {
             gone: AtomicU64::new(0),
             makers: Mutex::default(),
             raised: AtomicU64::new(0),
+            effective_most: AtomicUsize::new(KEPT),
+            adaptive_lifted: AtomicBool::new(false),
         });
         let start = |n| {
             let shared = shared.clone();
@@ -741,6 +786,8 @@ impl Pipelines {
     /// Keeps so many states instead of [`KEPT`].
     pub(crate) fn at_most(mut self, most: usize) -> Self {
         self.most = most;
+        self.shared.effective_most.store(most, Ordering::Relaxed);
+        self.shared.adaptive_lifted.store(false, Ordering::Relaxed);
         self
     }
 
@@ -751,7 +798,28 @@ impl Pipelines {
     }
 
     pub(crate) fn most(&self) -> usize {
-        self.most
+        self.shared.effective_most.load(Ordering::Relaxed)
+    }
+
+    /// Evaluates post-relief VRAM headroom from `card::local_vram_snapshot()` and updates the adaptive PSO cap
+    /// (`5_120 <-> 6_208` with 450 MiB lift / 300 MiB drop hysteresis) when `LARP_PC_PSO_ADAPTIVE_CAP=1`.
+    pub(crate) fn refresh_adaptive_cap(&self) -> usize {
+        let snap = super::card::local_vram_snapshot();
+        let prev = self.shared.adaptive_lifted.load(Ordering::Relaxed);
+        let (next_most, next_lifted) = adaptive_pso_cap_step(self.most, prev, snap.physical, snap.used, adaptive_cap_on());
+        if next_lifted != prev {
+            self.shared.adaptive_lifted.store(next_lifted, Ordering::Relaxed);
+            self.shared.effective_most.store(next_most, Ordering::Relaxed);
+            tracing::info!(
+                most = next_most,
+                lifted = next_lifted,
+                vram_used_mib = snap.used >> 20,
+                vram_phys_mib = snap.physical >> 20,
+                headroom_mib = snap.physical.saturating_sub(snap.used) >> 20,
+                "PC renderer: adaptive PSO cap updated"
+            );
+        }
+        next_most
     }
 
     /// Number of pipeline states currently resident in driver memory plus those queued or being made.
@@ -801,6 +869,11 @@ impl Pipelines {
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD, false)
+    }
+
+    /// Enqueues a `first_seen_early` pipeline at the very front of `ahead` and tracks its completion for bounded splash spawn-sync.
+    pub(crate) fn prepare_critical(&self, of: &Pipeline, quad: bool, sync: &Arc<super::ahead::SpawnCriticalSync>) -> Arc<Made> {
+        self.shared.ask_with_sync(of, quad, AHEAD, true, Some(sync))
     }
 
     /// The same for one a draw wants in a moment: before all others that are made ahead.
@@ -915,13 +988,14 @@ impl Pipelines {
         } else {
             drop(free);
         }
+        let most = self.refresh_adaptive_cap();
         let count = lock(&s.there).len();
-        if count <= self.most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
+        if count <= most || now <= STAYS || ALL_STAY.load(Ordering::Relaxed) {
             return now;
         }
         // Smooth trickle hysteresis (`(most / 32).min(16)`, capped at 32/turn) keeping small test caps exact.
-        let hysteresis = (self.most / 32).min(16);
-        let over = (count - self.most + hysteresis).min(AT_A_TIME);
+        let hysteresis = (most / 32).min(16);
+        let over = (count - most + hysteresis).min(AT_A_TIME);
         let until_spec = now - STAYS;
         let cold_age = self.cold_turns.max(STAYS);
         let until_cold = now.saturating_sub(cold_age);
@@ -967,6 +1041,15 @@ impl Pipelines {
         let mut of: Vec<(u32, Name)> = lock(&self.shared.there).iter().map(|m| (m.last.load(Ordering::Relaxed), m.name)).filter(|(last, _)| *last >= turn.max(1)).collect();
         of.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
         of.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Log-bucketed usage counts for pipelines wanted since `turn`, persisted into `drawn.bin` v2.
+    pub(crate) fn wanted_uses_since(&self, turn: u32) -> Vec<(Name, u8)> {
+        lock(&self.shared.there)
+            .iter()
+            .filter(|m| m.last.load(Ordering::Relaxed) >= turn.max(1))
+            .map(|m| (m.name, super::ahead::hit_bucket_of(m.uses.load(Ordering::Relaxed))))
+            .collect()
     }
 
     /// What is kept on disk, in words.
@@ -1056,10 +1139,30 @@ fn find_or_describe(
 
 impl Shared {
     fn ask(&self, of: &Pipeline, quad: bool, urgency: u8, next: bool) -> Arc<Made> {
+        self.ask_with_sync(of, quad, urgency, next, None)
+    }
+
+    fn ask_with_sync(
+        &self,
+        of: &Pipeline,
+        quad: bool,
+        urgency: u8,
+        next: bool,
+        sync: Option<&Arc<super::ahead::SpawnCriticalSync>>,
+    ) -> Arc<Made> {
         let quad = quad && of.compute.is_none();
         let made = find_or_describe(&self.all, of, quad, self.options.shared_lookup, |name| {
             self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name))
         });
+        if let Some(sync) = sync {
+            let done = lock(&made.done);
+            if *done {
+                drop(done);
+                sync.note_one_done();
+            } else {
+                let _ = made.spawn_sync.set(sync.clone());
+            }
+        }
         self.request(&made, urgency, next);
         made
     }

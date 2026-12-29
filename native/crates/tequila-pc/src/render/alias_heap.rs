@@ -1,0 +1,1648 @@
+//! Wave D2.9 (`P5`): Transient Placed RT/DS Pool (Phase 5A) & Pass-Lifetime Alias Heap (Phase 5B).
+//!
+//! Eliminates standalone per-RT/DS WDDM heap overhead and reactive `W0` demote/repromote PCIe ping-pong by:
+//! 1. **Phase 5A (`RtdsPool`):** Suballocating eligible `TARGET | DEPTH` textures (`<= 32 MiB`, single-sample) into
+//!    shared `64 MiB` `D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` heaps via
+//!    `ID3D12Device10::CreatePlacedResource2(..., InitialLayout = D3D12_BARRIER_LAYOUT_UNDEFINED)` with guaranteed
+//!    first-use compression-metadata initialization (`D3D12_TEXTURE_BARRIER_FLAG_DISCARD` or zero-clear preamble).
+//! 2. **Phase 5B (`TransientAliasHeap` + `PassTracker`):** Observing frame-pass lifetimes `[first_pass, last_pass]`
+//!    and first-access clear/discard discipline across `ALIAS_WARMUP_FRAMES` (60 frames), packing strictly disjoint
+//!    transient RT/DS targets (`last_A < first_B`) onto overlapping `64 KiB`-aligned physical offsets in shared
+//!    `64 MiB` Alias Heaps, emitting Enhanced-Barrier aliasing handoffs (`GLOBAL` flush + `UNDEFINED/DISCARD` enter)
+//!    on owner switches, and auto-promoting any texture back to dedicated storage if an unexpected pre-clear read
+//!    is ever observed.
+//!
+//! Kill-switches (`LARP_PC_RTDS_ALIAS`):
+//! - `0` / `off` / `false` / `no`: disabled (100% committed RT/DS parity).
+//! - `pool_only` / `pool`: Phase 5A placed RT/DS pool only (zero physical offset overlap).
+//! - default (`1` / `on` / `full`): Phase 5A + Phase 5B pass-lifetime aliasing with live fallback.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use super::card;
+use crate::d3d::err;
+
+/// Placement alignment for RT/DS textures on D3D12 (64 KiB).
+pub(crate) const ALIAS_ALIGN: u64 = 64 << 10;
+/// Size of each Phase 5A placed RT/DS slab and Phase 5B transient alias slab.
+pub(crate) const RTDS_SLAB_BYTES: u64 = 64 << 20;
+/// Largest single RT/DS texture packed into a Phase 5A non-aliased slab (larger targets stay committed or modal-aliased).
+pub(crate) const RTDS_POOL_MAX_BYTES: u64 = 32 << 20;
+/// Minimum RT/DS texture size eligible for Phase 5B pass-lifetime aliasing (1 MiB).
+pub(crate) const ALIAS_MIN_BYTES: u64 = 1 << 20;
+/// Consecutive clean frames required before proving two transient RT/DS surfaces disjoint for aliasing.
+pub(crate) const ALIAS_WARMUP_FRAMES: u32 = 60;
+/// Minimum net VRAM saved before committing a live frame-boundary alias repack (4 MiB).
+pub(crate) const ALIAS_MIN_SAVINGS_BYTES: u64 = 4 << 20;
+/// Idle frame threshold before a high-res modal RT (`>= 2560x1440`) qualifies for the cold modal alias slab.
+pub(crate) const MODAL_IDLE_FRAMES: u64 = 120;
+
+/// Active operating mode parsed once from `LARP_PC_RTDS_ALIAS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AliasMode {
+    Off,
+    PoolOnly,
+    Full,
+}
+
+pub(crate) fn alias_mode_from(value: Option<&str>) -> AliasMode {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => AliasMode::Off,
+        Some("pool" | "pool_only" | "5a") => AliasMode::PoolOnly,
+        _ => AliasMode::Full,
+    }
+}
+
+#[inline]
+pub(crate) fn alias_mode() -> AliasMode {
+    static MODE: OnceLock<AliasMode> = OnceLock::new();
+    *MODE.get_or_init(|| alias_mode_from(std::env::var("LARP_PC_RTDS_ALIAS").ok().as_deref()))
+}
+
+#[inline]
+pub(crate) fn align_up(bytes: u64, align: u64) -> u64 {
+    let a = align.max(ALIAS_ALIGN);
+    bytes.saturating_add(a - 1) & !(a - 1)
+}
+
+/// Physical placement coordinates inside an alias slab (used by `layouts.rs` to detect overlapping owner switches).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AliasSlot {
+    pub(crate) slab_id: u32,
+    pub(crate) offset: u64,
+    pub(crate) bytes: u64,
+}
+
+impl AliasSlot {
+    #[inline]
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.slab_id == other.slab_id && self.offset < other.offset + other.bytes && other.offset < self.offset + self.bytes
+    }
+}
+
+/// Snapshot of live RT/DS placed pool & alias heap metrics (wired into `render/figures.rs` & F9 overlay).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AliasStats {
+    pub(crate) pool_heaps: u64,
+    pub(crate) pool_committed_bytes: u64,
+    pub(crate) pool_used_bytes: u64,
+    pub(crate) pool_slack_bytes: u64,
+    pub(crate) alias_heaps: u64,
+    pub(crate) alias_physical_bytes: u64,
+    pub(crate) alias_logical_bytes: u64,
+    pub(crate) alias_saved_bytes: u64,
+    pub(crate) alias_textures: u64,
+    pub(crate) alias_barriers: u64,
+    pub(crate) fallback_promotions: u64,
+    pub(crate) zero_inits: u64,
+}
+
+/// Process-wide lock-free counters readable from `figures.rs` and `panels/overlay`.
+struct GlobalAliasStats {
+    pool_heaps: AtomicU64,
+    pool_committed: AtomicU64,
+    pool_used: AtomicU64,
+    alias_heaps: AtomicU64,
+    alias_physical: AtomicU64,
+    alias_logical: AtomicU64,
+    alias_textures: AtomicU64,
+    alias_barriers: AtomicU64,
+    fallback_promotions: AtomicU64,
+    zero_inits: AtomicU64,
+}
+
+impl GlobalAliasStats {
+    const fn new() -> Self {
+        Self {
+            pool_heaps: AtomicU64::new(0),
+            pool_committed: AtomicU64::new(0),
+            pool_used: AtomicU64::new(0),
+            alias_heaps: AtomicU64::new(0),
+            alias_physical: AtomicU64::new(0),
+            alias_logical: AtomicU64::new(0),
+            alias_textures: AtomicU64::new(0),
+            alias_barriers: AtomicU64::new(0),
+            fallback_promotions: AtomicU64::new(0),
+            zero_inits: AtomicU64::new(0),
+        }
+    }
+}
+
+static GLOBAL_STATS: GlobalAliasStats = GlobalAliasStats::new();
+
+pub(crate) fn global_stats() -> AliasStats {
+    let pool_committed = GLOBAL_STATS.pool_committed.load(Relaxed);
+    let pool_used = GLOBAL_STATS.pool_used.load(Relaxed);
+    let alias_physical = GLOBAL_STATS.alias_physical.load(Relaxed);
+    let alias_logical = GLOBAL_STATS.alias_logical.load(Relaxed);
+    AliasStats {
+        pool_heaps: GLOBAL_STATS.pool_heaps.load(Relaxed),
+        pool_committed_bytes: pool_committed,
+        pool_used_bytes: pool_used,
+        pool_slack_bytes: pool_committed.saturating_sub(pool_used),
+        alias_heaps: GLOBAL_STATS.alias_heaps.load(Relaxed),
+        alias_physical_bytes: alias_physical,
+        alias_logical_bytes: alias_logical,
+        alias_saved_bytes: alias_logical.saturating_sub(alias_physical),
+        alias_textures: GLOBAL_STATS.alias_textures.load(Relaxed),
+        alias_barriers: GLOBAL_STATS.alias_barriers.load(Relaxed),
+        fallback_promotions: GLOBAL_STATS.fallback_promotions.load(Relaxed),
+        zero_inits: GLOBAL_STATS.zero_inits.load(Relaxed),
+    }
+}
+
+#[inline]
+pub(crate) fn note_alias_barrier() {
+    GLOBAL_STATS.alias_barriers.fetch_add(1, Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_zero_init() {
+    GLOBAL_STATS.zero_inits.fetch_add(1, Relaxed);
+}
+
+/// Coalescing best-fit free list over a single Phase 5A placed RT/DS slab.
+#[derive(Default)]
+struct FreeList {
+    free: BTreeMap<u64, u64>,
+    longest: u64,
+}
+
+impl FreeList {
+    fn of(bytes: u64) -> Self {
+        Self { free: BTreeMap::from([(0, bytes)]), longest: bytes }
+    }
+
+    fn take(&mut self, bytes: u64) -> Option<u64> {
+        if self.longest < bytes {
+            return None;
+        }
+        let (&at, &len) = self.free.iter().filter(|(_, len)| **len >= bytes).min_by_key(|(at, len)| (**len, **at))?;
+        self.free.remove(&at);
+        if len > bytes {
+            self.free.insert(at + bytes, len - bytes);
+        }
+        if len == self.longest {
+            self.longest = self.free.values().copied().max().unwrap_or(0);
+        }
+        Some(at)
+    }
+
+    fn give(&mut self, at: u64, bytes: u64) {
+        let (mut at, mut len) = (at, bytes);
+        if let Some((&before, &its)) = self.free.range(..at).next_back()
+            && before + its == at
+        {
+            self.free.remove(&before);
+            (at, len) = (before, its + len);
+        }
+        if let Some(its) = self.free.remove(&(at + len)) {
+            len += its;
+        }
+        self.free.insert(at, len);
+        self.longest = self.longest.max(len);
+    }
+}
+
+struct RtdsSlab {
+    heap: ID3D12Heap,
+    bytes: u64,
+    used: u64,
+    free: FreeList,
+    empty_since: Option<Instant>,
+}
+
+/// Holds a placed non-aliased RT/DS allocation (Phase 5A) or a shared aliased placement (Phase 5B).
+///
+/// Drop order invariant: the owning `Tex` MUST declare `resource: ID3D12Resource` BEFORE `_rtds_lease`
+/// so the COM `ID3D12Resource` drops before the underlying `ID3D12Heap` slice is returned or released.
+pub(crate) enum RtdsLease {
+    Pooled {
+        pool: Arc<RtdsPool>,
+        slab_idx: usize,
+        offset: u64,
+        bytes: u64,
+        _heap: ID3D12Heap,
+    },
+    Aliased {
+        manager: Arc<AliasManager>,
+        slot: AliasSlot,
+        _heap: ID3D12Heap,
+    },
+}
+
+// SAFETY: D3D12 heaps are free-threaded COM interfaces.
+unsafe impl Send for RtdsLease {}
+// SAFETY: as above.
+unsafe impl Sync for RtdsLease {}
+
+impl RtdsLease {
+    #[inline]
+    pub(crate) fn alias_slot(&self) -> Option<AliasSlot> {
+        match self {
+            RtdsLease::Aliased { slot, .. } => Some(*slot),
+            RtdsLease::Pooled { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_aliased(&self) -> bool {
+        matches!(self, RtdsLease::Aliased { .. })
+    }
+}
+
+impl Drop for RtdsLease {
+    fn drop(&mut self) {
+        match self {
+            RtdsLease::Pooled { pool, slab_idx, offset, bytes, .. } => {
+                pool.give(*slab_idx, *offset, *bytes);
+            }
+            RtdsLease::Aliased { manager, slot, .. } => {
+                manager.release_alias_slot(*slot);
+            }
+        }
+    }
+}
+
+/// Phase 5A non-aliased placed RT/DS pool (`ALLOW_ONLY_RT_DS_TEXTURES`).
+pub(crate) struct RtdsPool {
+    device: ID3D12Device10,
+    slabs: Mutex<Vec<Option<RtdsSlab>>>,
+    alive: AtomicU64,
+}
+
+// SAFETY: D3D12 device and heaps are free-threaded; `slabs` is mutex-guarded.
+unsafe impl Send for RtdsPool {}
+// SAFETY: as above.
+unsafe impl Sync for RtdsPool {}
+
+impl RtdsPool {
+    pub(crate) fn new(device: ID3D12Device10) -> Arc<Self> {
+        Arc::new(Self { device, slabs: Mutex::default(), alive: AtomicU64::new(0) })
+    }
+
+    fn take(&self, aligned_bytes: u64) -> Option<(ID3D12Heap, u64, usize)> {
+        if aligned_bytes == 0 || aligned_bytes > RTDS_POOL_MAX_BYTES {
+            return None;
+        }
+        let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, slot) in slabs.iter_mut().enumerate() {
+            let Some(slab) = slot.as_mut() else { continue };
+            if let Some(offset) = slab.free.take(aligned_bytes) {
+                slab.used += aligned_bytes;
+                slab.empty_since = None;
+                self.alive.fetch_add(1, Relaxed);
+                GLOBAL_STATS.pool_used.fetch_add(aligned_bytes, Relaxed);
+                return Some((slab.heap.clone(), offset, idx));
+            }
+        }
+        drop(slabs);
+
+        let slab_bytes = RTDS_SLAB_BYTES.max(aligned_bytes);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: slab_bytes,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: ALIAS_ALIGN,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: standard D3D12 default RT/DS heap creation (Tier 1 & Tier 2 legal).
+        let res = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = res.ok().and(heap)?;
+        if let Ok(base) = self.device.cast::<ID3D12Device>() {
+            card::stays(&base, &heap, false);
+        }
+        let mut free = FreeList::of(slab_bytes);
+        let offset = free.take(aligned_bytes)?;
+        let new_slab = RtdsSlab { heap: heap.clone(), bytes: slab_bytes, used: aligned_bytes, free, empty_since: None };
+
+        let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = if let Some(i) = slabs.iter().position(Option::is_none) {
+            slabs[i] = Some(new_slab);
+            i
+        } else {
+            slabs.push(Some(new_slab));
+            slabs.len() - 1
+        };
+        self.alive.fetch_add(1, Relaxed);
+        GLOBAL_STATS.pool_heaps.fetch_add(1, Relaxed);
+        GLOBAL_STATS.pool_committed.fetch_add(slab_bytes, Relaxed);
+        GLOBAL_STATS.pool_used.fetch_add(aligned_bytes, Relaxed);
+        Some((heap, offset, idx))
+    }
+
+    fn give(&self, slab_idx: usize, offset: u64, bytes: u64) {
+        let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(slab)) = slabs.get_mut(slab_idx) {
+            slab.free.give(offset, bytes);
+            slab.used = slab.used.saturating_sub(bytes);
+            if slab.used == 0 {
+                slab.empty_since = Some(Instant::now());
+            }
+        }
+        self.alive.fetch_sub(1, Relaxed);
+        GLOBAL_STATS.pool_used.fetch_sub(bytes, Relaxed);
+    }
+
+    /// Creates a Phase 5A placed RT/DS texture with `InitialLayout = D3D12_BARRIER_LAYOUT_UNDEFINED`.
+    pub(crate) fn create_placed(
+        self: &Arc<Self>,
+        desc: &D3D12_RESOURCE_DESC1,
+        alloc_size: u64,
+        alloc_align: u64,
+        casts: &[DXGI_FORMAT],
+    ) -> windows::core::Result<Option<(ID3D12Resource, u64, RtdsLease)>> {
+        if desc.SampleDesc.Count > 1 || alloc_size == 0 || alloc_size > RTDS_POOL_MAX_BYTES || alloc_align > ALIAS_ALIGN {
+            return Ok(None);
+        }
+        let aligned = align_up(alloc_size, alloc_align);
+        let Some((heap, offset, slab_idx)) = self.take(aligned) else {
+            return Ok(None);
+        };
+        let lease = RtdsLease::Pooled { pool: self.clone(), slab_idx, offset, bytes: aligned, _heap: heap.clone() };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: `[offset, offset + aligned)` is exclusively owned by `lease`, `ALLOW_ONLY_RT_DS_TEXTURES` heap,
+        // `InitialLayout = UNDEFINED` matches Enhanced Barriers contract.
+        let res = unsafe {
+            self.device.CreatePlacedResource2(
+                &heap,
+                offset,
+                desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                if casts.is_empty() { None } else { Some(casts) },
+                &mut resource,
+            )
+        };
+        match res {
+            Ok(()) => Ok(resource.map(|r| (r, aligned, lease))),
+            Err(e) => {
+                drop(lease);
+                Err(e)
+            }
+        }
+    }
+
+    /// Non-blocking empty-slab trim for `Textures::frame()` and `SpillGuard`.
+    pub(crate) fn take_trimmed_empties(&self, min_age: Duration, keep_spare: usize) -> (Vec<ID3D12Heap>, u64) {
+        let Ok(mut slabs) = self.slabs.try_lock() else { return (Vec::new(), 0) };
+        let mut gone = Vec::new();
+        let mut freed = 0u64;
+        let mut kept = 0usize;
+        for slot in slabs.iter_mut() {
+            let Some(slab) = slot.as_ref() else { continue };
+            if slab.used == 0 && slab.empty_since.is_some_and(|t| t.elapsed() >= min_age) {
+                if kept < keep_spare {
+                    kept += 1;
+                    continue;
+                }
+                if let Some(removed) = slot.take() {
+                    freed += removed.bytes;
+                    GLOBAL_STATS.pool_heaps.fetch_sub(1, Relaxed);
+                    GLOBAL_STATS.pool_committed.fetch_sub(removed.bytes, Relaxed);
+                    gone.push(removed.heap);
+                }
+            }
+        }
+        (gone, freed)
+    }
+
+    pub(crate) fn stats(&self) -> (u64, u64, u64, u64) {
+        let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut count, mut bytes, mut used) = (0u64, 0u64, 0u64);
+        for s in slabs.iter().flatten() {
+            count += 1;
+            bytes += s.bytes;
+            used += s.used;
+        }
+        (self.alive.load(Relaxed), count, bytes, bytes.saturating_sub(used))
+    }
+}
+
+/// Lightweight direct command queue/list runner used ONCE on Phase 5A placed RT/DS creation to initialize
+/// compression metadata (`UNDEFINED -> TARGET/DEPTH (DISCARD) -> COMMON`) across all subresources so every
+/// placed RT/DS resource begins life with the exact same `D3D12_BARRIER_LAYOUT_COMMON` contract as committed RTs.
+struct InitRunner {
+    queue: ID3D12CommandQueue,
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList7,
+    fence: ID3D12Fence,
+    next_fence: u64,
+}
+
+impl InitRunner {
+    fn new(device: &ID3D12Device10) -> windows::core::Result<Self> {
+        // SAFETY: plain direct-queue creation for synchronous creation-time placed RT/DS layout init.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?;
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE)?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok(Self { queue, alloc, list, fence, next_fence: 0 })
+        }
+    }
+
+    fn init_to_common(&mut self, resource: &ID3D12Resource, is_depth: bool) -> windows::core::Result<()> {
+        let (target_sync, target_access, target_layout) = if is_depth {
+            (
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+            )
+        } else {
+            (
+                D3D12_BARRIER_SYNC_RENDER_TARGET,
+                D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            )
+        };
+        // Exact D3D12 Enhanced Barriers placed RT/DS initialization sequence:
+        // 1) `UNDEFINED -> TARGET/DEPTH (DISCARD)`
+        // 2) `DiscardResource(resource, None)` (marks ALL mips/slices/planes initialized in D3D12 state tracker with 0 clear-value warnings!)
+        // 3) `TARGET/DEPTH -> COMMON` (`SyncAfter = NONE, AccessAfter = NO_ACCESS` since fence-synced before any subsequent work).
+        let enter = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_NONE,
+            SyncAfter: target_sync,
+            AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            AccessAfter: target_access,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+            LayoutAfter: target_layout,
+            pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+        };
+        let leave = D3D12_TEXTURE_BARRIER {
+            SyncBefore: target_sync,
+            SyncAfter: D3D12_BARRIER_SYNC_NONE,
+            AccessBefore: target_access,
+            AccessAfter: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            LayoutBefore: target_layout,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+            pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        let enter_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &enter },
+        };
+        let leave_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &leave },
+        };
+        // SAFETY: `self` is mutex-serialized; previous submission already completed before `alloc.Reset()`.
+        let result = unsafe {
+            self.alloc.Reset()?;
+            self.list.Reset(&self.alloc, None)?;
+            self.list.Barrier(&[enter_group]);
+            self.list.DiscardResource(resource, None);
+            self.list.Barrier(&[leave_group]);
+            self.list.Close()?;
+            let cmd: ID3D12CommandList = self.list.cast()?;
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            self.next_fence += 1;
+            self.queue.Signal(&self.fence, self.next_fence)?;
+            self.fence.SetEventOnCompletion(self.next_fence, Default::default())
+        };
+        let _ = std::mem::ManuallyDrop::into_inner(enter.pResource);
+        let _ = std::mem::ManuallyDrop::into_inner(leave.pResource);
+        result
+    }
+}
+
+/// CPU-only 2-slot descriptor helper + synchronous one-time init runner for placed RT/DS textures.
+struct ZeroInitHeaps {
+    device: ID3D12Device10,
+    rtv: ID3D12DescriptorHeap,
+    dsv: ID3D12DescriptorHeap,
+    lock: Mutex<()>,
+    init: Mutex<Option<InitRunner>>,
+}
+
+// SAFETY: D3D12 device and descriptor heaps are free-threaded; descriptor writes & init runner are mutex-serialized.
+unsafe impl Send for ZeroInitHeaps {}
+// SAFETY: as above.
+unsafe impl Sync for ZeroInitHeaps {}
+
+impl ZeroInitHeaps {
+    fn new(device: ID3D12Device10) -> Result<Self, String> {
+        let make = |ty| -> Result<ID3D12DescriptorHeap, String> {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: ty,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: single-slot CPU descriptor heap for emergency zero-init clears.
+            unsafe { device.CreateDescriptorHeap(&desc) }.map_err(err("alias zero-init descriptor heap"))
+        };
+        Ok(Self {
+            rtv: make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)?,
+            dsv: make(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)?,
+            device,
+            lock: Mutex::new(()),
+            init: Mutex::new(None),
+        })
+    }
+
+    fn init_to_common(&self, resource: &ID3D12Resource, is_depth: bool) -> windows::core::Result<()> {
+        let mut slot = self.init.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(InitRunner::new(&self.device)?);
+        }
+        slot.as_mut().unwrap().init_to_common(resource, is_depth)
+    }
+
+    /// Emits `UNDEFINED -> TARGET/DEPTH (DISCARD)` + `Clear*(0)` across all mips/slices + `TARGET/DEPTH -> COMMON`
+    /// on `list` for an aliased RT/DS resource accessed before RAGE ever cleared/wrote to it.
+    fn clear_to_zero(&self, list: &ID3D12GraphicsCommandList7, resource: &ID3D12Resource, is_depth: bool, format: DXGI_FORMAT) {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (target_sync, target_access, target_layout) = if is_depth {
+            (D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
+        } else {
+            (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET)
+        };
+        let enter = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: target_sync,
+            AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            AccessAfter: target_access,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+            LayoutAfter: target_layout,
+            pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+        };
+        let enter_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &enter },
+        };
+        // SAFETY: `resource` is live for this command list; `enter` lives across the Barrier call.
+        unsafe { list.Barrier(&[enter_group]) };
+        // Drop the ManuallyDrop clone safely after Barrier.
+        let _ = std::mem::ManuallyDrop::into_inner(enter.pResource);
+
+        // SAFETY: descriptor slot 0 is owned by `self.lock` for the clear command recording.
+        unsafe {
+            let rdesc = resource.GetDesc();
+            let mips = u32::from(rdesc.MipLevels).max(1);
+            if is_depth {
+                let dsv = self.dsv.GetCPUDescriptorHandleForHeapStart();
+                let dsv_fmt = concrete_depth_format(format);
+                let clear_flags = if matches!(dsv_fmt.0, 20 | 45) {
+                    D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL
+                } else {
+                    D3D12_CLEAR_FLAG_DEPTH
+                };
+                for mip in 0..mips {
+                    let mut desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                        Format: dsv_fmt,
+                        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                        Flags: D3D12_DSV_FLAG_NONE,
+                        ..Default::default()
+                    };
+                    if rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                        if rdesc.DepthOrArraySize > 1 {
+                            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1DARRAY;
+                            desc.Anonymous.Texture1DArray.MipSlice = mip;
+                            desc.Anonymous.Texture1DArray.ArraySize = u32::from(rdesc.DepthOrArraySize);
+                        } else {
+                            desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE1D;
+                            desc.Anonymous.Texture1D.MipSlice = mip;
+                        }
+                    } else if rdesc.DepthOrArraySize > 1 {
+                        desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+                        desc.Anonymous.Texture2DArray.MipSlice = mip;
+                        desc.Anonymous.Texture2DArray.ArraySize = u32::from(rdesc.DepthOrArraySize);
+                    } else {
+                        desc.Anonymous.Texture2D.MipSlice = mip;
+                    }
+                    self.device.CreateDepthStencilView(resource, Some(&desc), dsv);
+                    list.ClearDepthStencilView(dsv, clear_flags, 0.0, 0, None);
+                }
+            } else {
+                let rtv = self.rtv.GetCPUDescriptorHandleForHeapStart();
+                let rtv_fmt = concrete_colour_format(format);
+                for mip in 0..mips {
+                    let mut desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: rtv_fmt,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    };
+                    if rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+                        desc.Anonymous.Texture3D.MipSlice = mip;
+                        desc.Anonymous.Texture3D.WSize = (u32::from(rdesc.DepthOrArraySize) >> mip).max(1);
+                    } else if rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+                        if rdesc.DepthOrArraySize > 1 {
+                            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+                            desc.Anonymous.Texture1DArray.MipSlice = mip;
+                            desc.Anonymous.Texture1DArray.ArraySize = u32::from(rdesc.DepthOrArraySize);
+                        } else {
+                            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+                            desc.Anonymous.Texture1D.MipSlice = mip;
+                        }
+                    } else if rdesc.DepthOrArraySize > 1 {
+                        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                        desc.Anonymous.Texture2DArray.MipSlice = mip;
+                        desc.Anonymous.Texture2DArray.ArraySize = u32::from(rdesc.DepthOrArraySize);
+                    } else {
+                        desc.Anonymous.Texture2D.MipSlice = mip;
+                    }
+                    self.device.CreateRenderTargetView(resource, Some(&desc), rtv);
+                    list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                }
+            }
+        }
+
+        let leave = D3D12_TEXTURE_BARRIER {
+            SyncBefore: target_sync,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: target_access,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            LayoutBefore: target_layout,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+            pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        let leave_group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &leave },
+        };
+        // SAFETY: as above.
+        unsafe { list.Barrier(&[leave_group]) };
+        let _ = std::mem::ManuallyDrop::into_inner(leave.pResource);
+        note_zero_init();
+    }
+}
+
+/// Maps typeless depth formats to concrete DSV formats for emergency zero-init clears.
+fn concrete_depth_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt.0 {
+        19 => DXGI_FORMAT(20), // R32G8X24_TYPELESS -> D32_FLOAT_S8X24_UINT
+        39 => DXGI_FORMAT(40), // R32_TYPELESS -> D32_FLOAT
+        44 => DXGI_FORMAT(45), // R24G8_TYPELESS -> D24_UNORM_S8_UINT
+        53 => DXGI_FORMAT(55), // R16_TYPELESS -> D16_UNORM
+        _ => fmt,
+    }
+}
+
+/// Maps common typeless colour formats to concrete RTV formats for emergency zero-init clears.
+fn concrete_colour_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt.0 {
+        1 => DXGI_FORMAT(2),   // R32G32B32A32_TYPELESS -> FLOAT
+        9 => DXGI_FORMAT(10),  // R16G16B16A16_TYPELESS -> FLOAT
+        15 => DXGI_FORMAT(16), // R32G32_TYPELESS -> FLOAT
+        23 => DXGI_FORMAT(24), // R10G10B10A2_TYPELESS -> UNORM
+        27 => DXGI_FORMAT(28), // R8G8B8A8_TYPELESS -> UNORM
+        33 => DXGI_FORMAT(34), // R16G16_TYPELESS -> FLOAT
+        39 => DXGI_FORMAT(41), // R32_TYPELESS -> FLOAT
+        48 => DXGI_FORMAT(49), // R8G8_TYPELESS -> UNORM
+        53 => DXGI_FORMAT(54), // R16_TYPELESS -> FLOAT
+        60 => DXGI_FORMAT(61), // R8_TYPELESS -> UNORM
+        90 => DXGI_FORMAT(87), // B8G8R8A8_TYPELESS -> UNORM
+        _ => fmt,
+    }
+}
+
+// ---- Phase 5B: Pass-Lifetime Observer & Deterministic Interval Graph Packer ----
+
+#[derive(Clone, Debug)]
+struct PassObservation {
+    object: usize,
+    bytes: u64,
+    width: u64,
+    height: u32,
+    /// Observed pass span in the current frame (`u32::MAX` = not touched this frame).
+    cur_first: u32,
+    cur_last: u32,
+    cur_first_was_init: bool,
+    cur_read_before_init: bool,
+    /// Conservative union of pass spans across all observed clean frames.
+    min_first: u32,
+    max_last: u32,
+    stable_clean_frames: u32,
+    ever_read_before_init: bool,
+    last_frame_seen: u64,
+    /// True once packed into `TransientAliasHeap`.
+    aliased: bool,
+}
+
+impl PassObservation {
+    fn new(object: usize, bytes: u64, width: u64, height: u32, frame: u64) -> Self {
+        Self {
+            object,
+            bytes,
+            width,
+            height,
+            cur_first: u32::MAX,
+            cur_last: 0,
+            cur_first_was_init: false,
+            cur_read_before_init: false,
+            min_first: u32::MAX,
+            max_last: 0,
+            stable_clean_frames: 0,
+            ever_read_before_init: false,
+            last_frame_seen: frame,
+            aliased: false,
+        }
+    }
+}
+
+/// Candidate passed into the deterministic interval-coloring solver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AliasCandidate {
+    pub(crate) tex_id: u32,
+    pub(crate) object: usize,
+    pub(crate) bytes: u64,
+    pub(crate) first_pass: u32,
+    pub(crate) last_pass: u32,
+    pub(crate) is_modal: bool,
+}
+
+/// Solved placement returned by `solve_alias_offsets`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlannedPlacement {
+    pub(crate) tex_id: u32,
+    pub(crate) object: usize,
+    pub(crate) slab_idx: usize,
+    pub(crate) offset: u64,
+    pub(crate) bytes: u64,
+}
+
+/// Pure deterministic interval-coloring offset packer (largest-first, strictly disjoint intervals with 1-pass safety gap).
+///
+/// Two candidates `A` and `B` may overlap in physical heap bytes iff:
+/// - Both are proven transient and `A.last_pass + 1 <= B.first_pass` or `B.last_pass + 1 <= A.first_pass`, OR
+/// - One is a cold modal surface (`is_modal == true`, untouched for >= 120 frames) and the other is an active gameplay transient
+///   (or another cold modal surface, wait — modal surfaces NEVER overlap each other in case two modal RTs display simultaneously;
+///   they share physical pages ONLY with proven non-modal transient gameplay targets that are always cleared when resuming gameplay!).
+///
+/// Returns `(placements, slab_sizes_bytes, total_logical_bytes, total_physical_bytes)` containing ONLY slabs that
+/// achieve strict physical overlap savings (at least 2 textures sharing overlapping bytes).
+pub(crate) fn solve_alias_offsets(candidates: &[AliasCandidate], slab_cap: u64) -> (Vec<PlannedPlacement>, Vec<u64>, u64, u64) {
+    if candidates.len() < 2 {
+        return (Vec::new(), Vec::new(), 0, 0);
+    }
+    let mut sorted: Vec<AliasCandidate> = candidates
+        .iter()
+        .copied()
+        .filter(|c| c.bytes >= ALIAS_MIN_BYTES && c.bytes <= slab_cap && (c.is_modal || c.first_pass <= c.last_pass))
+        .collect();
+    // Largest allocations first for tight bin packing; break ties deterministically by `first_pass`, `tex_id`.
+    sorted.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.first_pass.cmp(&b.first_pass)).then(a.tex_id.cmp(&b.tex_id)));
+
+    struct PlacedItem {
+        cand: AliasCandidate,
+        offset: u64,
+        aligned: u64,
+    }
+    struct VirtualSlab {
+        items: Vec<PlacedItem>,
+        peak_end: u64,
+    }
+
+    let intervals_conflict = |a: &AliasCandidate, b: &AliasCandidate| -> bool {
+        if a.is_modal && b.is_modal {
+            // Multiple modal (pause/cutscene) RTs may be live simultaneously: never alias two modal RTs together.
+            return true;
+        }
+        if a.is_modal != b.is_modal {
+            // A cold modal RT (idle >= 120 frames) is mutually exclusive with active cleared gameplay transients.
+            return false;
+        }
+        // Strict disjointness with 1-pass safety guard: require `a.last + 1 <= b.first` or `b.last + 1 <= a.first`.
+        !(a.last_pass.saturating_add(1) <= b.first_pass || b.last_pass.saturating_add(1) <= a.first_pass)
+    };
+
+    let mut slabs: Vec<VirtualSlab> = Vec::new();
+    for cand in sorted {
+        let aligned = align_up(cand.bytes, ALIAS_ALIGN);
+        let mut chosen: Option<(usize, u64)> = None;
+
+        // First try to place inside an existing slab at the lowest offset avoiding all conflicting neighbors.
+        for (si, slab) in slabs.iter().enumerate() {
+            let mut blocked: Vec<(u64, u64)> = slab
+                .items
+                .iter()
+                .filter(|item| intervals_conflict(&item.cand, &cand))
+                .map(|item| (item.offset, item.offset + item.aligned))
+                .collect();
+            blocked.sort_unstable_by_key(|&(s, _)| s);
+            let mut try_off = 0u64;
+            for (b_start, b_end) in blocked {
+                if try_off + aligned <= b_start {
+                    break;
+                }
+                if b_end > try_off {
+                    try_off = align_up(b_end, ALIAS_ALIGN);
+                }
+            }
+            if try_off + aligned <= slab_cap {
+                // Prefer placements that overlap an existing item (real physical savings) and minimize peak slab growth.
+                let new_peak = slab.peak_end.max(try_off + aligned);
+                let growth = new_peak.saturating_sub(slab.peak_end);
+                let overlaps_someone = slab
+                    .items
+                    .iter()
+                    .any(|it| try_off < it.offset + it.aligned && it.offset < try_off + aligned);
+                if overlaps_someone || growth == 0 {
+                    chosen = Some((si, try_off));
+                    break;
+                }
+                if chosen.is_none() {
+                    chosen = Some((si, try_off));
+                }
+            }
+        }
+
+        if let Some((si, off)) = chosen {
+            let slab = &mut slabs[si];
+            slab.peak_end = slab.peak_end.max(off + aligned);
+            slab.items.push(PlacedItem { cand, offset: off, aligned });
+        } else {
+            slabs.push(VirtualSlab {
+                items: vec![PlacedItem { cand, offset: 0, aligned }],
+                peak_end: aligned,
+            });
+        }
+    }
+
+    // Retain ONLY slabs where logical sum strictly exceeds physical `peak_end` (real overlap achieved!).
+    let mut placements = Vec::new();
+    let mut slab_sizes = Vec::new();
+    let mut total_logical = 0u64;
+    let mut total_physical = 0u64;
+    for slab in slabs {
+        let logical: u64 = slab.items.iter().map(|i| i.aligned).sum();
+        if slab.items.len() >= 2 && logical > slab.peak_end {
+            let out_idx = slab_sizes.len();
+            slab_sizes.push(slab.peak_end);
+            total_logical += logical;
+            total_physical += slab.peak_end;
+            for item in slab.items {
+                placements.push(PlannedPlacement {
+                    tex_id: item.cand.tex_id,
+                    object: item.cand.object,
+                    slab_idx: out_idx,
+                    offset: item.offset,
+                    bytes: item.aligned,
+                });
+            }
+        }
+    }
+    (placements, slab_sizes, total_logical, total_physical)
+}
+
+struct AliasSlabLive {
+    slab_id: u32,
+    heap: ID3D12Heap,
+    physical_bytes: u64,
+    logical_bytes: u64,
+    active_count: u32,
+}
+
+struct TrackerState {
+    observations: HashMap<u32, PassObservation>,
+    /// Objects permanently excluded from aliasing (e.g. ever read before clear/discard or auto-fallback promoted).
+    unalias_permanent: HashSet<usize>,
+    /// Objects that triggered a live runtime pre-clear read while aliased and must be promoted to dedicated storage next frame.
+    pending_fallback: Vec<(usize, u32)>,
+    /// Active Phase 5B alias slabs keyed by `slab_id`.
+    alias_slabs: HashMap<u32, AliasSlabLive>,
+    /// Cross-command-list active alias owners `(slot, tex_id)` so overlapping switches across split lists still flush + discard.
+    active_alias_owners: Vec<(AliasSlot, u32)>,
+    next_slab_id: u32,
+    last_repack_frame: u64,
+    repacks_done: u64,
+}
+
+impl Default for TrackerState {
+    fn default() -> Self {
+        Self {
+            observations: HashMap::new(),
+            unalias_permanent: HashSet::new(),
+            pending_fallback: Vec::new(),
+            alias_slabs: HashMap::new(),
+            active_alias_owners: Vec::new(),
+            next_slab_id: 1,
+            last_repack_frame: 0,
+            repacks_done: 0,
+        }
+    }
+}
+
+/// Unified Wave D2.9 `P5` coordinator owned by `Textures`.
+pub(crate) struct AliasManager {
+    mode: AliasMode,
+    device: ID3D12Device10,
+    pool: Arc<RtdsPool>,
+    zero_init: Option<ZeroInitHeaps>,
+    pass_cursor: AtomicU32,
+    has_pending_fallback: AtomicBool,
+    state: Mutex<TrackerState>,
+}
+
+// SAFETY: D3D12 interfaces are free-threaded; mutable tracking state is mutex-protected.
+unsafe impl Send for AliasManager {}
+// SAFETY: as above.
+unsafe impl Sync for AliasManager {}
+
+impl AliasManager {
+    pub(crate) fn new(device: ID3D12Device10) -> Arc<Self> {
+        Self::with_mode(device, alias_mode())
+    }
+
+    pub(crate) fn with_mode(device: ID3D12Device10, mode: AliasMode) -> Arc<Self> {
+        let zero_init = if mode != AliasMode::Off {
+            ZeroInitHeaps::new(device.clone()).ok()
+        } else {
+            None
+        };
+        Arc::new(Self {
+            mode,
+            pool: RtdsPool::new(device.clone()),
+            device,
+            zero_init,
+            pass_cursor: AtomicU32::new(1),
+            has_pending_fallback: AtomicBool::new(false),
+            state: Mutex::new(TrackerState::default()),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn mode(&self) -> AliasMode {
+        self.mode
+    }
+
+    /// Advances the per-frame monotonic pass index (called when binding new render targets / render passes).
+    #[inline]
+    pub(crate) fn advance_pass(&self) -> u32 {
+        self.pass_cursor.fetch_add(1, Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn current_pass(&self) -> u32 {
+        self.pass_cursor.load(Relaxed)
+    }
+
+    /// Phase 5A: attempts to allocate a non-aliased placed RT/DS texture when `mode != Off`, initializing all
+    /// subresources once into `D3D12_BARRIER_LAYOUT_COMMON` (`UNDEFINED -> TARGET/DEPTH (DISCARD) -> COMMON`) so it
+    /// matches `CreateCommittedResource3(..., COMMON)` across direct/compute/copy queues and partial barriers.
+    pub(crate) fn create_pooled(
+        &self,
+        desc: &D3D12_RESOURCE_DESC1,
+        alloc_size: u64,
+        alloc_align: u64,
+        casts: &[DXGI_FORMAT],
+    ) -> windows::core::Result<Option<(ID3D12Resource, u64, RtdsLease)>> {
+        if self.mode == AliasMode::Off {
+            return Ok(None);
+        }
+        let Some((resource, aligned, lease)) = self.pool.create_placed(desc, alloc_size, alloc_align, casts)? else {
+            return Ok(None);
+        };
+        let is_depth = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != D3D12_RESOURCE_FLAG_NONE;
+        if let Some(zi) = &self.zero_init {
+            if let Err(e) = zi.init_to_common(&resource, is_depth) {
+                drop(resource);
+                drop(lease);
+                return Err(e);
+            }
+        }
+        Ok(Some((resource, aligned, lease)))
+    }
+
+    /// Emergency GPU zero-init for a brand-new placed/aliased RT/DS resource accessed before any full clear/discard.
+    pub(crate) fn zero_init_resource(&self, list: &ID3D12GraphicsCommandList7, resource: &ID3D12Resource, is_depth: bool, format: DXGI_FORMAT) {
+        if let Some(zi) = &self.zero_init {
+            zi.clear_to_zero(list, resource, is_depth, format);
+        }
+    }
+
+    /// Records a pass access on an RT/DS texture (`is_init_clear_or_discard`: true iff this access is a full clear/discard write).
+    /// Returns `true` if this texture is currently aliased and triggered an emergency pre-clear read fallback!
+    pub(crate) fn observe_access(
+        &self,
+        tex_id: u32,
+        object: usize,
+        bytes: u64,
+        width: u64,
+        height: u32,
+        frame: u64,
+        is_init_clear_or_discard: bool,
+        is_aliased: bool,
+    ) -> bool {
+        if self.mode != AliasMode::Full || bytes < ALIAS_MIN_BYTES || object == 0 {
+            return false;
+        }
+        let pass = self.pass_cursor.load(Relaxed);
+        let Ok(mut st) = self.state.try_lock() else { return false };
+        if st.unalias_permanent.contains(&object) {
+            return false;
+        }
+        let obs = st
+            .observations
+            .entry(tex_id)
+            .or_insert_with(|| PassObservation::new(object, bytes, width, height, frame));
+        obs.object = object;
+        obs.bytes = bytes;
+        obs.last_frame_seen = frame;
+        obs.aliased = is_aliased;
+
+        if obs.cur_first == u32::MAX {
+            // Very first access to this texture during this frame.
+            obs.cur_first = pass;
+            obs.cur_last = pass;
+            obs.cur_first_was_init = is_init_clear_or_discard;
+            if !is_init_clear_or_discard {
+                obs.cur_read_before_init = true;
+                obs.ever_read_before_init = true;
+                st.unalias_permanent.insert(object);
+                if is_aliased {
+                    st.pending_fallback.push((object, tex_id));
+                    self.has_pending_fallback.store(true, Release);
+                    GLOBAL_STATS.fallback_promotions.fetch_add(1, Relaxed);
+                    tracing::warn!(
+                        tex_id,
+                        object = format_args!("{object:#x}"),
+                        pass,
+                        "alias_fallback: pre-clear read on aliased RT/DS — scheduling dedicated promotion"
+                    );
+                    return true;
+                }
+            }
+        } else {
+            obs.cur_first = obs.cur_first.min(pass);
+            obs.cur_last = obs.cur_last.max(pass);
+        }
+        false
+    }
+
+    /// Removes retired texture tracking state.
+    pub(crate) fn forget_texture(&self, tex_id: u32) {
+        if let Ok(mut st) = self.state.try_lock() {
+            st.observations.remove(&tex_id);
+        }
+    }
+
+    /// Drains any aliased objects that tripped the runtime pre-clear safety net and must revert to dedicated storage.
+    pub(crate) fn take_pending_fallbacks(&self) -> Vec<(usize, u32)> {
+        if !self.has_pending_fallback.swap(false, AcqRel) {
+            return Vec::new();
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut st.pending_fallback)
+    }
+
+    /// End-of-frame pass finalizer: rolls up `[cur_first, cur_last]`, resets `pass_cursor`, and returns a solved
+    /// Phase 5B repack plan once `ALIAS_WARMUP_FRAMES` clean frames prove `>= ALIAS_MIN_SAVINGS_BYTES` savings.
+    pub(crate) fn end_frame(&self, now: u64) -> Option<(Vec<PlannedPlacement>, Vec<u64>)> {
+        self.pass_cursor.store(1, Relaxed);
+        if self.mode != AliasMode::Full {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *st;
+        let unalias = &st.unalias_permanent;
+        let mut candidates = Vec::new();
+        for (&tex_id, obs) in st.observations.iter_mut() {
+            if obs.cur_first != u32::MAX {
+                if obs.cur_first_was_init && !obs.cur_read_before_init && !obs.ever_read_before_init {
+                    obs.min_first = obs.min_first.min(obs.cur_first);
+                    obs.max_last = obs.max_last.max(obs.cur_last);
+                    obs.stable_clean_frames = obs.stable_clean_frames.saturating_add(1);
+                } else {
+                    obs.stable_clean_frames = 0;
+                }
+                obs.cur_first = u32::MAX;
+                obs.cur_last = 0;
+                obs.cur_first_was_init = false;
+                obs.cur_read_before_init = false;
+            }
+            if obs.aliased || obs.ever_read_before_init || unalias.contains(&obs.object) {
+                continue;
+            }
+            let is_modal = (obs.width >= 2560 || obs.height >= 1440)
+                && obs.bytes >= (8 << 20)
+                && now.saturating_sub(obs.last_frame_seen) >= MODAL_IDLE_FRAMES;
+            if obs.stable_clean_frames >= ALIAS_WARMUP_FRAMES && obs.min_first <= obs.max_last {
+                candidates.push(AliasCandidate {
+                    tex_id,
+                    object: obs.object,
+                    bytes: obs.bytes,
+                    first_pass: obs.min_first,
+                    last_pass: obs.max_last,
+                    is_modal: false,
+                });
+            } else if is_modal {
+                candidates.push(AliasCandidate {
+                    tex_id,
+                    object: obs.object,
+                    bytes: obs.bytes,
+                    first_pass: 0,
+                    last_pass: 0,
+                    is_modal: true,
+                });
+            }
+        }
+
+        // Rate-limit subsequent live repacks to at most once every 120 frames so steady gameplay has zero re-pack churn.
+        if candidates.len() < 2 || (st.repacks_done > 0 && now.saturating_sub(st.last_repack_frame) < 120) {
+            return None;
+        }
+        let (placements, slab_sizes, logical, physical) = solve_alias_offsets(&candidates, RTDS_SLAB_BYTES);
+        let saved = logical.saturating_sub(physical);
+        if placements.len() < 2 || saved < ALIAS_MIN_SAVINGS_BYTES {
+            return None;
+        }
+        st.last_repack_frame = now;
+        st.repacks_done += 1;
+        Some((placements, slab_sizes))
+    }
+
+    /// Creates physical `ALLOW_ONLY_RT_DS_TEXTURES` Alias Heaps for a solved repack plan.
+    pub(crate) fn allocate_alias_slabs(&self, slab_sizes: &[u64]) -> Result<Vec<(u32, ID3D12Heap, u64)>, String> {
+        let mut out = Vec::with_capacity(slab_sizes.len());
+        for &size in slab_sizes {
+            let aligned = align_up(size, ALIAS_ALIGN);
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: aligned,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: ALIAS_ALIGN,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: standard Tier 1/2 legal RT/DS alias heap creation.
+            unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("alias slab CreateHeap"))?;
+            let heap = heap.ok_or_else(|| "alias slab CreateHeap returned null".to_owned())?;
+            if let Ok(base) = self.device.cast::<ID3D12Device>() {
+                card::stays(&base, &heap, false);
+            }
+            let slab_id = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let id = st.next_slab_id;
+                st.next_slab_id = st.next_slab_id.wrapping_add(1).max(1);
+                st.alias_slabs.insert(
+                    id,
+                    AliasSlabLive { slab_id: id, heap: heap.clone(), physical_bytes: aligned, logical_bytes: 0, active_count: 0 },
+                );
+                id
+            };
+            GLOBAL_STATS.alias_heaps.fetch_add(1, Relaxed);
+            GLOBAL_STATS.alias_physical.fetch_add(aligned, Relaxed);
+            out.push((slab_id, heap, aligned));
+        }
+        Ok(out)
+    }
+
+    /// Places a proven transient RT/DS texture at `[offset, offset + bytes)` inside an allocated Alias Heap.
+    pub(crate) fn create_aliased(
+        self: &Arc<Self>,
+        slab_id: u32,
+        heap: &ID3D12Heap,
+        offset: u64,
+        bytes: u64,
+        desc: &D3D12_RESOURCE_DESC1,
+        casts: &[DXGI_FORMAT],
+    ) -> windows::core::Result<Option<(ID3D12Resource, RtdsLease)>> {
+        let slot = AliasSlot { slab_id, offset, bytes };
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slab) = st.alias_slabs.get_mut(&slab_id) {
+                slab.active_count += 1;
+                slab.logical_bytes += bytes;
+            }
+        }
+        GLOBAL_STATS.alias_textures.fetch_add(1, Relaxed);
+        GLOBAL_STATS.alias_logical.fetch_add(bytes, Relaxed);
+        let lease = RtdsLease::Aliased { manager: self.clone(), slot, _heap: heap.clone() };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: `offset` and `bytes` are 64 KiB-aligned within `heap` (`ALLOW_ONLY_RT_DS_TEXTURES`),
+        // `InitialLayout = UNDEFINED` matches Enhanced Barriers aliasing contract.
+        let res = unsafe {
+            self.device.CreatePlacedResource2(
+                heap,
+                offset,
+                desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                if casts.is_empty() { None } else { Some(casts) },
+                &mut resource,
+            )
+        };
+        match res {
+            Ok(()) => Ok(resource.map(|r| (r, lease))),
+            Err(e) => {
+                drop(lease);
+                Err(e)
+            }
+        }
+    }
+
+    /// Marks `tex_id` as aliased after a successful live repack.
+    pub(crate) fn mark_aliased(&self, old_id: u32, new_id: u32) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut obs) = st.observations.remove(&old_id) {
+            obs.aliased = true;
+            st.observations.insert(new_id, obs);
+        }
+    }
+
+    /// Cross-command-list overlapping owner check for Phase 5B aliased textures: returns `true` iff a different
+    /// texture `prev_id != tex_id` was previously active on overlapping physical bytes in `slot.slab_id`.
+    pub(crate) fn activate_alias_owner(&self, slot: AliasSlot, tex_id: u32) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut switched = false;
+        st.active_alias_owners.retain(|&(prev_slot, prev_id)| {
+            if prev_id == tex_id && prev_slot == slot {
+                return false;
+            }
+            if prev_slot.overlaps(slot) {
+                if prev_id != tex_id {
+                    switched = true;
+                }
+                return false;
+            }
+            true
+        });
+        st.active_alias_owners.push((slot, tex_id));
+        switched
+    }
+
+    fn release_alias_slot(&self, slot: AliasSlot) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_alias_owners.retain(|&(s, _)| s != slot);
+        GLOBAL_STATS.alias_textures.fetch_sub(1, Relaxed);
+        GLOBAL_STATS.alias_logical.fetch_sub(slot.bytes, Relaxed);
+        if let Some(slab) = st.alias_slabs.get_mut(&slot.slab_id) {
+            slab.active_count = slab.active_count.saturating_sub(1);
+            slab.logical_bytes = slab.logical_bytes.saturating_sub(slot.bytes);
+            if slab.active_count == 0 {
+                let phys = slab.physical_bytes;
+                st.alias_slabs.remove(&slot.slab_id);
+                GLOBAL_STATS.alias_heaps.fetch_sub(1, Relaxed);
+                GLOBAL_STATS.alias_physical.fetch_sub(phys, Relaxed);
+            }
+        }
+    }
+
+    /// Forwards empty Phase 5A slab trimming to `RtdsPool`.
+    pub(crate) fn take_trimmed_empties(&self, min_age: Duration, keep_spare: usize) -> (Vec<ID3D12Heap>, u64) {
+        self.pool.take_trimmed_empties(min_age, keep_spare)
+    }
+
+    pub(crate) fn pool_stats(&self) -> (u64, u64, u64, u64) {
+        self.pool.stats()
+    }
+
+    pub(crate) fn alias_stats(&self) -> AliasStats {
+        let (alive_pool, pool_heaps, pool_committed, pool_slack) = self.pool.stats();
+        let _ = alive_pool;
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut alias_heaps, mut alias_physical, mut alias_logical, mut alias_textures) = (0u64, 0u64, 0u64, 0u64);
+        for s in st.alias_slabs.values() {
+            alias_heaps += 1;
+            alias_physical += s.physical_bytes;
+            alias_logical += s.logical_bytes;
+            alias_textures += u64::from(s.active_count);
+        }
+        AliasStats {
+            pool_heaps,
+            pool_committed_bytes: pool_committed,
+            pool_used_bytes: pool_committed.saturating_sub(pool_slack),
+            pool_slack_bytes: pool_slack,
+            alias_heaps,
+            alias_physical_bytes: alias_physical,
+            alias_logical_bytes: alias_logical,
+            alias_saved_bytes: alias_logical.saturating_sub(alias_physical),
+            alias_textures,
+            alias_barriers: GLOBAL_STATS.alias_barriers.load(Relaxed),
+            fallback_promotions: GLOBAL_STATS.fallback_promotions.load(Relaxed),
+            zero_inits: GLOBAL_STATS.zero_inits.load(Relaxed),
+        }
+    }
+}
+
+/// Per-command-list active owner table used by `layouts.rs::Tracker` to detect alias-slab physical handoffs.
+#[derive(Default)]
+pub(crate) struct AliasOwnership {
+    /// Active `(slot, tex_id)` records touched on the current command list.
+    active: Vec<(AliasSlot, u32)>,
+}
+
+impl AliasOwnership {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.active.clear();
+    }
+
+    /// Registers `tex_id` as the active owner of `slot`. Returns `true` iff a different texture `prev_id != tex_id`
+    /// previously owned overlapping physical bytes on the same alias slab on this command list (requiring an
+    /// Enhanced-Barrier aliasing flush + `UNDEFINED / DISCARD` enter!).
+    pub(crate) fn activate(&mut self, slot: AliasSlot, tex_id: u32) -> bool {
+        let mut switched = false;
+        self.active.retain(|&(prev_slot, prev_id)| {
+            if prev_id == tex_id && prev_slot == slot {
+                return false;
+            }
+            if prev_slot.overlaps(slot) {
+                if prev_id != tex_id {
+                    switched = true;
+                }
+                return false;
+            }
+            true
+        });
+        self.active.push((slot, tex_id));
+        if switched {
+            note_alias_barrier();
+        }
+        switched
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn alias_mode_env_parsing_covers_all_switches() {
+        assert_eq!(alias_mode_from(None), AliasMode::Full);
+        assert_eq!(alias_mode_from(Some("")), AliasMode::Full);
+        assert_eq!(alias_mode_from(Some("1")), AliasMode::Full);
+        assert_eq!(alias_mode_from(Some("full")), AliasMode::Full);
+        assert_eq!(alias_mode_from(Some("pool_only")), AliasMode::PoolOnly);
+        assert_eq!(alias_mode_from(Some("pool")), AliasMode::PoolOnly);
+        assert_eq!(alias_mode_from(Some("0")), AliasMode::Off);
+        assert_eq!(alias_mode_from(Some("off")), AliasMode::Off);
+        assert_eq!(alias_mode_from(Some("false")), AliasMode::Off);
+    }
+
+    #[test]
+    fn interval_coloring_aliases_disjoint_transients_and_forbids_overlapping_pairs() {
+        let cands = vec![
+            // G-buffer shadow transient: passes 1..=3 (16 MiB)
+            AliasCandidate { tex_id: 1, object: 0x100, bytes: 16 << 20, first_pass: 1, last_pass: 3, is_modal: false },
+            // Post-process lighting transient: passes 6..=9 (16 MiB) — strictly disjoint from tex 1!
+            AliasCandidate { tex_id: 2, object: 0x200, bytes: 16 << 20, first_pass: 6, last_pass: 9, is_modal: false },
+            // Overlapping with tex 1 (passes 2..=5, 8 MiB) — MUST NOT overlap tex 1!
+            AliasCandidate { tex_id: 3, object: 0x300, bytes: 8 << 20, first_pass: 2, last_pass: 5, is_modal: false },
+            // Cold 4K pause-map modal RT (24 MiB) — mutually exclusive with active gameplay transients!
+            AliasCandidate { tex_id: 4, object: 0x400, bytes: 24 << 20, first_pass: 0, last_pass: 0, is_modal: true },
+        ];
+        let (placements, slabs, logical, physical) = solve_alias_offsets(&cands, RTDS_SLAB_BYTES);
+        assert_eq!(slabs.len(), 1, "all 4 targets fit into 1 alias slab with real overlap");
+        assert_eq!(logical, 64 << 20);
+        assert!(physical < logical, "expected physical ({physical}) < logical ({logical})");
+        assert!(logical - physical >= (32 << 20), "expected >= 32 MiB saved, got {}", (logical - physical) >> 20);
+
+        let by_id: HashMap<u32, PlannedPlacement> = placements.into_iter().map(|p| (p.tex_id, p)).collect();
+        let p1 = by_id[&1];
+        let p2 = by_id[&2];
+        let p3 = by_id[&3];
+        // Disjoint tex 1 and tex 2 share physical bytes; overlapping tex 1 and tex 3 NEVER overlap!
+        let overlaps = |a: PlannedPlacement, b: PlannedPlacement| a.slab_idx == b.slab_idx && a.offset < b.offset + b.bytes && b.offset < a.offset + a.bytes;
+        assert!(overlaps(p1, p2), "disjoint passes 1..=3 and 6..=9 should alias physical memory");
+        assert!(!overlaps(p1, p3), "overlapping passes 1..=3 and 2..=5 must NEVER alias physical memory");
+        assert_eq!(p1.offset % ALIAS_ALIGN, 0);
+        assert_eq!(p2.offset % ALIAS_ALIGN, 0);
+        assert_eq!(p3.offset % ALIAS_ALIGN, 0);
+    }
+
+    #[test]
+    fn pass_tracker_requires_60_clean_frames_and_triggers_live_unalias_fallback() {
+        let Some(gpu) = Gpu::get() else { return };
+        let device10: ID3D12Device10 = gpu.device.cast().expect("ID3D12Device10");
+        let mgr = AliasManager::with_mode(device10, AliasMode::Full);
+
+        // 59 clean frames must NOT trigger repack yet; 60th clean frame triggers a solved plan!
+        for f in 1..=ALIAS_WARMUP_FRAMES as u64 {
+            mgr.pass_cursor.store(2, Relaxed);
+            assert!(!mgr.observe_access(10, 0x1000, 16 << 20, 1280, 720, f, true, false));
+            mgr.pass_cursor.store(4, Relaxed);
+            assert!(!mgr.observe_access(10, 0x1000, 16 << 20, 1280, 720, f, false, false));
+
+            mgr.pass_cursor.store(8, Relaxed);
+            assert!(!mgr.observe_access(20, 0x2000, 16 << 20, 1280, 720, f, true, false));
+            mgr.pass_cursor.store(10, Relaxed);
+            assert!(!mgr.observe_access(20, 0x2000, 16 << 20, 1280, 720, f, false, false));
+
+            let plan = mgr.end_frame(f);
+            if f < ALIAS_WARMUP_FRAMES as u64 {
+                assert!(plan.is_none(), "frame {f} should still be warming up");
+            } else {
+                let (placements, slabs) = plan.expect("frame 60 should emit solved alias plan");
+                assert_eq!(placements.len(), 2);
+                assert_eq!(slabs, vec![16 << 20]);
+            }
+        }
+
+        // Now simulate a sudden unexpected pre-clear read on an aliased texture -> immediate fallback trigger!
+        mgr.pass_cursor.store(3, Relaxed);
+        assert!(
+            mgr.observe_access(10, 0x1000, 16 << 20, 1280, 720, 200, false, true),
+            "pre-clear read on aliased texture must immediately trigger fallback"
+        );
+        let fb = mgr.take_pending_fallbacks();
+        assert_eq!(fb, vec![(0x1000, 10)]);
+        assert!(mgr.take_pending_fallbacks().is_empty());
+    }
+
+    /// Gate 3 live RTX 4050 `TEQUILA_D3D_DEBUG=1` hardware verification:
+    /// 1. Phase 5A `RtdsPool::create_placed` (`ALLOW_ONLY_RT_DS_TEXTURES`, `CreatePlacedResource2`, `LAYOUT_UNDEFINED`) + zero-init preamble,
+    /// 2. Phase 5B `TransientAliasHeap` overlapping physical offset `A -> Enhanced Aliasing Barrier -> B` RTV clear & transition,
+    /// 3. Command list close, submit, GPU fence wait — strictly 0 D3D12 Debug Layer errors/warnings!
+    #[test]
+    fn wave_d29_rtds_placed_and_aliased_barrier_roundtrip() {
+        let Some(gpu) = Gpu::get() else { return };
+        let device10: ID3D12Device10 = gpu.device.cast().expect("ID3D12Device10");
+        let mgr = AliasManager::with_mode(device10.clone(), AliasMode::Full);
+
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(28), // R8G8B8A8_UNORM
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let info = unsafe { device10.GetResourceAllocationInfo2(0, 1, &desc, None) };
+        let aligned = align_up(info.SizeInBytes, info.Alignment);
+
+        // 1. Phase 5A placed RT creation
+        let (pooled_res, pooled_bytes, pooled_lease) = mgr
+            .create_pooled(&desc, info.SizeInBytes, info.Alignment, &[])
+            .expect("create_pooled")
+            .expect("pooled RT");
+        assert_eq!(pooled_bytes, aligned);
+        assert!(!pooled_lease.is_aliased());
+
+        // 2. Phase 5B overlapping aliased RT pair (A and B at identical offset 0 in 1 shared Alias Heap!)
+        let slabs = mgr.allocate_alias_slabs(&[aligned]).expect("allocate_alias_slabs");
+        let (slab_id, ref heap, slab_bytes) = slabs[0];
+        assert_eq!(slab_bytes, aligned);
+        let (res_a, lease_a) = mgr.create_aliased(slab_id, heap, 0, aligned, &desc, &[]).expect("alias A").expect("res A");
+        let (res_b, lease_b) = mgr.create_aliased(slab_id, heap, 0, aligned, &desc, &[]).expect("alias B").expect("res B");
+        let slot_a = lease_a.alias_slot().unwrap();
+        let slot_b = lease_b.alias_slot().unwrap();
+        assert!(slot_a.overlaps(slot_b));
+
+        // 3. Record real D3D12 Enhanced Barriers + RTV clears + alias handoff on RTX 4050!
+        let alloc: ID3D12CommandAllocator = unsafe { gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.expect("alloc");
+        let list: ID3D12GraphicsCommandList7 = unsafe { gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.expect("list");
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .expect("rtv heap");
+        let rtv_step = unsafe { gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        let rtv_a = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let rtv_b = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_a.ptr + rtv_step };
+        unsafe {
+            gpu.device.CreateRenderTargetView(&res_a, None, rtv_a);
+            gpu.device.CreateRenderTargetView(&res_b, None, rtv_b);
+        }
+
+        // Exercise emergency zero-init preamble on a brand-new aliased RT
+        mgr.zero_init_resource(&list, &res_a, false, DXGI_FORMAT(28));
+        // Pooled RT was already initialized to `COMMON` at creation time by `create_pooled()`!
+        let _ = &pooled_res;
+
+        // Ownership tracker proves A -> B triggers aliasing handoff!
+        let mut own = AliasOwnership::default();
+        assert!(!own.activate(slot_a, 1));
+        assert!(own.activate(slot_b, 2));
+
+        // Pass 1: Activate A (`UNDEFINED -> RENDER_TARGET` + `DISCARD`), Clear A, finish A (`RENDER_TARGET -> COMMON`)
+        let enter_a = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            pResource: std::mem::ManuallyDrop::new(Some(res_a.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+        };
+        let g1 = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &enter_a } };
+        unsafe { list.Barrier(&[g1]) };
+        let _ = std::mem::ManuallyDrop::into_inner(enter_a.pResource);
+        unsafe { list.ClearRenderTargetView(rtv_a, &[0.25, 0.5, 0.75, 1.0], None) };
+
+        // Alias Handoff A -> B: Enhanced Barrier global cache flush/invalidate + B enter UNDEFINED/DISCARD
+        let flush_a = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
+        let enter_b = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            pResource: std::mem::ManuallyDrop::new(Some(res_b.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+        };
+        let g2 = [
+            D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &flush_a } },
+            D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &enter_b } },
+        ];
+        unsafe { list.Barrier(&g2) };
+        let _ = std::mem::ManuallyDrop::into_inner(enter_b.pResource);
+        unsafe { list.ClearRenderTargetView(rtv_b, &[1.0, 0.0, 0.0, 1.0], None) };
+
+        let leave_b = D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+            pResource: std::mem::ManuallyDrop::new(Some(res_b.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        };
+        let g3 = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &leave_b } };
+        unsafe { list.Barrier(&[g3]) };
+        let _ = std::mem::ManuallyDrop::into_inner(leave_b.pResource);
+
+        unsafe { list.Close() }.expect("list.Close must succeed with 0 D3D12 debug errors");
+
+        // Submit and wait on direct queue so D3D12 Debug Layer validates full execution!
+        let queue: ID3D12CommandQueue = unsafe {
+            gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("queue");
+        let fence: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("fence");
+        let cmd: ID3D12CommandList = list.cast().expect("cmd");
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(&fence, 1).expect("signal");
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+        }
+
+        // Verify live stats report exact aliasing savings (2 logical = 2*aligned in 1 physical = aligned!).
+        let st = mgr.alias_stats();
+        assert_eq!(st.alias_heaps, 1);
+        assert_eq!(st.alias_textures, 2);
+        assert_eq!(st.alias_physical_bytes, aligned);
+        assert_eq!(st.alias_logical_bytes, aligned * 2);
+        assert_eq!(st.alias_saved_bytes, aligned);
+
+        // Enforce drop order: resources before leases before slabs!
+        drop(res_a);
+        drop(res_b);
+        drop(pooled_res);
+        drop(lease_a);
+        drop(lease_b);
+        drop(pooled_lease);
+        drop(slabs);
+        let st_after = mgr.alias_stats();
+        assert_eq!(st_after.alias_heaps, 0);
+        assert_eq!(st_after.alias_textures, 0);
+        // Zero D3D12 errors/warnings (ignoring only the benign "did not pass any clear value" perf hint since RAGE
+        // creates RT/DS resources with `pOptimizedClearValue = None` matching `textures.rs`).
+        let real_complaints: Vec<String> = gpu
+            .complaints()
+            .into_iter()
+            .filter(|m| !m.contains("did not pass any clear value to resource creation"))
+            .collect();
+        assert_eq!(real_complaints, Vec::<String>::new());
+    }
+}

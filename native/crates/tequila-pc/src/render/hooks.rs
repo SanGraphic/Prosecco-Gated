@@ -193,6 +193,11 @@ pub(super) fn kept() -> Option<[u64; 3]> {
     STATE.get().map(|s| s.r.bytes_kept())
 }
 
+/// Extended typed pool breakdown: `[drawn, buffers, rays, space_slack]` (Wave D2.9 `P1`).
+pub(super) fn kept_ext() -> Option<[u64; 4]> {
+    STATE.get().map(|s| s.r.bytes_kept_ext())
+}
+
 /// Rays are traced through structures of ours.
 pub(super) fn rays() -> bool {
     STATE.get().is_some_and(|s| s.r.rays.on())

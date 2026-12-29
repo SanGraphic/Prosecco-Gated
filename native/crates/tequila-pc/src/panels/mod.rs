@@ -18,6 +18,7 @@ mod overlay;
 mod page;
 mod paint;
 pub(crate) mod tequila;
+pub(crate) mod vram_delta;
 pub(crate) mod waiting;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};

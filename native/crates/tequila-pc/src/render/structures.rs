@@ -1,6 +1,9 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
-use super::super::fast::Map;
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use std::hash::Hasher;
+
+use super::super::fast::{Map, Sum};
+pub(crate) use super::super::rays::rt_pool_stats;
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, FAST_TRACE, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, StaticFileKey, TOP};
 use super::super::records;
 use super::*;
 
@@ -56,6 +59,45 @@ fn hf29_destination_and_scratch_follow_the_selected_operation() {
     assert_eq!(hf29_plan(true, false, false, 8192, sizes), Ok((false, 4352)));
 }
 
+#[allow(clippy::too_many_arguments)]
+fn hf29_smart_plan(
+    guard: bool,
+    smart_refit: bool,
+    compatible: bool,
+    topology_match: bool,
+    small: bool,
+    refit_streak: u16,
+    refit_period: u16,
+    room: u64,
+    sizes: [u64; 3],
+) -> Result<(bool, u64), &'static str> {
+    if !guard || !smart_refit {
+        return hf29_plan(guard, compatible, small, room, sizes);
+    }
+    if room == 0 || sizes[0] == 0 {
+        return Err("V72_HF29 empty acceleration structure allocation");
+    }
+    let update_scratch = sizes[2].max(256).checked_next_multiple_of(256);
+    let can_refit = compatible
+        && topology_match
+        && !small
+        && room >= sizes[0]
+        && refit_streak < refit_period
+        && sizes[2] > 0
+        && update_scratch.is_some();
+    if can_refit {
+        return Ok((true, update_scratch.unwrap()));
+    }
+    if sizes[0] > room {
+        return Err("a structure that takes more than its memory");
+    }
+    let scratch = sizes[1]
+        .max(256)
+        .checked_next_multiple_of(256)
+        .ok_or("V72_HF29 invalid scratch size")?;
+    Ok((false, scratch))
+}
+
 const SIZE_SLOTS: usize = 256;
 const SIZE_WAYS: usize = 4;
 const MAX_GEOMETRIES: usize = 32;
@@ -92,7 +134,7 @@ struct SizeCache {
 }
 
 impl SizeCache {
-    fn get(&mut self, opt2: Opt2, of: &Inputs, geometry: &[Geometry], sum: u64, ask: impl FnOnce() -> [u64; 3]) -> [u64; 3] {
+    fn get(&mut self, opt2: Opt2, kind: u32, flags: u32, count: u32, geometry: &[Geometry], sum: u64, ask: impl FnOnce() -> [u64; 3]) -> [u64; 3] {
         if geometry.len() > MAX_GEOMETRIES {
             return ask();
         }
@@ -100,9 +142,9 @@ impl SizeCache {
         if self.slots.len() != SIZE_SLOTS * ways {
             self.slots.resize_with(SIZE_SLOTS * ways, Prebuild::default);
         }
-        let first = (sum as usize ^ of.count as usize) % SIZE_SLOTS * ways;
+        let first = (sum as usize ^ count as usize ^ flags as usize) % SIZE_SLOTS * ways;
         let slot = &mut self.slots[first..first + ways];
-        let key = (of.kind, of.wanted(), of.count);
+        let key = (kind, flags, count);
         if let Some(i) = slot.iter().position(|s| s.key == Some(key) && s.shapes.iter().copied().eq(geometry.iter().map(shape))) {
             slot[..=i].rotate_right(1);
             return slot[0].sizes;
@@ -360,6 +402,118 @@ impl Spare {
     }
 }
 
+const BENCH_WINDOW_FRAMES: usize = 300;
+const STATIC_COMPACT_MIN_BYTES: u64 = 64 << 10;
+
+fn is_vram_pressure_elevated(used: u64, physical: u64) -> bool {
+    used > (5000 << 20) || (physical > 0 && used > physical.saturating_sub(900 << 20))
+}
+
+fn local_vram_pressure_elevated() -> bool {
+    let snap = crate::render::card::local_vram_snapshot();
+    is_vram_pressure_elevated(snap.used, snap.physical)
+}
+
+/// Sliding 300-frame peak demand tracker for idle `Bench` scratch ring shrinking.
+pub(super) struct BenchWindow {
+    history: [u64; BENCH_WINDOW_FRAMES],
+    cursor: usize,
+    filled: usize,
+    window_peak: u64,
+    current_frame_peak: u64,
+    last_frame: u64,
+    excess_frames: u64,
+}
+
+impl BenchWindow {
+    pub(super) fn new(frame_now: u64) -> Self {
+        Self {
+            history: [0; BENCH_WINDOW_FRAMES],
+            cursor: 0,
+            filled: 0,
+            window_peak: 0,
+            current_frame_peak: 0,
+            last_frame: frame_now,
+            excess_frames: 0,
+        }
+    }
+
+    pub(super) fn note_used(&mut self, used: u64) {
+        self.current_frame_peak = self.current_frame_peak.max(used);
+    }
+
+    fn push_sample(&mut self, sample: u64) {
+        let evicted = if self.filled < BENCH_WINDOW_FRAMES {
+            self.filled += 1;
+            0
+        } else {
+            self.history[self.cursor]
+        };
+        self.history[self.cursor] = sample;
+        self.cursor = (self.cursor + 1) % BENCH_WINDOW_FRAMES;
+        if sample >= self.window_peak {
+            self.window_peak = sample;
+        } else if evicted == self.window_peak {
+            self.window_peak = self.history[..self.filled].iter().copied().max().unwrap_or(0);
+        }
+    }
+
+    pub(super) fn advance_frame(&mut self, frame_now: u64, retained_bytes: u64) {
+        if frame_now <= self.last_frame {
+            return;
+        }
+        let delta = frame_now - self.last_frame;
+        let first = std::mem::take(&mut self.current_frame_peak);
+        self.push_sample(first);
+        let threshold = BENCH.max(self.window_peak.saturating_mul(2));
+        if retained_bytes > threshold {
+            self.excess_frames = self.excess_frames.saturating_add(1);
+        } else {
+            self.excess_frames = 0;
+        }
+        let idle = delta - 1;
+        let step_idle = idle.min(BENCH_WINDOW_FRAMES as u64);
+        for _ in 0..step_idle {
+            self.push_sample(0);
+            let t = BENCH.max(self.window_peak.saturating_mul(2));
+            if retained_bytes > t {
+                self.excess_frames = self.excess_frames.saturating_add(1);
+            } else {
+                self.excess_frames = 0;
+            }
+        }
+        if idle > step_idle {
+            let t = BENCH.max(self.window_peak.saturating_mul(2));
+            if retained_bytes > t {
+                self.excess_frames = self.excess_frames.saturating_add(idle - step_idle);
+            } else {
+                self.excess_frames = 0;
+            }
+        }
+        self.last_frame = frame_now;
+    }
+
+    pub(super) fn window_peak(&self) -> u64 {
+        self.window_peak
+    }
+
+    pub(super) fn shrink_target(&self, retained_bytes: u64, pressure_elevated: bool) -> Option<u64> {
+        if !pressure_elevated || self.excess_frames < BENCH_WINDOW_FRAMES as u64 {
+            return None;
+        }
+        let threshold = BENCH.max(self.window_peak.saturating_mul(2));
+        if retained_bytes <= threshold {
+            return None;
+        }
+        let target = threshold.next_multiple_of(64 << 10).max(BENCH);
+        (target < retained_bytes).then_some(target)
+    }
+
+    pub(super) fn reset_after_shrink(&mut self) {
+        self.excess_frames = 0;
+    }
+}
+
 /// Memory of the card's for what lies between the engine's data and a structure: unpacked triangles and corners, the builder's own notes, and
 /// the sizes structures can be made smaller to. What one build wrote there is of no use to the next.
 pub(super) struct Bench {
@@ -367,6 +521,7 @@ pub(super) struct Bench {
     va: u64,
     bytes: u64,
     used: u64,
+    window: BenchWindow,
 }
 
 impl Bench {
@@ -374,7 +529,12 @@ impl Bench {
         let at = self.used;
         self.used = (at + bytes).next_multiple_of(256);
         debug_assert!(self.used <= self.bytes);
+        self.window.note_used(self.used);
         self.va + at
+    }
+
+    fn note_used(&mut self) {
+        self.window.note_used(self.used);
     }
 }
 
@@ -476,6 +636,7 @@ pub(super) struct Build {
     room: u64,
     scratch_bytes: u64,
     small: bool,
+    flags_override: Option<u32>,
     /// Instances, where they are on the card.
     instances: u64,
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
@@ -484,6 +645,8 @@ pub(super) struct Build {
     size: Option<(u64, usize)>,
     /// A guarded build sends the full bound through the same deferred readback.
     size_upload: Option<(ID3D12Resource, u64)>,
+    /// Static `of_file` BLAS (`>= 64 KiB`, `size_to == 0`) internal postbuild compacted-size readback.
+    static_compact: Option<(u64, ID3D12Resource, u64, u16, u64, u64)>,
 }
 
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
@@ -517,6 +680,10 @@ impl Recorder {
     /// # Safety
     /// As [`Self::build`].
     pub(crate) unsafe fn unpack(&mut self, to: &[u64], records: &[usize]) {
+        if self.shared().rays.has_ready_static_compacts() {
+            // SAFETY: the caller's recording context.
+            unsafe { self.compact_static_pending() };
+        }
         let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
         let mut jobs = self.spare.jobs();
         // SAFETY: the caller's.
@@ -524,6 +691,100 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
         self.spare.keep_jobs(jobs);
+    }
+
+    /// Compacts ready static `of_file` BLASes whose `POSTBUILD_INFO_COMPACTED_SIZE` fence has retired
+    /// and yielded >= 15% savings (`compacted_size <= 85%` of `original_size`).
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    pub(crate) unsafe fn compact_static_pending(&mut self) {
+        let ready = {
+            let r = self.shared();
+            if !r.rays.on() || !rays::static_blas_compact_on() {
+                return;
+            }
+            r.rays.take_ready_static_compacts()
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let mut from_vas = Vec::new();
+        let mut staging_vas = Vec::new();
+        let mut compact_sizes = Vec::new();
+        let mut saved_bytes = Vec::new();
+        {
+            let r = self.shared();
+            for pending in ready {
+                let compacted_size = r.rays.read_static_readback(pending.slot);
+                r.rays.release_static_readback(pending.slot);
+                let Some((room, Some(source))) = r.rays.at(pending.source_va) else {
+                    continue;
+                };
+                if source.build_gen != pending.build_gen
+                    || source.small
+                    || source.flags & ALLOW_COMPACTION == 0
+                    || room < pending.original_size
+                {
+                    continue;
+                }
+                if compacted_size == 0 || compacted_size > (pending.original_size.saturating_mul(85)) / 100 {
+                    continue;
+                }
+                let compact_aligned = compacted_size.next_multiple_of(super::super::field::ALIGN);
+                if compact_aligned == 0 || compact_aligned > room {
+                    continue;
+                }
+                if !r.rays.set_static_compact_floor(pending.source_va, compact_aligned) {
+                    continue;
+                }
+                let Some(staging_va) = r.rays.take(compact_aligned) else {
+                    continue;
+                };
+                from_vas.push(pending.source_va);
+                staging_vas.push(staging_va);
+                compact_sizes.push(compact_aligned);
+                saved_bytes.push(pending.original_size.saturating_sub(compacted_size));
+            }
+        }
+        if from_vas.is_empty() {
+            return;
+        }
+        // SAFETY: validated live sources and fresh compact destinations >= compact_floor.
+        unsafe { self.make_small_chunked(&from_vas, &staging_vas, compact_chunk()) };
+        // Clone compacted BLASes back onto their engine-referenced source VAs and release the vacated tail in `Field`,
+        // then free staging.
+        // SAFETY: caller's recording context; make_small_chunked already emitted after_compact barriers.
+        unsafe {
+            if self.begin() {
+                self.barriers();
+                let list = self.list();
+                self.mark(clock::COMPACT, || "Static BLAS compact finalize".into());
+                if super::layouts::narrow() {
+                    self.tracker.emit(&list);
+                    rays::before_compact(&list);
+                } else {
+                    self.tracker.memory();
+                    self.tracker.emit(&list);
+                }
+                let r = self.shared();
+                for (((&src_va, &stg_va), compact_aligned), saved) in from_vas.iter().zip(&staging_vas).zip(compact_sizes).zip(saved_bytes) {
+                    if r.rays.at(stg_va).is_some_and(|(_, b)| b.is_some_and(|b| b.small)) {
+                        list.CopyRaytracingAccelerationStructure(src_va, stg_va, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+                        r.rays.clone_static_back(stg_va, src_va, compact_aligned);
+                        rays::note_static_compact(saved);
+                    }
+                    r.rays.given_back(stg_va, "static compact staging");
+                }
+                rays::after_compact(&list);
+                self.worked = true;
+            } else {
+                let r = self.shared();
+                for stg_va in staging_vas {
+                    r.rays.given_back(stg_va, "static compact staging");
+                }
+            }
+        }
     }
 
     /// The engine makes structures smaller: from where, to where.
@@ -569,15 +830,21 @@ impl Recorder {
                     r.why("V72_HF29 refused a stale compacted size");
                     continue;
                 }
-                if source.flags & ALLOW_COMPACTION == 0 || source.small {
+                if source.guarded_no_compact && !source.small {
+                    debug_assert!(room != 0);
+                    list.CopyRaytracingAccelerationStructure(to_va, from_va, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+                    r.rays.made_cloned(from_va, to_va);
+                    r.rays.counts.made_small.fetch_add(1, Relaxed);
+                } else if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
                     self.structures(&[Job { of: Inputs::of_nothing(), to: to_va, again: false, size_to: 0, of_file: false }]);
                     continue;
+                } else {
+                    debug_assert!(room != 0);
+                    list.CopyRaytracingAccelerationStructure(to_va, from_va, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                    r.rays.made_small(from_va, to_va);
+                    r.rays.counts.made_small.fetch_add(1, Relaxed);
                 }
-                debug_assert!(room != 0);
-                list.CopyRaytracingAccelerationStructure(to_va, from_va, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
-                r.rays.made_small(from_va, to_va);
-                r.rays.counts.made_small.fetch_add(1, Relaxed);
                 in_chunk += 1;
                 if chunk > 0 && in_chunk >= chunk && idx + 1 < total {
                     rays::after_compact(&list);
@@ -656,8 +923,10 @@ impl Recorder {
                 // (From the start of the bench: builds of an earlier list that work there have to be through.)
                 self.traces();
                 if let Some(b) = &mut self.bench {
+                    b.note_used();
                     b.used = 0;
                 }
+                self.maybe_shrink_bench();
             }
             let r = self.shared();
             let mut batch = Batch { apart: self.goes_apart(), ..Default::default() };
@@ -769,6 +1038,48 @@ impl Recorder {
         self.bench.as_mut().expect("a bench").reserve(bytes)
     }
 
+    fn maybe_shrink_bench(&mut self) {
+        if !self.apart.is_empty() || self.bench.as_ref().is_none_or(|b| b.used != 0) {
+            return;
+        }
+        let frame_now = self.shared().rays.frame_now();
+        let pressure = local_vram_pressure_elevated();
+        let target = {
+            let Some(b) = self.bench.as_mut() else { return };
+            b.window.advance_frame(frame_now, b.bytes);
+            b.window.shrink_target(b.bytes, pressure)
+        };
+        let Some(new_bytes) = target else { return };
+        let old = self.bench.take().expect("bench present");
+        let old_bytes = old.bytes;
+        let mut window = old.window;
+        window.reset_after_shrink();
+        let new_buffer = rays::own_buffer(&self.shared().device, new_bytes);
+        let r = self.shared();
+        match new_buffer {
+            Ok(buffer) => {
+                // SAFETY: plain GPU VA query.
+                let va = unsafe { buffer.GetGPUVirtualAddress() };
+                r.rays.no_longer(old.buffer);
+                self.bench = Some(Bench { buffer, va, bytes: new_bytes, used: 0, window });
+                rays::note_bench_shrunk(old_bytes.saturating_sub(new_bytes));
+            }
+            Err(_) => {
+                // Under extreme OOM, retire the oversized bench completely and recreate on next demand.
+                r.rays.no_longer(old.buffer);
+                rays::note_bench_shrunk(old_bytes);
+            }
+        }
+    }
+
+    /// Retires excess idle `Bench` scratch chunks when sustained idle demand and VRAM pressure qualify.
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    pub(crate) unsafe fn shrink_idle_bench(&mut self) {
+        self.maybe_shrink_bench();
+    }
+
     /// Adds a job to those that can run beside each other. What is in the way of it runs first.
     unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job) -> Result<(), String> {
         let r = self.shared();
@@ -804,13 +1115,73 @@ impl Recorder {
             return Err("V713_DXR invalid ray input stride or span".into());
         }
         let sum = job.of.sum(geometries);
+        let topology_hash = rays::topology_hash(geometries);
         let compatible = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        let topology_match = before.is_some_and(|b| b.topology_hash == topology_hash);
+        let refit_streak = before.map_or(0, |b| b.refit_streak);
         let guarded = all.guarded(&job.of);
+        let smart_refit = rays::smart_refit_on();
         let small = before.is_some_and(|b| b.small);
+        let static_file = job.of_file && !job.again && job.size_to == 0 && !top && (job.of.wanted() & ALLOW_UPDATE == 0) && rays::static_blas_compact_on();
+        let static_key = if static_file {
+            let input_byte_len: u64 = geometries.iter().map(|g| {
+                let [n, c] = g.bytes();
+                n + c
+            }).sum();
+            static_source_hash(&r.space, geometries).map(|content_hash| StaticFileKey {
+                address: job.to,
+                topology_hash,
+                input_byte_len,
+                content_hash,
+            })
+        } else {
+            None
+        };
+        if let Some(key) = static_key
+            && before.is_some_and(|b| b.static_key == Some(key) && b.flags & ALLOW_UPDATE == 0)
+            && !batch.builds.iter().chain(self.apart.iter().flatten()).any(|pending| pending.to == job.to)
+        {
+            all.counts.of_files.fetch_add(1, Relaxed);
+            all.counts.repeated_files.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         // (Asked now: what the engine was told once may have been for fewer instances.)
-        let ask = || all.sizes(&job.of, geometries);
-        let sizes = if structures_opt() { self.spare.sizes.get(self.spare.opt2, &job.of, geometries, sum, ask) } else { ask() };
-        let (again, notes) = hf29_plan(guarded, compatible, small, room, sizes)?;
+        let initial_flags = all.submitted_flags(&job.of, false);
+        let ask = || all.sizes_with_flags(&job.of, geometries, initial_flags);
+        let mut sizes = if structures_opt() {
+            self.spare.sizes.get(self.spare.opt2, job.of.kind, initial_flags, job.of.count, geometries, sum, ask)
+        } else {
+            ask()
+        };
+        let mut flags_override = None;
+        let mut static_compact_size = None;
+        if static_file {
+            let compact_flags = FAST_TRACE | ALLOW_COMPACTION;
+            let compact_sizes = if compact_flags == initial_flags {
+                sizes
+            } else if structures_opt() {
+                let ask_compact = || all.sizes_with_flags(&job.of, geometries, compact_flags);
+                self.spare.sizes.get(self.spare.opt2, job.of.kind, compact_flags, job.of.count, geometries, sum, ask_compact)
+            } else {
+                all.sizes_with_flags(&job.of, geometries, compact_flags)
+            };
+            if compact_sizes[0] >= STATIC_COMPACT_MIN_BYTES && compact_sizes[0] <= room {
+                sizes = compact_sizes;
+                flags_override = Some(compact_flags);
+                static_compact_size = Some(compact_sizes[0]);
+            }
+        }
+        let (again, notes) = hf29_smart_plan(
+            guarded,
+            smart_refit,
+            compatible,
+            topology_match,
+            small,
+            refit_streak,
+            rays::hf29_refit_period(),
+            room,
+            sizes,
+        )?;
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -879,10 +1250,44 @@ impl Recorder {
             batch.builds = self.spare.groups.pop().unwrap_or_default();
         }
         let descriptors = if reuse { self.spare.descriptions(geometries.len()) } else { Vec::with_capacity(geometries.len()) };
-        let mut build = Build { to: job.to, of: job.of, again, room, scratch_bytes: notes, small, instances, geometries: descriptors, notes: 0, size: None, size_upload };
+        let build_gen = all.next_build_gen();
+        let static_compact = if let Some(orig_size) = static_compact_size
+            && let Some((res, off, slot)) = all.alloc_static_readback()
+        {
+            Some((self.bench(8), res, off, slot, orig_size, build_gen))
+        } else {
+            None
+        };
+        let mut build = Build {
+            to: job.to,
+            of: job.of,
+            again,
+            room,
+            scratch_bytes: notes,
+            small,
+            flags_override,
+            instances,
+            geometries: descriptors,
+            notes: 0,
+            size: None,
+            size_upload,
+            static_compact,
+        };
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), compact_floor };
-        let same = before == Some(is);
+        let built_flags = flags_override.unwrap_or(initial_flags);
+        let new_refit_streak = if !top && again { refit_streak.saturating_add(1) } else { 0 };
+        let is = Built {
+            flags: built_flags,
+            sum,
+            small: again && before.is_some_and(|b| b.small),
+            compact_floor,
+            refit_streak: new_refit_streak,
+            topology_hash,
+            guarded_no_compact: guarded && smart_refit,
+            build_gen,
+            static_key,
+        };
+        let same = before.is_some_and(|b| b.same_descriptor(&is));
         let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
 
         let mut first = 0;
@@ -975,6 +1380,11 @@ impl Recorder {
             c.of_instances.fetch_add(1, Relaxed);
             c.instances.fetch_add(job.of.count.into(), Relaxed);
         } else {
+            if again {
+                rays::note_refit();
+            } else if before.is_some() || job.again {
+                rays::note_full_rebuild();
+            }
             if batch_opt() {
                 if again {
                     batch.bottoms.updated += 1;
@@ -1059,9 +1469,19 @@ impl Recorder {
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
-                r.rays.no_longer(old.buffer);
-            }
+            let now = r.rays.frame_now();
+            let window = match self.bench.take() {
+                Some(old) => {
+                    let mut w = old.window;
+                    w.note_used(old.used);
+                    w.advance_frame(now, bytes);
+                    w.reset_after_shrink();
+                    r.rays.no_longer(old.buffer);
+                    w
+                }
+                None => BenchWindow::new(now),
+            };
+            self.bench = Some(Bench { buffer, va, bytes, used: 0, window });
         }
         if register && (full || twice) {
             // build_here cleared the previous group. Publish only after allocation succeeded.
@@ -1138,6 +1558,7 @@ impl Recorder {
         }
         self.spare.targets.clear();
         if let Some(b) = &mut self.bench {
+            b.note_used();
             b.used = 0;
         }
     }
@@ -1284,8 +1705,10 @@ impl Recorder {
             }
             self.spare.targets.clear();
             if let Some(b) = &mut self.bench {
+                b.note_used();
                 b.used = 0;
             }
+            self.maybe_shrink_bench();
             r.rays.counts.in_line.fetch_add(1, Relaxed);
             return;
         }
@@ -1325,7 +1748,7 @@ impl Recorder {
                     self.mark(id, || label.into());
                     previous = Some(kind_key);
                 }
-                let flags = r.rays.submitted_flags(&b.of, b.again);
+                let flags = b.flags_override.unwrap_or_else(|| r.rays.submitted_flags(&b.of, b.again));
                 let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
                 if detailed {
                     self.crumb(|| {
@@ -1348,17 +1771,26 @@ impl Recorder {
                     SourceAccelerationStructureData: if b.again { b.to } else { 0 },
                     ScratchAccelerationStructureData: b.notes,
                 };
-                let size = b.size.filter(|_| b.size_upload.is_none()).map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                let postbuild_at = b.size.filter(|_| b.size_upload.is_none()).map(|(at, _)| at)
+                    .or_else(|| b.static_compact.as_ref().map(|(at, ..)| *at));
+                let size = postbuild_at.map(|at| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                     DestBuffer: at,
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
-            let has_sizes = builds.iter().any(|b| b.size.is_some() && b.size_upload.is_none());
+            let has_sizes = builds.iter().any(|b| (b.size.is_some() && b.size_upload.is_none()) || b.static_compact.is_some());
             rays::after_build(list, has_sizes, with_positions);
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
             for b in builds {
+                if let Some((at, ref readback, offset, slot, orig_size, build_gen)) = b.static_compact
+                    && let Some(bench) = &self.bench
+                {
+                    list.CopyBufferRegion(readback, offset, &bench.buffer, at - bench.va, 8);
+                    r.rays.queue_static_compact(b.to, orig_size, build_gen, slot);
+                    copied = true;
+                }
                 let Some((at, object)) = b.size else { continue };
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
@@ -1486,3 +1918,155 @@ fn beside_compute_on() -> bool {
 
 /// (The least a packed buffer is, for a source that says nothing.)
 const _: () = assert!(PACKED_HEAD == 12 && NOWHERE == u32::MAX);
+
+fn hash_space_range(space: &Space, address: u64, len: u64, sum: &mut Sum) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let base = space.title_address(address);
+    let mut buf = [0u8; 4096];
+    let mut offset = 0u64;
+    while offset < len {
+        let chunk = (len - offset).min(buf.len() as u64);
+        // SAFETY: `Space::read` checks backing and copies at most `chunk` bytes into `buf`.
+        if !unsafe { space.read(base + offset, buf.as_mut_ptr(), chunk) } {
+            return false;
+        }
+        sum.write(&buf[..chunk as usize]);
+        offset += chunk;
+    }
+    true
+}
+
+fn static_source_hash(space: &Space, geometries: &[Geometry]) -> Option<u64> {
+    let mut sum = Sum::default();
+    for g in geometries {
+        let [numbers, corners] = g.bytes();
+        sum.write_u64(g.numbers_at());
+        sum.write_u64(g.corners_at());
+        sum.write_u64(g.transform());
+        if numbers != 0 && g.of_triangles() && g.counts().0 != 0 {
+            if !hash_space_range(space, g.numbers_at(), numbers, &mut sum) {
+                return None;
+            }
+            if g.packed() {
+                let extra = 2 * u64::from(g.counts().0);
+                let avail = space.backed_prefix(space.title_address(g.numbers_at()) + numbers, extra);
+                if avail != 0 && !hash_space_range(space, g.numbers_at() + numbers, avail, &mut sum) {
+                    return None;
+                }
+            }
+        }
+        if corners != 0 {
+            let head = if g.small() { SMALL_HEAD } else { 0 };
+            let (start, len) = checked_input(g.corners_at(), head, corners)?;
+            if !hash_space_range(space, start, len, &mut sum) {
+                return None;
+            }
+        }
+        if g.transform() != 0 && !hash_space_range(space, g.transform(), 48, &mut sum) {
+            return None;
+        }
+    }
+    Some(sum.finish())
+}
+
+#[cfg(test)]
+mod d29_tests {
+    use super::*;
+
+    #[test]
+    fn wave_d29_hf29_smart_refit_period_and_killswitch() {
+        // 1. Initial build strips ALLOW_COMPACTION (`0xb -> 0x9`), refit produces `0x29`.
+        assert_eq!(rays::hf29_smart_flags(true, 1, 0xb, false, true), 0x9);
+        assert_eq!(rays::hf29_smart_flags(true, 1, 0xb, true, true), 0x29);
+        // 2. Kill-switch (`PROSECCO_HF29_SMART_REFIT=0` -> smart=false) reverts 100% to D2.8 (`0xb` / `0x29`).
+        assert_eq!(rays::hf29_smart_flags(true, 1, 0xb, false, false), 0xb);
+        assert_eq!(rays::hf29_smart_flags(true, 1, 0xb, true, false), 0x29);
+
+        let sizes = [8192, 4097, 1536];
+        let period = 64u16;
+        // 3. Refits 1..=64 succeed with `again = true` and update scratch, 65th forces clean full rebuild (`again = false`).
+        let mut streak = 0u16;
+        for step in 1..=64 {
+            assert_eq!(
+                hf29_smart_plan(true, true, true, true, false, streak, period, 8192, sizes),
+                Ok((true, 1536)),
+                "refit step {step} (streak={streak}) should refit"
+            );
+            streak += 1;
+        }
+        assert_eq!(streak, 64);
+        assert_eq!(
+            hf29_smart_plan(true, true, true, true, false, streak, period, 8192, sizes),
+            Ok((false, 4352)),
+            "65th update must trigger periodic clean full rebuild"
+        );
+
+        // 4. Topology mismatch forces clean full rebuild even at streak=0.
+        let g_base = Geometry([1 << 32, 0, 57 | (6 << 32), 3 | (3 << 32), 0x1000, 0x2000, 12]);
+        let g_more_verts = Geometry([1 << 32, 0, 57 | (6 << 32), 3 | (4 << 32), 0x1000, 0x2000, 12]);
+        let g_diff_stride = Geometry([1 << 32, 0, 57 | (6 << 32), 3 | (3 << 32), 0x1000, 0x2000, 16]);
+        let g_diff_fmt = Geometry([1 << 32, 0, 42 | (6 << 32), 3 | (3 << 32), 0x1000, 0x2000, 12]);
+        let g_diff_flags = Geometry([0, 0, 57 | (6 << 32), 3 | (3 << 32), 0x1000, 0x2000, 12]);
+        let h_base = rays::topology_hash(&[g_base]);
+        assert_ne!(h_base, rays::topology_hash(&[g_base, g_base]));
+        assert_ne!(h_base, rays::topology_hash(&[g_more_verts]));
+        assert_ne!(h_base, rays::topology_hash(&[g_diff_stride]));
+        assert_ne!(h_base, rays::topology_hash(&[g_diff_fmt]));
+        assert_ne!(h_base, rays::topology_hash(&[g_diff_flags]));
+        assert_eq!(
+            hf29_smart_plan(true, true, true, false, false, 0, period, 8192, sizes),
+            Ok((false, 4352)),
+            "topology mismatch must force full rebuild"
+        );
+
+        // 5. Compacted (`small = true`) or insufficient room forces full rebuild / errors cleanly.
+        assert_eq!(hf29_smart_plan(true, true, true, true, true, 0, period, 8192, sizes), Ok((false, 4352)));
+        assert!(hf29_smart_plan(true, true, true, true, false, 0, period, 4096, sizes).is_err());
+
+        // 6. Smart-refit disabled (`PROSECCO_HF29_SMART_REFIT=0`) reverts to D2.8 forced full rebuild.
+        assert_eq!(hf29_smart_plan(true, false, true, true, false, 0, period, 8192, sizes), Ok((false, 4352)));
+    }
+
+    #[test]
+    fn wave_d29_bench_idle_shrink_under_pressure() {
+        let mut w = BenchWindow::new(0);
+        let retained = 128 << 20;
+        // Frame 1 transient build spike of 96 MiB.
+        w.note_used(96 << 20);
+        w.advance_frame(1, retained);
+        assert_eq!(w.window_peak(), 96 << 20);
+
+        // For the next 299 frames, the 96 MiB spike remains inside the 300-frame sliding window (2*96 = 192 > 128).
+        for f in 2..=300 {
+            w.advance_frame(f, retained);
+            assert_eq!(w.shrink_target(retained, true), None, "must not shrink while spike is in 300-frame window (frame {f})");
+        }
+        // Frame 301 evicts the spike: window_peak drops to 0, threshold drops to 32 MiB, excess counter starts at 1.
+        for f in 301..=599 {
+            w.advance_frame(f, retained);
+            assert_eq!(w.shrink_target(retained, true), None, "must not shrink before 300 consecutive excess frames (frame {f})");
+        }
+        // Frame 600 reaches 300 consecutive excess frames above threshold.
+        w.advance_frame(600, retained);
+        // Without VRAM pressure, retains buffer.
+        assert!(!is_vram_pressure_elevated(4000 << 20, 6144 << 20));
+        assert_eq!(w.shrink_target(retained, false), None);
+        // With elevated VRAM pressure (> 5000 MiB or > physical - 900 MiB), shrinks to 32 MiB.
+        assert!(is_vram_pressure_elevated(5001 << 20, 8192 << 20));
+        assert!(is_vram_pressure_elevated(5300 << 20, 6144 << 20));
+        assert_eq!(w.shrink_target(retained, true), Some(BENCH));
+        w.reset_after_shrink();
+        assert_eq!(w.shrink_target(BENCH, true), None);
+
+        // Steady moderate demand (20 MiB) sets target = max(32 MiB, 2*20 MiB) = 40 MiB.
+        let mut w2 = BenchWindow::new(0);
+        for f in 1..=600 {
+            w2.note_used(20 << 20);
+            w2.advance_frame(f, retained);
+        }
+        assert_eq!(w2.window_peak(), 20 << 20);
+        assert_eq!(w2.shrink_target(retained, true), Some(40 << 20));
+    }
+}

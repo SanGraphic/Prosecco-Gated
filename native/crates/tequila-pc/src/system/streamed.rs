@@ -845,6 +845,28 @@ mod place {
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
+static LIVE_FIGURES: OnceLock<(&'static AtomicU64, &'static AtomicU64)> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StreamPoolStats {
+    pub(crate) used: u64,
+    pub(crate) cap: u64,
+    pub(crate) slack: u64,
+    pub(crate) clamp_hits: u64,
+}
+
+/// Lock-free snapshot of live stream pool usage, active budget cap, slack, and proactive clamp hits.
+pub(crate) fn stream_pool_stats() -> StreamPoolStats {
+    let (used, cap) = LIVE_FIGURES
+        .get()
+        .map_or((0, 0), |(used, budget)| (used.load(Relaxed), budget.load(Relaxed)));
+    StreamPoolStats {
+        used,
+        cap,
+        slack: cap.saturating_sub(used),
+        clamp_hits: super::pool_size::clamp_hits(),
+    }
+}
 
 /// What the pool has to know from others.
 pub struct Asked {
@@ -950,6 +972,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let figure = |rva: usize| AtomicU64::from_ptr(word(rva));
         let starved = AtomicU8::from_ptr(word(place::STARVED).cast());
         let figures = Figures { used: figure(place::USED), most: figure(place::MOST), budget: figure(place::BUDGET), starved };
+        let _ = LIVE_FIGURES.set((figures.used, figures.budget));
         let asked = ASKED.get();
         let own = figures.budget.load(Relaxed);
         let budget = asked.map_or(own, |asked| super::pool_size::begins(own, asked.asked, bytes as u64, asked.card));

@@ -39,16 +39,33 @@ const COPY: Record<string, Copy> = {
   upscaler_sharpening: ['Sharpness', 'Raise for crisper detail. Too high adds bright halos around edges.'],
   ray_reconstruction: ['Ray Reconstruction', 'An AI model in place of the game’s denoisers. Cleaner, steadier ray-traced reflections and shadows. BEER Performance and standalone REBLUR use DLSS Super Resolution without it.', { GPU: 2, VRAM: 2 }],
   beerMode: ['BEER ray reflections', 'Choose a reflection mode, then restart through Play.', { GPU: 2, VRAM: 2 }],
+  global_illumination_quality: ['Global illumination quality', 'Bounced diffuse lighting and probe resolution. Lowering saves ~75 to 185 MB of VRAM on 6 GB cards.', { GPU: 3, VRAM: 2 }],
+  reflection_quality: ['Reflection quality', 'Ray-traced reflection sampling and cache detail. Lowering saves ~60 to 190 MB of VRAM.', { GPU: 3, VRAM: 2 }],
+  rt_local_shadows: ['Ray-traced local shadows', 'Ray-traced shadows cast by streetlamps and interior lights. Lowering saves ~50 to 210 MB of VRAM.', { GPU: 2, VRAM: 2 }],
+  rt_directional_shadows: ['Ray-traced sun shadows', 'Ray-traced directional sunlight shadows. Lowering reduces RT shadow buffer VRAM.', { GPU: 2, VRAM: 1 }],
+  bvh_quality: ['RT structure quality', 'Ray-tracing BVH pool budget. Lowering frees ~50 to 100 MB of RT VRAM.', { GPU: 1, VRAM: 3 }],
+  volumetrics_quality: ['Volumetrics quality', 'Volumetric fog and light-shaft froxel detail. Lowering saves ~50 to 160 MB of VRAM.', { GPU: 2, VRAM: 2 }],
+  volumetrics_lighting_quality: ['Volumetric lighting quality', 'Lighting resolution inside volumetric fog volumes. Lowering saves ~35 to 150 MB of VRAM.', { GPU: 2, VRAM: 1 }],
+  volumetrics_raymarch_resolution_unclamped: ['Volumetric full resolution', 'Unclamped froxel ray-march resolution. Off saves ~85 MB at 1080p.', { GPU: 2, VRAM: 2 }],
+  local_shadow_quality: ['Local shadow quality', 'Shadow map atlas size for point and spot lights. Lowering saves ~60 to 200 MB of VRAM.', { GPU: 2, VRAM: 2 }],
+  shadow_particle_shadows: ['Particle shadows', 'Casts shadows from smoke and particle effects. Off saves ~25 MB of VRAM.', { GPU: 1, VRAM: 1 }],
+  subsurface_scatter_quality: ['Subsurface scattering', 'Skin and foliage light scattering buffer quality.', { GPU: 1, VRAM: 1 }],
+  water_quality: ['Water quality', 'Water shading and simulation detail.', { GPU: 1, VRAM: 1 }],
+  water_lighting_quality: ['Water lighting quality', 'Volumetric and caustic lighting in water.', { GPU: 1, VRAM: 1 }],
+  mirror_quality: ['Mirror quality', 'Planar mirror reflection resolution.', { GPU: 1, VRAM: 1 }],
+  ssro_sample_count: ['Screen-space samples', 'Sample count for screen-space reflections and occlusion.', { GPU: 2, VRAM: 1 }],
+  texture_streaming_quality: ['Texture streaming quality', 'Streaming pool target for nearby surface textures.', { VRAM: 3 }],
+  decoration_resolution_shift: ['Decoration texture shift', 'Downscales decoration textures by a power of two to save VRAM.', { VRAM: 2 }],
   neural_rendering: ['Neural Rendering (DLSS 5)', 'NVIDIA’s AI model redoes the lighting and materials of every frame. Experimental, and heavy: about 600 MB of VRAM at 1080p, on top of a lower frame rate. Needs an RTX GPU, driver 610.88 or newer and an upscaler. RTX 20, 30 and 40 use an unofficial build. Downloads 745 MB once.', { GPU: 3, VRAM: 3 }],
   neural_rendering_scale: ['Neural Rendering resolution', 'The size the AI model works at. 50% needs about 350 MB of VRAM at 1080p and softens fine detail.', { GPU: 3, VRAM: 2 }],
   frame_generation: ['Frame generation', 'Inserts generated frames between rendered ones for smoother motion. Adds some input delay, so it works best from 40 FPS up.', { GPU: 1, VRAM: 2, Delay: 2 }],
   frame_generator: ['Frame generation type', 'DLSS uses NVIDIA Streamline. MFG Unlocker adds an optional third-party plugin. XeSS uses Intel’s own runtime. XeSS + MFG Unlocker tries the plugin instead. On AMD and Intel, choose XeSS upscaling first. Check Runtimes first.'],
-  shadow_soft_shadows: ['Shadow softness', 'Softens sunlit shadow edges on buildings and streets. This does not change how often shadows move.'],
-  shadow_long_shadows: ['Long shadows', 'Allow longer shadows at low sun angles. Check the cost around sunrise and sunset.'],
-  rt_dynamic_shadows: ['Moving object shadows', 'Include moving objects in ray-traced shadows. Separate from the sun’s position.'],
-  directional_shadow_quality: ['Sun shadows', 'Test Medium separately from softness. Higher resolution can take more VRAM.'],
+  shadow_soft_shadows: ['Shadow softness', 'Softens sunlit shadow edges on buildings and streets. This does not change how often shadows move.', { GPU: 1, VRAM: 1 }],
+  shadow_long_shadows: ['Long shadows', 'Allow longer shadows at low sun angles. Check the cost around sunrise and sunset.', { GPU: 1, VRAM: 1 }],
+  rt_dynamic_shadows: ['Moving object shadows', 'Include moving objects in ray-traced shadows. Separate from the sun’s position.', { GPU: 1, VRAM: 1 }],
+  directional_shadow_quality: ['Sun shadows', 'Test Medium separately from softness. Higher resolution can take more VRAM (~130 MB from Medium to High).', { GPU: 2, VRAM: 2 }],
   tree_quality: ['Tree detail', 'Compare branch movement with the shadow cast on the ground. Try Medium independently.'],
-  shadow_alpha_shadow_quality: ['See-through shadows', 'The extra transparency map needs tinted shadows or particle shadows. Compare Medium by itself after enabling one of them.'],
+  shadow_alpha_shadow_quality: ['See-through shadows', 'The extra transparency map needs tinted shadows or particle shadows. Compare Medium by itself after enabling one of them.', { GPU: 1, VRAM: 1 }],
   useMfgUnlocker: ['Use MFG Unlocker', 'Allows the third-party runtime for DLSS frame generation on RTX 20/30 or 3× and 4× on RTX 40. Choose the multiplier separately.'],
   frame_warp: ['Reflex 2 (Experimental)', 'Combines Reflex Low Latency and Frame Warp. Uses your latest aim before display. Try it with frame generation off first.'],
   frame_warp_reach: ['Frame Warp reach', 'Maximum camera correction per frame. Start at 1.9°. Higher values can smear the edges.'],
@@ -137,7 +154,12 @@ export const TABS: { id: string; name: string; groups: Group[] }[] = [
   { id: 'graphics', name: 'Graphics', groups: [
     { title: 'Image quality', keys: ['console', 'upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening'] },
     { title: 'Detail', keys: ['texture_detail', 'draw_scale', 'autoDraw', 'crowd_density', 'traffic_density'] },
-    { title: 'Ray tracing', keys: ['beerMode', 'ray_reconstruction'] },
+    { title: 'Ray tracing', keys: ['beerMode', 'ray_reconstruction', 'bvh_quality'] },
+    { title: 'Lighting, fog and shadows', keys: [
+      'global_illumination_quality', 'reflection_quality', 'rt_local_shadows', 'rt_directional_shadows', 'rt_dynamic_shadows',
+      'volumetrics_quality', 'volumetrics_lighting_quality', 'volumetrics_raymarch_resolution_unclamped',
+      'directional_shadow_quality', 'local_shadow_quality', 'shadow_soft_shadows', 'shadow_alpha_shadow_quality', 'shadow_particle_shadows', 'shadow_long_shadows',
+    ] },
     { title: 'Frame generation', keys: ['frame_generation', 'frame_generator', 'useMfgUnlocker'] },
     { title: 'Input latency', keys: ['reflex', 'frame_warp', 'frame_warp_reach'] },
     { title: 'Neural Rendering', keys: ['neural_rendering', 'neural_rendering_scale'] },
@@ -178,9 +200,10 @@ function deepGroup(key: string): string {
 
 /** The console's own engine settings, straight from its files. */
 export function deep(): Group[] {
+  const inTabs = new Set(TABS.flatMap(tab => tab.groups.flatMap(g => g.keys)))
   const titles = ['Shadows and ray tracing', 'Light and fog', 'Water and mirrors', 'Textures and distance', 'Cars, people and things']
-  const keys = (state.boot?.definitions ?? []).filter(d => d.advanced && !LEFT_OUT.has(d.key)).map(d => d.key)
-  return titles.map(title => ({ title, keys: keys.filter(key => deepGroup(key) === title) }))
+  const keys = (state.boot?.definitions ?? []).filter(d => d.advanced && !LEFT_OUT.has(d.key) && !inTabs.has(d.key)).map(d => d.key)
+  return titles.map(title => ({ title, keys: keys.filter(key => deepGroup(key) === title) })).filter(g => g.keys.length > 0)
 }
 
 /** Every setting a pick owns. */

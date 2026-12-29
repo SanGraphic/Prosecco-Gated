@@ -40,7 +40,8 @@ pub(crate) fn made(size: [u32; 2]) -> Made {
     Made { upscaler: upscaler::draws_for(size), hdr: hdr::on(), reflex: reflex::now(), rays: hooks::rays() }
 }
 
-/// Bytes of the card's memory by what they are for.
+/// Bytes of the card's memory by what they are for (extended in Wave D2.9 `P1` with per-pool slack,
+/// stream-pool clamping, RT/DS alias heaps, and ray-tracing compaction/refit accounting).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Kept {
     /// Textures of the game's files, and what is free in the heaps they lie in.
@@ -52,12 +53,47 @@ pub(crate) struct Kept {
     pub(crate) buffers: u64,
     /// Structures rays are traced through.
     pub(crate) rays: u64,
+    /// Free slack bytes inside card-resident `space` heaps (`on_card - backed`).
+    pub(crate) space_slack: u64,
+    /// Live RAGE stream pool usage, active proactive cap, slack, and clamp trigger count (`P4`).
+    pub(crate) stream_used: u64,
+    pub(crate) stream_cap: u64,
+    pub(crate) stream_slack: u64,
+    pub(crate) stream_clamp_hits: u64,
+    /// Placed RT/DS pool slack + Phase 5B Alias Heap physical footprint & VRAM saved (`P5`).
+    pub(crate) rtds_pool_slack: u64,
+    pub(crate) alias_physical: u64,
+    pub(crate) alias_saved: u64,
+    /// Ray-tracing refits vs full rebuilds & static compaction savings (`P6`).
+    pub(crate) rt_refits: u64,
+    pub(crate) rt_rebuilds: u64,
+    pub(crate) rt_static_saved: u64,
 }
 
 pub(crate) fn kept() -> Kept {
     let (all, free) = handles::files().map_or((0, 0), |files| files.memory());
-    let [drawn, buffers, rays] = hooks::kept().unwrap_or_default();
-    Kept { files: all - free, free, drawn, buffers, rays }
+    let [drawn, buffers, rays, space_slack] = hooks::kept_ext().unwrap_or_default();
+    let stream = crate::system::streamed::stream_pool_stats();
+    let alias = super::alias_heap::global_stats();
+    let rt = super::recorder::structures::rt_pool_stats();
+    Kept {
+        files: all.saturating_sub(free),
+        free,
+        drawn,
+        buffers,
+        rays,
+        space_slack,
+        stream_used: stream.used,
+        stream_cap: stream.cap,
+        stream_slack: stream.slack,
+        stream_clamp_hits: stream.clamp_hits,
+        rtds_pool_slack: alias.pool_slack_bytes,
+        alias_physical: alias.alias_physical_bytes,
+        alias_saved: alias.alias_saved_bytes,
+        rt_refits: rt.refits,
+        rt_rebuilds: rt.full_rebuilds,
+        rt_static_saved: rt.static_saved_bytes,
+    }
 }
 
 fn adapter() -> Option<&'static IDXGIAdapter3> {
@@ -103,5 +139,9 @@ impl super::recorder::Renderer {
 
     pub(super) fn bytes_kept(&self) -> [u64; 3] {
         [self.textures.bytes_there(), self.space.bytes_on_card(), self.rays.bytes_there()]
+    }
+
+    pub(super) fn bytes_kept_ext(&self) -> [u64; 4] {
+        [self.textures.bytes_there(), self.space.bytes_on_card(), self.rays.bytes_there(), self.space.space_slack_bytes()]
     }
 }

@@ -66,6 +66,7 @@ impl AllocationSizes {
     }
 }
 
+use super::alias_heap::{AliasManager, AliasMode, AliasSlot, PlannedPlacement, RtdsLease};
 use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
@@ -635,10 +636,13 @@ impl InPlace {
 }
 
 /// A texture of ours.
-/// Drop order invariant: `resource` MUST precede `_placed` so the `ID3D12Resource` releases before its heap slice returns to `TexPool`.
+/// Drop order invariant: `resource` MUST precede `_placed` and `_rtds_lease` so the `ID3D12Resource` releases before its heap slice returns.
 pub(crate) struct Tex {
     pub(crate) resource: ID3D12Resource,
     _placed: Option<PlacedLease>,
+    _rtds_lease: Option<RtdsLease>,
+    /// True for placed/aliased RT/DS textures created with `InitialLayout = UNDEFINED` until their first GPU `DISCARD`/clear init.
+    needs_init: AtomicBool,
     /// Told apart for good (an object's address is used again).
     pub(crate) id: u32,
     /// The title's description it was made from.
@@ -693,6 +697,36 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 impl Tex {
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_rtds_placed(&self) -> bool {
+        self._rtds_lease.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_aliased(&self) -> bool {
+        self._rtds_lease.as_ref().is_some_and(RtdsLease::is_aliased)
+    }
+
+    #[inline]
+    pub(crate) fn alias_slot(&self) -> Option<AliasSlot> {
+        self._rtds_lease.as_ref().and_then(RtdsLease::alias_slot)
+    }
+
+    #[inline]
+    pub(crate) fn needs_init(&self) -> bool {
+        self.needs_init.load(Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn take_needs_init(&self) -> bool {
+        self.needs_init.swap(false, AcqRel)
+    }
+
+    #[inline]
+    pub(crate) fn object(&self) -> usize {
+        self.twin_object.load(Acquire)
     }
 
     /// Whether `raw` matches the underlying COM interface pointer of this texture or any materialized depth UAV twin.
@@ -1286,6 +1320,7 @@ pub(crate) struct Textures {
     cards: Cards,
     opt2: bool,
     pool: Arc<TexPool>,
+    alias: Arc<AliasManager>,
     live: RwLock<Live>,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
     targets: RwLock<Map<u64, usize>>,
@@ -1385,10 +1420,12 @@ impl Textures {
         let device10: ID3D12Device10 = device.cast().map_err(err("the device is no ID3D12Device10"))?;
         let sizes = Arc::new(AllocationSizes::default());
         let pool = TexPool::new(device, device10.clone(), sizes.clone());
+        let alias = AliasManager::new(device10.clone());
         Ok(Textures {
             cards: Cards { stand_in, device: device10, share_casts: on("LARP_PC_TEXTURES_CASTS"), sizes },
             opt2: on("LARP_PC_TEXTURES_OPT2"),
             pool,
+            alias,
             live: RwLock::new(Live { by_object: Map::default(), index: on("LARP_PC_TEXTURES_INDEX").then(Index::default) }),
             targets: RwLock::default(),
             copied: RwLock::default(),
@@ -1429,10 +1466,19 @@ impl Textures {
         let _ = self.left.set(tell);
     }
 
+    /// Returns the Wave D2.9 `P5` RT/DS placed pool & pass-lifetime alias heap coordinator.
+    #[inline]
+    pub(crate) fn alias(&self) -> &Arc<AliasManager> {
+        &self.alias
+    }
+
     /// Non-blocking selective empty placed-heap trim for `card::SpillGuard` during over-physical VRAM surges,
     /// offloading `ID3D12Heap::Release` to `pc-texture-drop` so `card::look()` never stalls the present thread.
     pub(super) fn trim_empties(&self, min_age: Duration, keep_spare_per_bucket: usize) -> (u32, u64) {
-        let (gone, freed_bytes) = self.pool.take_trimmed_empties(min_age, keep_spare_per_bucket);
+        let (mut gone, mut freed_bytes) = self.pool.take_trimmed_empties(min_age, keep_spare_per_bucket);
+        let (rtds_gone, rtds_freed) = self.alias.take_trimmed_empties(min_age, keep_spare_per_bucket.min(1));
+        gone.extend(rtds_gone);
+        freed_bytes += rtds_freed;
         let freed_count = gone.len() as u32;
         if let Some(drops) = &self.drops {
             drops.release_heaps(gone);
@@ -1509,8 +1555,17 @@ impl Textures {
         (format, flags)
     }
 
-    /// Makes a texture for a description.
+    /// Makes a texture for a description (auto-routing non-RT/DS to `TexPool` and eligible RT/DS to Phase 5A `RtdsPool`).
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
+        self.make_placed_mode(title, None, false)
+    }
+
+    fn make_placed_mode(
+        &self,
+        title: Shape,
+        alias_place: Option<(u32, &ID3D12Heap, u64, u64)>,
+        force_dedicated: bool,
+    ) -> Result<Tex, String> {
         let (format, flags) = self.plan(&title);
         let (mut casts, list) = if flags & DEPTH == 0 {
             cast_formats(format, flags & UNORDERED != 0, self.cards.share_casts)
@@ -1548,66 +1603,149 @@ impl Textures {
         };
         let mut used = format;
         let mut lease: Option<PlacedLease> = None;
+        let mut rtds_lease: Option<RtdsLease> = None;
         let mut placed_bytes = 0u64;
-        let first_placed = self.pool.create_placed(&desc(format, flags), flags, &list);
-        let resource = if let Ok(Some((r, b, l))) = first_placed {
-            lease = Some(l);
-            placed_bytes = b;
-            r
-        } else {
-            // If `CreatePlacedResource2` rejected `casts` (e.g. E_INVALIDARG on cast list), retry placed with
-            // `family(format)` BEFORE falling back to standalone committed `CreateCommittedResource3`.
-            let retry_placed = if first_placed.is_err() && !casts.is_empty() {
+
+        let resource = if let Some((slab_id, heap, offset, slot_bytes)) = alias_place {
+            let d1 = desc(format, flags);
+            let first = self.alias.create_aliased(slab_id, heap, offset, slot_bytes, &d1, &list);
+            if let Ok(Some((r, rl))) = first {
+                rtds_lease = Some(rl);
+                placed_bytes = slot_bytes;
+                r
+            } else if first.is_err() && !casts.is_empty() {
                 let fam = family(format);
-                match self.pool.create_placed(&desc(fam, flags), flags, &[]) {
-                    Ok(Some((r, b, l))) => {
-                        casts = Cow::Borrowed(&[]);
-                        used = fam;
-                        lease = Some(l);
-                        placed_bytes = b;
-                        Some(r)
-                    }
-                    _ => None,
+                if let Ok(Some((r, rl))) = self.alias.create_aliased(slab_id, heap, offset, slot_bytes, &desc(fam, flags), &[]) {
+                    casts = Cow::Borrowed(&[]);
+                    used = fam;
+                    rtds_lease = Some(rl);
+                    placed_bytes = slot_bytes;
+                    r
+                } else {
+                    return Err(format!("{title:?}: aliased placement failed"));
                 }
             } else {
-                None
-            };
-            if let Some(r) = retry_placed {
+                return Err(format!("{title:?}: aliased placement failed"));
+            }
+        } else if !force_dedicated && flags & (TARGET | DEPTH) != 0 && title.samples == 1 && self.alias.mode() != AliasMode::Off {
+            let d1 = desc(format, flags);
+            let info = self.cards.sizes.of(&self.cards.device, &d1);
+            let first_rtds = self.alias.create_pooled(&d1, info.SizeInBytes, info.Alignment, &list);
+            if let Ok(Some((r, b, rl))) = first_rtds {
+                rtds_lease = Some(rl);
+                placed_bytes = b;
                 r
             } else {
-                let mut made = card::again(
-                    || create(format, flags, &list),
-                    || {
-                        if let Some(drops) = &self.drops {
-                            drops.drain();
+                let retry_rtds = if first_rtds.is_err() && !casts.is_empty() {
+                    let fam = family(format);
+                    let df = desc(fam, flags);
+                    let finfo = self.cards.sizes.of(&self.cards.device, &df);
+                    match self.alias.create_pooled(&df, finfo.SizeInBytes, finfo.Alignment, &[]) {
+                        Ok(Some((r, b, rl))) => {
+                            casts = Cow::Borrowed(&[]);
+                            used = fam;
+                            rtds_lease = Some(rl);
+                            placed_bytes = b;
+                            Some(r)
                         }
-                        self.pool.empties();
-                        super::files_card::empties();
-                    },
-                );
-                if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
-                    // Typeless shows as all of its family; only what other families read is lost.
-                    casts = Cow::Borrowed(&[]);
-                    used = family(format);
-                    if let Ok(Some((r, b, l))) = self.pool.create_placed(&desc(used, flags), flags, &[]) {
-                        lease = Some(l);
-                        placed_bytes = b;
-                        made = Ok(Some(r));
-                    } else {
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(r) = retry_rtds {
+                    r
+                } else {
+                    let mut made = card::again(
+                        || create(format, flags, &list),
+                        || {
+                            if let Some(drops) = &self.drops {
+                                drops.drain();
+                            }
+                            self.pool.empties();
+                            super::files_card::empties();
+                        },
+                    );
+                    if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
+                        casts = Cow::Borrowed(&[]);
+                        used = family(format);
                         made = create(used, flags, &[]);
                     }
+                    match made {
+                        Ok(Some(r)) => r,
+                        Ok(None) => return Err(format!("{title:?}: nothing came back")),
+                        Err(e) => return Err(format!("{title:?} as format {used}: {e}")),
+                    }
                 }
-                match made {
-                    Ok(Some(r)) => r,
-                    Ok(None) => return Err(format!("{title:?}: nothing came back")),
-                    Err(e) => return Err(format!("{title:?} as format {used}: {e}")),
+            }
+        } else {
+            let first_placed = if force_dedicated {
+                Ok(None)
+            } else {
+                self.pool.create_placed(&desc(format, flags), flags, &list)
+            };
+            if let Ok(Some((r, b, l))) = first_placed {
+                lease = Some(l);
+                placed_bytes = b;
+                r
+            } else {
+                // If `CreatePlacedResource2` rejected `casts` (e.g. E_INVALIDARG on cast list), retry placed with
+                // `family(format)` BEFORE falling back to standalone committed `CreateCommittedResource3`.
+                let retry_placed = if !force_dedicated && first_placed.is_err() && !casts.is_empty() {
+                    let fam = family(format);
+                    match self.pool.create_placed(&desc(fam, flags), flags, &[]) {
+                        Ok(Some((r, b, l))) => {
+                            casts = Cow::Borrowed(&[]);
+                            used = fam;
+                            lease = Some(l);
+                            placed_bytes = b;
+                            Some(r)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(r) = retry_placed {
+                    r
+                } else {
+                    let mut made = card::again(
+                        || create(format, flags, &list),
+                        || {
+                            if let Some(drops) = &self.drops {
+                                drops.drain();
+                            }
+                            self.pool.empties();
+                            super::files_card::empties();
+                        },
+                    );
+                    if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
+                        // Typeless shows as all of its family; only what other families read is lost.
+                        casts = Cow::Borrowed(&[]);
+                        used = family(format);
+                        if !force_dedicated
+                            && let Ok(Some((r, b, l))) = self.pool.create_placed(&desc(used, flags), flags, &[])
+                        {
+                            lease = Some(l);
+                            placed_bytes = b;
+                            made = Ok(Some(r));
+                        } else {
+                            made = create(used, flags, &[]);
+                        }
+                    }
+                    match made {
+                        Ok(Some(r)) => r,
+                        Ok(None) => return Err(format!("{title:?}: nothing came back")),
+                        Err(e) => return Err(format!("{title:?} as format {used}: {e}")),
+                    }
                 }
             }
         };
         // Wave D2.5.3: protect standalone committed RT/DS render targets (`TARGET | DEPTH`, ~1,079 MiB at 720p) with
         // `D3D12_RESIDENCY_PRIORITY_HIGH` so WDDM never evicts active G-buffer/depth/lighting/reflection targets
-        // ahead of `LOW`-priority streamed `files_card` heaps. (Placed resources inherit priority from their `TexPool` heap.)
+        // ahead of `LOW`-priority streamed `files_card` heaps. (Placed/aliased resources inherit priority from their heap.)
         if lease.is_none()
+            && rtds_lease.is_none()
             && flags & (TARGET | DEPTH) != 0
             && let Ok(base) = self.cards.device.cast::<ID3D12Device>()
         {
@@ -1636,9 +1774,14 @@ impl Textures {
             // SAFETY: a texture just made; the name is copied.
             let _ = unsafe { resource.SetName(&name) };
         }
+        // Phase 5A pooled RTs are already initialized into `D3D12_BARRIER_LAYOUT_COMMON` at creation time;
+        // only Phase 5B aliased RTs defer initialization to their first `UNDEFINED + DISCARD` / zero-init pass.
+        let needs_init = rtds_lease.as_ref().is_some_and(RtdsLease::is_aliased);
         Ok(Tex {
             resource,
             _placed: lease,
+            _rtds_lease: rtds_lease,
+            needs_init: AtomicBool::new(needs_init),
             id,
             title: Shape { mips, ..title },
             format: used,
@@ -1974,6 +2117,7 @@ impl Textures {
     }
 
     fn retire(&self, t: Arc<Tex>) {
+        self.alias.forget_texture(t.id);
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);
@@ -2172,6 +2316,7 @@ impl Textures {
                 .values()
                 .filter(|t| {
                     t._placed.is_none()
+                        && t._rtds_lease.is_none()
                         && t.flags & (TARGET | DEPTH) != 0
                         && t.bytes >= COLD_RTDS_MIN_BYTES
                         && !t.residency_low.load(Relaxed)
@@ -2266,12 +2411,24 @@ impl Textures {
         self.release_gone(done, true);
         if card::short() || now.is_multiple_of(30) {
             // Respect `card::is_done_with` (1.5 s under `short`, 5 s healthy) and offload empty heap COM drops.
-            let gone = self.pool.take_tidy(false);
+            let mut gone = self.pool.take_tidy(false);
+            let min_age = if card::short() { Duration::from_millis(1500) } else { Duration::from_secs(5) };
+            let (rtds_gone, _) = self.alias.take_trimmed_empties(min_age, 1);
+            gone.extend(rtds_gone);
             if let Some(drops) = &self.drops {
                 drops.release_heaps(gone);
             } else {
                 drop(gone);
             }
+        }
+        // Wave D2.9 (`P5`): 1) immediately promote any aliased texture that tripped the pre-clear safety net;
+        // 2) once 60 clean frames prove disjoint transient RT/DS lifetimes, atomically repack into Alias Heaps.
+        let fallbacks = self.alias.take_pending_fallbacks();
+        if !fallbacks.is_empty() {
+            self.promote_alias_fallbacks(&fallbacks);
+        }
+        if let Some((placements, slab_sizes)) = self.alias.end_frame(now) {
+            self.apply_alias_repack(&placements, &slab_sizes);
         }
         if cold_rtds_demote_on()
             && card::residency_priority_on()
@@ -2280,6 +2437,121 @@ impl Textures {
         {
             let min_idle = cold_rtds_idle_frames(card::physical_overflow_bytes());
             self.demote_cold_rtds(now, min_idle);
+        }
+    }
+
+    /// Reverts any aliased RT/DS object that experienced an unexpected pre-clear read back to dedicated committed storage
+    /// under `Submission::still` (zero in-flight lists, views detached, zero corruption).
+    fn promote_alias_fallbacks(&self, fallbacks: &[(usize, u32)]) {
+        let Some(room) = self.room.get() else { return };
+        let old_ids: HashSet<u32> = fallbacks.iter().map(|&(_, id)| id).collect();
+        if room(&old_ids).is_err() {
+            return;
+        }
+        for &(object, expected_id) in fallbacks {
+            let Some(old) = self.get_raw(object).filter(|t| t.id == expected_id && t.is_aliased()) else { continue };
+            let Ok(mut replacement) = self.make_placed_mode(old.title, None, true) else { continue };
+            replacement.laid = old.laid;
+            replacement.twin_object.store(object, Release);
+            let replacement = Arc::new(replacement);
+            let old_removed = {
+                let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+                if live.by_object.get(&object).is_none_or(|cur| cur.id != expected_id) {
+                    continue;
+                }
+                match live.publish(object, &replacement, self.opt2) {
+                    Published::New { replaced } => replaced,
+                    Published::Already(_) => None,
+                }
+            };
+            if let Some(tell) = self.born.get() {
+                tell(object);
+            }
+            if let Some(prev) = old_removed {
+                self.retire(prev);
+            }
+        }
+    }
+
+    /// Atomically migrates proven disjoint transient RT/DS targets into overlapping physical Alias Heaps under `Submission::still`.
+    fn apply_alias_repack(&self, placements: &[PlannedPlacement], slab_sizes: &[u64]) {
+        let Some(room) = self.room.get() else { return };
+        // Snapshot still-live targets matching the exact proven `tex_id` and eligible criteria.
+        let mut live_targets: Vec<(PlannedPlacement, Arc<Tex>)> = Vec::with_capacity(placements.len());
+        {
+            let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+            for &p in placements {
+                if let Some(t) = live.by_object.get(&p.object)
+                    && t.id == p.tex_id
+                    && !t.is_aliased()
+                    && t.in_place.is_none()
+                    && !t.has_twins()
+                    && t.title.samples == 1
+                    && t.title.mips == 1
+                    && t.flags & (TARGET | DEPTH) != 0
+                {
+                    live_targets.push((p, t.clone()));
+                }
+            }
+        }
+        if live_targets.len() < 2 {
+            return;
+        }
+        let Ok(slabs) = self.alias.allocate_alias_slabs(slab_sizes) else { return };
+        let old_ids: HashSet<u32> = live_targets.iter().map(|(_, t)| t.id).collect();
+        if room(&old_ids).is_err() {
+            return;
+        }
+        let mut swapped = 0usize;
+        let mut logical_sum = 0u64;
+        let mut retired_now: Vec<Arc<Tex>> = Vec::with_capacity(live_targets.len());
+        for (p, old) in live_targets {
+            let Some(&(slab_id, ref heap, _)) = slabs.get(p.slab_idx) else { continue };
+            let Ok(mut new_tex) = self.make_placed_mode(old.title, Some((slab_id, heap, p.offset, p.bytes)), false) else {
+                continue;
+            };
+            new_tex.laid = old.laid;
+            new_tex.twin_object.store(p.object, Release);
+            let new_id = new_tex.id;
+            let new_tex = Arc::new(new_tex);
+            let replaced = {
+                let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+                if live.by_object.get(&p.object).is_none_or(|cur| cur.id != old.id) {
+                    continue;
+                }
+                match live.publish(p.object, &new_tex, self.opt2) {
+                    Published::New { replaced } => replaced,
+                    Published::Already(_) => None,
+                }
+            };
+            if let Some(prev) = replaced {
+                self.alias.mark_aliased(old.id, new_id);
+                if let Some(tell) = self.born.get() {
+                    tell(p.object);
+                }
+                logical_sum += p.bytes;
+                swapped += 1;
+                // Because `Submission::still` proved 0 in-flight lists and detached views, release immediately if unheld,
+                // else fall back to standard `retire`.
+                if Arc::strong_count(&prev) == 1 {
+                    retired_now.push(prev);
+                } else {
+                    self.retire(prev);
+                }
+            }
+        }
+        let phys_sum: u64 = slabs.iter().map(|s| s.2).sum();
+        drop(slabs);
+        drop(retired_now);
+        if swapped > 0 {
+            tracing::info!(
+                swapped,
+                slabs = slab_sizes.len(),
+                logical_mib = logical_sum >> 20,
+                physical_mib = phys_sum >> 20,
+                saved_mib = logical_sum.saturating_sub(phys_sum) >> 20,
+                "PC renderer: alias_heap repacked transient RT/DS targets"
+            );
         }
     }
 
@@ -2310,15 +2582,17 @@ impl Textures {
         }
     }
 
-    /// The bytes of those that are there.
+    /// The bytes of those that are there (counting aliased RT/DS slabs strictly once by physical footprint).
     pub(super) fn bytes_there(&self) -> u64 {
         let live = self.live.read().unwrap_or_else(|e| e.into_inner());
-        if self.counts.twins.load(Relaxed) == 0
-            && let Some(index) = &live.index
-        {
-            return index.bytes;
-        }
-        live.by_object.values().map(|t| t.total_bytes()).sum()
+        let alias_st = self.alias.alias_stats();
+        let non_aliased: u64 = live
+            .by_object
+            .values()
+            .filter(|t| !t.is_aliased())
+            .map(|t| t.total_bytes())
+            .sum();
+        non_aliased + alias_st.alias_physical_bytes
     }
 
     pub(crate) fn line(&self) -> String {
@@ -2333,8 +2607,8 @@ impl Textures {
                 (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64),
                 |(n, all, rn, rb, cn, cb, on, ob), t| {
                     let tb = t.total_bytes();
-                    if t._placed.is_some() {
-                        (n + 1, all + tb, rn, rb, cn, cb, on, ob)
+                    if t._placed.is_some() || t._rtds_lease.is_some() {
+                        (n + 1, all + if t.is_aliased() { 0 } else { tb }, rn, rb, cn, cb, on, ob)
                     } else if t.flags & (TARGET | DEPTH) != 0 {
                         let cold = t.residency_low.load(Relaxed);
                         (n + 1, all + tb, rn + 1, rb + tb, cn + u64::from(cold), cb + if cold { tb } else { 0 }, on, ob)
@@ -2344,13 +2618,25 @@ impl Textures {
                 },
             );
         let (placed_alive, pool_heaps, pool_bytes, pool_free) = self.pool.stats();
+        let a_st = self.alias.alias_stats();
+        let physical_bytes = bytes + a_st.alias_physical_bytes;
         format!(
-            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free; alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks; committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out); {} MiB retired, {} allocation queries reused",
-            bytes >> 20,
+            physical_bytes >> 20,
             pool_bytes >> 20,
             pool_free >> 20,
+            a_st.pool_heaps,
+            a_st.pool_committed_bytes >> 20,
+            a_st.pool_slack_bytes >> 20,
+            a_st.alias_textures,
+            a_st.alias_heaps,
+            a_st.alias_logical_bytes >> 20,
+            a_st.alias_physical_bytes >> 20,
+            a_st.alias_saved_bytes >> 20,
+            a_st.alias_barriers,
+            a_st.fallback_promotions,
             rt_ds_bytes >> 20,
             cold_bytes >> 20,
             c.demoted_rtds.load(Relaxed),
@@ -2705,8 +2991,9 @@ mod tests {
             let b = srv._placed.as_ref().expect("placed srv").bucket;
             assert!(b >= 3, "read-only SRV must use NORMAL TexPool bucket 3..6, got {b}");
         }
-        let cold_rt_shape = words(3, 1024, 1024, 1, 1, 28, 1, TARGET); // 4 MiB RT -> committed, eligible for cold demotion
-        let hot_rt_shape = words(3, 1024, 1024, 1, 1, 28, 1, TARGET);
+        // 2x MSAA standalone committed RTs (single-sample RTs pack into Wave D2.9 Phase 5A `RtdsPool`).
+        let cold_rt_shape = words(3, 1024, 1024, 1, 1, 28, 2, TARGET); // 8 MiB MSAA RT -> committed, eligible for cold demotion
+        let hot_rt_shape = words(3, 1024, 1024, 1, 1, 28, 2, TARGET);
         let cold_rt = all.of(0xC002, &cold_rt_shape).expect("cold rt");
         let hot_rt = all.of(0xC003, &hot_rt_shape).expect("hot rt");
         assert!(cold_rt.bytes >= COLD_RTDS_MIN_BYTES && !cold_rt.residency_low.load(Relaxed));
@@ -2955,9 +3242,9 @@ mod tests {
 
         let Some(gpu) = Gpu::get() else { return };
         let all = Textures::with_async_drop(&gpu.device, true).unwrap();
-        // 1. Standalone 2 MiB RT target demotes after 600 idle frames when over physical, promotes on touch,
+        // 1. Standalone 2x MSAA committed RT target demotes after 600 idle frames when over physical, promotes on touch,
         // and becomes permanently immune after 2 repromotes (Wave D2.8a: reverted 300 -> 600 to prevent repromote churn).
-        let rt_desc = words(3, 1024, 512, 1, 1, 28, 1, TARGET);
+        let rt_desc = words(3, 1024, 512, 1, 1, 28, 2, TARGET);
         let rt = all.of(0x9001, &rt_desc).expect("2 MiB RT");
         assert!(rt._placed.is_none() && rt.bytes >= COLD_RTDS_MIN_BYTES);
         assert_eq!(all.demote_cold_rtds(310, cold_rtds_idle_frames(16 << 20)), 0, "must not demote prematurely at 310 f");
@@ -3009,5 +3296,39 @@ mod tests {
             drops.drain();
         }
         assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn wave_d29_textures_rtds_pool_and_repack_parity() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let rt_shape = words(3, 1024, 1024, 1, 1, 28, 1, TARGET);
+        let t1 = all.of(0xD291, &rt_shape).expect("rt1");
+        let t2 = all.of(0xD292, &rt_shape).expect("rt2");
+        let alias_on = super::super::alias_heap::alias_mode() != AliasMode::Off;
+        assert_eq!(t1.is_rtds_placed(), alias_on, "1024x1024 RT placement must match LARP_PC_RTDS_ALIAS");
+        assert_eq!(t2.is_rtds_placed(), alias_on);
+        assert!(!t1.needs_init(), "Phase 5A pooled RTs are initialized into COMMON at creation time");
+
+        // Pooled RT/DS textures MUST be excluded from reactive W0 cold demotion.
+        let demoted = all.demote_cold_rtds(all.current_frame() + 2_000, 1);
+        if alias_on {
+            assert_eq!(demoted, 0, "pooled/aliased RT/DS textures must skip reactive W0 cold demotion");
+        }
+
+        // Physical bytes_there() stays strictly accurate across live textures and drops cleanly.
+        assert!(all.bytes_there() >= t1.bytes + t2.bytes);
+        drop(t1);
+        drop(t2);
+        all.let_go(0xD291, 0);
+        all.let_go(0xD292, 0);
+        for _ in 0..(FRAMES + 1) {
+            all.frame();
+        }
+        if let Some(drops) = &all.drops {
+            drops.drain();
+        }
+        let complaints = gpu.complaints();
+        assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
     }
 }

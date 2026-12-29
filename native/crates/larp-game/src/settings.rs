@@ -639,6 +639,40 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
     of.iter().any(|v| v.eq_ignore_ascii_case(value))
 }
 
+/// Genuine RAGE graphics pass and quality fields in [`SETTINGS`] that carry a
+/// measurable VRAM or GPU pass footprint while preserving 100% native Series S defaults.
+pub const PICTURE_RAGE_PASS_KEYS: &[&str] = &[
+    "global_illumination_quality",
+    "reflection_quality",
+    "rt_local_shadows",
+    "rt_directional_shadows",
+    "rt_dynamic_shadows",
+    "rt_lod_light_shadows",
+    "bvh_quality",
+    "volumetrics_quality",
+    "volumetrics_lighting_quality",
+    "volumetrics_raymarch_resolution_unclamped",
+    "directional_shadow_quality",
+    "local_shadow_quality",
+    "shadow_soft_shadows",
+    "shadow_alpha_shadow_quality",
+    "shadow_particle_shadows",
+    "shadow_long_shadows",
+    "shadow_grass_shadows",
+    "subsurface_scatter_quality",
+    "water_quality",
+    "water_lighting_quality",
+    "mirror_quality",
+    "ssro_sample_count",
+    "texture_streaming_quality",
+    "decoration_resolution_shift",
+];
+
+/// Whether `key` is a genuine RAGE pass/quality field surfaced for granular control.
+pub fn is_rage_pass_cvar(key: &str) -> bool {
+    PICTURE_RAGE_PASS_KEYS.contains(&key)
+}
+
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
 pub const TEQUILAS: usize = 124;
 
@@ -1925,5 +1959,18 @@ mod tests {
             assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
         }
+    }
+
+    #[test]
+    fn wave_d29_rage_pass_cvars_exist_with_series_s_defaults() {
+        assert!(!PICTURE_RAGE_PASS_KEYS.is_empty());
+        for &key in PICTURE_RAGE_PASS_KEYS {
+            assert!(is_rage_pass_cvar(key), "{key}");
+            let s = SETTINGS[..TEQUILAS].iter().find(|s| s.key == key).expect(key);
+            assert!(matches!(s.target, Target::Field { .. }), "{key} must map to a real RAGE block field");
+            assert_eq!(s.target.layer_default(), None, "{key} must preserve native Series S / title default");
+            assert!(s.choices.len() >= 2, "{key}");
+        }
+        assert!(!is_rage_pass_cvar("bounced_light_detail"));
     }
 }

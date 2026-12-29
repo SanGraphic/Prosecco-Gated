@@ -28,6 +28,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -270,8 +271,156 @@ fn placement() -> Placement {
             of = allowed.count_ones(),
             "threads: the processors each kind is held on (-: any)"
         );
+        let _ = zen4_profile();
         chosen
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Zen4SingleCcdProfile {
+    phys_cores: usize,
+    logical_cores: usize,
+    render_cpus: Vec<u32>,
+    bg_cpus: Vec<u32>,
+}
+
+fn zen4_enabled(asked: Option<&str>) -> bool {
+    !off(asked)
+}
+
+fn zen4_placement_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| zen4_enabled(std::env::var("LARP_ZEN4_PLACEMENT").ok().as_deref()))
+}
+
+/// Detects homogeneous single-CCD 6..=8 physical-core SMT topologies (1 L3 domain, `logical == 2 * physical`).
+/// Auto-bypasses when disabled (`LARP_ZEN4_PLACEMENT=0`), `<= 4` physical cores, hybrid CPUs, or multi-CCD.
+fn zen4_single_ccd_profile(
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+    allowed: u64,
+    mode: Mode,
+    enabled: bool,
+) -> Option<Zen4SingleCcdProfile> {
+    if !enabled || matches!(mode, Mode::Free | Mode::Title) || cores.is_empty() || allowed == 0 {
+        return None;
+    }
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    if !cores.iter().all(|&(class, _)| class == fastest) {
+        return None;
+    }
+    let mut active: Vec<u64> = cores
+        .iter()
+        .filter_map(|&(_, mask)| {
+            let m = mask & allowed;
+            (m != 0).then_some(m)
+        })
+        .collect();
+    let phys_cores = active.len();
+    if !(6..=8).contains(&phys_cores) {
+        return None;
+    }
+    if !active.iter().all(|&m| m.count_ones() == 2) {
+        return None;
+    }
+    let logical_cores = phys_cores * 2;
+    let active_mask = active.iter().fold(0u64, |all, &m| all | m);
+    let l3_domains: Vec<u64> = caches
+        .iter()
+        .filter(|c| c.0 != 0 && (c.1 & active_mask) != 0)
+        .map(|c| c.1)
+        .collect();
+    if l3_domains.len() != 1 || (l3_domains[0] & active_mask) != active_mask {
+        return None;
+    }
+    active.sort_unstable_by_key(|m| m.trailing_zeros());
+    let mut render_cpus = Vec::with_capacity(phys_cores - 1);
+    let mut bg_cpus = Vec::with_capacity(phys_cores + 1);
+    for (idx, &m) in active.iter().enumerate() {
+        let primary = m.trailing_zeros();
+        let sibling = (m & !(1u64 << primary)).trailing_zeros();
+        if idx + 1 < phys_cores {
+            render_cpus.push(primary);
+            bg_cpus.push(sibling);
+        } else {
+            bg_cpus.push(primary);
+            bg_cpus.push(sibling);
+        }
+    }
+    bg_cpus.sort_unstable();
+    Some(Zen4SingleCcdProfile { phys_cores, logical_cores, render_cpus, bg_cpus })
+}
+
+fn zen4_profile() -> Option<&'static Zen4SingleCcdProfile> {
+    static PROFILE: OnceLock<Option<Zen4SingleCcdProfile>> = OnceLock::new();
+    PROFILE
+        .get_or_init(|| {
+            if !zen4_placement_enabled() {
+                return None;
+            }
+            let mode = asked();
+            let (mut allowed, mut system) = (0usize, 0usize);
+            // SAFETY: this process, and room for both answers.
+            if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0 {
+                return None;
+            }
+            let (cores, caches) = topology();
+            let profile = zen4_single_ccd_profile(&cores, &caches, allowed as u64, mode, true);
+            if let Some(ref p) = profile {
+                let fmt = |cpus: &[u32]| cpus.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                tracing::info!(
+                    "placement: zen4-single-ccd {}C/{}T render=[{}] bg=[{}]",
+                    p.phys_cores,
+                    p.logical_cores,
+                    fmt(&p.render_cpus),
+                    fmt(&p.bg_cpus),
+                );
+            }
+            profile
+        })
+        .as_ref()
+}
+
+static RENDER_WORKER_IDX: AtomicUsize = AtomicUsize::new(0);
+static BG_WORKER_IDX: AtomicUsize = AtomicUsize::new(0);
+
+fn set_ideal_processor(thread: HANDLE, cpu: u32) {
+    if cpu < 64 {
+        // SAFETY: valid thread handle of this process and a valid processor index in group 0.
+        unsafe { SetThreadIdealProcessor(thread, cpu) };
+    }
+}
+
+/// Returns `true` when Zen 4 single-CCD soft placement (`LARP_ZEN4_PLACEMENT`) is active.
+pub(crate) fn zen4_placement_active() -> bool {
+    zen4_profile().is_some()
+}
+
+/// Biases a render/present/recording worker `thread` onto physical cores `0..(phys_cores - 1)` via soft `SetThreadIdealProcessor`.
+pub(crate) fn bias_render_thread_on(thread: HANDLE, worker_idx: usize) {
+    if let Some(profile) = zen4_profile() {
+        let cpu = profile.render_cpus[worker_idx % profile.render_cpus.len()];
+        set_ideal_processor(thread, cpu);
+    }
+}
+
+/// Biases the calling render/present/recording worker onto physical cores `0..(phys_cores - 1)` via soft `SetThreadIdealProcessor`.
+pub(crate) fn bias_render_thread(worker_idx: usize) {
+    // SAFETY: the calling thread.
+    bias_render_thread_on(unsafe { GetCurrentThread() }, worker_idx);
+}
+
+/// Biases the calling background worker (decode, `pc-ahead`, async drop) onto the last physical core + SMT siblings
+/// at `THREAD_PRIORITY_BELOW_NORMAL` when Zen 4 single-CCD placement is active.
+pub(crate) fn bias_background_thread(worker_idx: usize) {
+    if let Some(profile) = zen4_profile() {
+        let cpu = profile.bg_cpus[worker_idx % profile.bg_cpus.len()];
+        // SAFETY: the calling thread.
+        let me = unsafe { GetCurrentThread() };
+        set_ideal_processor(me, cpu);
+        // SAFETY: the calling thread.
+        unsafe { SetThreadPriority(me, THREAD_PRIORITY_BELOW_NORMAL) };
+    }
 }
 
 /// The thread stays on these processors.
@@ -325,12 +474,17 @@ pub(crate) fn begins(thread: HANDLE, what: Option<usize>) {
         hold(thread, mask);
     } else if let Some(mask) = at.recording.filter(|_| draws(what)).or(at.better) {
         prefer(thread, mask);
+    } else if draws(what) {
+        bias_render_thread_on(thread, RENDER_WORKER_IDX.fetch_add(1, Relaxed));
     }
     full_speed(thread);
 }
 
 /// The calling thread is one of the renderer's that a frame waits for.
 pub(crate) fn in_front() {
+    thread_local! {
+        static RENDER_BIASED: Cell<bool> = const { Cell::new(false) };
+    }
     // SAFETY: the calling thread.
     let me = unsafe { GetCurrentThread() };
     match placement().ours {
@@ -338,7 +492,12 @@ pub(crate) fn in_front() {
             hold(me, mask);
             full_speed(me);
         }
-        None => begins(me, None),
+        None => {
+            if !RENDER_BIASED.replace(true) {
+                bias_render_thread(RENDER_WORKER_IDX.fetch_add(1, Relaxed));
+            }
+            begins(me, None);
+        }
     }
 }
 
@@ -382,12 +541,32 @@ pub(crate) fn first() {
 }
 
 // What a thread had before it went [`behind`], while it is there.
-thread_local! { static BEFORE: Cell<usize> = const { Cell::new(0) } }
+thread_local! {
+    static BEFORE: Cell<usize> = const { Cell::new(0) };
+    static BEFORE_IDEAL: Cell<u32> = const { Cell::new(u32::MAX) };
+}
 
 /// Whether the calling thread's work can wait. While one plays it goes to the processors the game's threads leave free, and back for the rest: when a
 /// world is loaded everything waits for it.
 pub(crate) fn behind(can_wait: bool) {
-    let Some(mask) = placement().behind else { return };
+    let Some(mask) = placement().behind else {
+        if let Some(profile) = zen4_profile() {
+            let there = can_wait && super::jobs::plays();
+            if there && BEFORE_IDEAL.get() == u32::MAX {
+                let cpu = profile.bg_cpus[BG_WORKER_IDX.fetch_add(1, Relaxed) % profile.bg_cpus.len()];
+                // SAFETY: the calling thread.
+                let prev = unsafe { SetThreadIdealProcessor(GetCurrentThread(), cpu) };
+                if prev != u32::MAX {
+                    BEFORE_IDEAL.set(prev);
+                }
+            } else if !there && BEFORE_IDEAL.get() != u32::MAX {
+                let prev = BEFORE_IDEAL.replace(u32::MAX);
+                // SAFETY: the calling thread.
+                unsafe { SetThreadIdealProcessor(GetCurrentThread(), prev) };
+            }
+        }
+        return;
+    };
     let (before, there) = (BEFORE.get(), can_wait && super::jobs::plays());
     if there == (before != 0) {
         return;
@@ -656,5 +835,52 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn wave_d29_zen4_single_ccd_profile_and_killswitch() {
+        // 6C/12T single-CCD Zen 4 (e.g. Ryzen 5 8645HS): hard masks remain None; soft ideal processors split cleanly.
+        let c6 = cores(0, 0, 6, 2);
+        let l3_6 = [(16, 0x0FFF)];
+        assert_eq!(select(&c6, &l3_6, 0x0FFF, Mode::Auto), Placement::default());
+        let p6 = zen4_single_ccd_profile(&c6, &l3_6, 0x0FFF, Mode::Auto, true).expect("6C/12T single-CCD profile");
+        assert_eq!(p6.phys_cores, 6);
+        assert_eq!(p6.logical_cores, 12);
+        assert_eq!(p6.render_cpus, vec![0, 2, 4, 6, 8]);
+        assert_eq!(p6.bg_cpus, vec![1, 3, 5, 7, 9, 10, 11]);
+
+        // 8C/16T single-CCD Zen 4: physical cores 0..7 -> render [0,2,4,6,8,10,12], bg [1,3,5,7,9,11,13,14,15].
+        let c8 = cores(0, 0, 8, 2);
+        let l3_8 = [(32, 0xFFFF)];
+        let p8 = zen4_single_ccd_profile(&c8, &l3_8, 0xFFFF, Mode::Auto, true).expect("8C/16T single-CCD profile");
+        assert_eq!(p8.phys_cores, 8);
+        assert_eq!(p8.logical_cores, 16);
+        assert_eq!(p8.render_cpus, vec![0, 2, 4, 6, 8, 10, 12]);
+        assert_eq!(p8.bg_cpus, vec![1, 3, 5, 7, 9, 11, 13, 14, 15]);
+
+        // <= 4C auto-bypass.
+        let c4 = cores(0, 0, 4, 2);
+        assert_eq!(zen4_single_ccd_profile(&c4, &[(16, 0xFF)], 0xFF, Mode::Auto, true), None);
+
+        // Multi-CCD (2x6C/12T, 2 L3 domains) auto-bypass & leaves existing multi-CCD placement untouched.
+        let c12_dual_ccd = cores(0, 0, 12, 2);
+        let l3_dual = [(32, 0x0FFF), (32, 0xFF_F000)];
+        assert_eq!(zen4_single_ccd_profile(&c12_dual_ccd, &l3_dual, 0xFF_FFFF, Mode::Auto, true), None);
+        assert_eq!(select(&c12_dual_ccd, &l3_dual, 0xFF_FFFF, Mode::Auto).bound, Some(0x0FFF));
+
+        // Hybrid P+E CPU auto-bypass.
+        let hybrid = [cores(1, 0, 6, 2), cores(0, 12, 8, 1)].concat();
+        assert_eq!(zen4_single_ccd_profile(&hybrid, &[(24, 0xF_FFFF)], 0xF_FFFF, Mode::Auto, true), None);
+
+        // Mode::Free / Mode::Title bypass.
+        assert_eq!(zen4_single_ccd_profile(&c6, &l3_6, 0x0FFF, Mode::Free, true), None);
+        assert_eq!(zen4_single_ccd_profile(&c6, &l3_6, 0x0FFF, Mode::Title, true), None);
+
+        // Kill-switch LARP_ZEN4_PLACEMENT=0.
+        assert!(zen4_enabled(None));
+        assert!(zen4_enabled(Some("1")));
+        assert!(!zen4_enabled(Some("0")));
+        assert!(!zen4_enabled(Some("false")));
+        assert_eq!(zen4_single_ccd_profile(&c6, &l3_6, 0x0FFF, Mode::Auto, false), None);
     }
 }

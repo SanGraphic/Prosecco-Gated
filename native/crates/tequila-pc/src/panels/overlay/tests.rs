@@ -18,7 +18,7 @@ fn facts() -> Facts {
         each: Some(Each { draws: 5312.0, late: 0.0, held }),
         pipelines: 8421,
         card: Some([[gb(8.6), gb(11.0)], [gb(0.7), gb(15.6)]]),
-        kept: Kept { files: gb(4.1), free: gb(0.3), drawn: gb(1.7), buffers: gb(1.9), rays: gb(0.2) },
+        kept: Kept { files: gb(4.1), free: gb(0.3), drawn: gb(1.7), buffers: gb(1.9), rays: gb(0.2), ..Default::default() },
         memory: Some(Memory { game: gb(9.4), committed: gb(14.2), free: gb(12.6), all: gb(31.2), left: gb(30.1) }),
         warm: Some(("64 °C".into(), temps::Heat::Normal)),
         specs: ["CPU RYZEN 7 7800X3D 8-CORE", "CPU 4.85 GHZ  16 THREADS", "RAM 31 GB  6000 MT/S  2 STICKS", "GPU GEFORCE RTX 5070  12 GB"].map(str::to_owned).to_vec(),
@@ -57,7 +57,12 @@ fn only_what_is_known_has_a_line() {
     assert!(!said.iter().any(|(name, _)| ["FRAME GEN", "THIS PANEL"].contains(name)), "{said:?}");
     let below = values(&all.below);
     assert_eq!(below[..2], [("HELD UP, ALL THREADS", "7.5 MS"), ("WAITS FOR GPU", "5.2 MS")]);
-    assert!(below.contains(&("FILES' TEXTURES", "4.10 GB")) && below.contains(&("NAMED BY NO POOL", "0.60 GB")), "{below:?}");
+    assert!(
+        below.contains(&("FILES' TEXTURES", "4.10 GB"))
+            && below.contains(&("RAY TRACING", "0.20 GB"))
+            && below.contains(&("NAMED BY NO POOL", "0.40 GB")),
+        "{below:?}"
+    );
     // Before there is a frame or a card there is little to say, and nothing is divided by nought.
     let none = Facts::default().stats(&look);
     assert_eq!(values(&none.rows)[..3], [("FPS", "-"), ("FRAME", "-"), ("LONGEST", "-")]);
@@ -131,4 +136,24 @@ fn pictures_of_both_sizes() {
             std::fs::write(folder.join(format!("{name}-{}.png", picture[1])), render::pictures::png(size, &texels)).unwrap();
         }
     }
+}
+
+#[test]
+fn wave_d29_overlay_renders_typed_pool_slack_and_rt_refit_rows() {
+    let mut f = facts();
+    f.kept.stream_used = 1400 << 20;
+    f.kept.stream_cap = 1500 << 20;
+    f.kept.stream_slack = 100 << 20;
+    f.kept.alias_physical = 220 << 20;
+    f.kept.alias_saved = 280 << 20;
+    f.kept.space_slack = 64 << 20;
+    f.kept.rtds_pool_slack = 32 << 20;
+    f.kept.rt_refits = 850;
+    f.kept.rt_rebuilds = 150;
+    let all = f.stats(&Look::default());
+    let said = values(&all.below);
+    assert!(said.iter().any(|&(k, v)| k == "STREAM POOL" && v.contains("slack 100 MB")), "{said:?}");
+    assert!(said.iter().any(|&(k, v)| k == "ALIAS HEAPS" && v.contains("220 MB") && v.contains("saved 280 MB")), "{said:?}");
+    assert!(said.iter().any(|&(k, v)| k == "POOL SLACK" && v.contains("space 64 MB") && v.contains("rtds 32 MB")), "{said:?}");
+    assert!(said.iter().any(|&(k, v)| k == "RT BLAS REFIT" && v.contains("85%")), "{said:?}");
 }

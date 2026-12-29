@@ -11,9 +11,9 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 
@@ -43,7 +43,7 @@ pub(super) const TOP: u32 = 0;
 const BOTTOM: u32 = 1;
 pub(super) const ALLOW_UPDATE: u32 = 1;
 pub(super) const ALLOW_COMPACTION: u32 = 2;
-const FAST_TRACE: u32 = 4;
+pub(super) const FAST_TRACE: u32 = 4;
 const FAST_BUILD: u32 = 8;
 const PERFORM_UPDATE: u32 = 0x20;
 /// The flags a PC has. (The engine's others are the console's own.)
@@ -163,7 +163,7 @@ impl Geometry {
         if self.of_triangles() { self.0[1] } else { 0 }
     }
     /// The formats of the corners' numbers and of the corners.
-    fn formats(&self) -> (u32, u32) {
+    pub(super) fn formats(&self) -> (u32, u32) {
         (self.0[2] as u32, (self.0[2] >> 32) as u32)
     }
     /// How many numbers of corners and how many corners there are.
@@ -285,6 +285,39 @@ impl Geometry {
     }
 }
 
+/// Structural topology digest for safe smart-refit matching and static BLAS deduplication.
+pub(super) fn topology_hash(geometries: &[Geometry]) -> u64 {
+    let mut sum = Sum::default();
+    sum.write_usize(geometries.len());
+    for g in geometries {
+        let flags = ((g.0[0] >> 32) as u32) & 3;
+        sum.write_u8(u8::from(g.of_triangles()));
+        sum.write_u32(flags);
+        if g.of_triangles() {
+            let (idx_fmt, vtx_fmt) = g.formats();
+            let (idx_cnt, vtx_cnt) = g.counts();
+            sum.write_u32(vtx_cnt);
+            sum.write_u32(vtx_fmt);
+            sum.write_u64(g.stride());
+            sum.write_u32(idx_cnt);
+            sum.write_u32(idx_fmt);
+        } else {
+            sum.write_u64(g.0[1]);
+            sum.write_u64(g.stride());
+        }
+    }
+    sum.finish()
+}
+
+/// Static `of_file` BLAS identity key for deduplicating redundant identical rebuilds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StaticFileKey {
+    pub(super) address: u64,
+    pub(super) topology_hash: u64,
+    pub(super) input_byte_len: u64,
+    pub(super) content_hash: u64,
+}
+
 /// What a structure was built as.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Built {
@@ -295,6 +328,28 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// Consecutive `PERFORM_UPDATE` refits since the last full rebuild (`0` on full build).
+    pub(super) refit_streak: u16,
+    /// Topology hash of the geometries used for the build.
+    pub(super) topology_hash: u64,
+    /// True when built under guarded smart-refit (`0x9`) without `ALLOW_COMPACTION`.
+    pub(super) guarded_no_compact: bool,
+    /// Monotonic per-BLAS build generation to guard deferred static compactions.
+    pub(super) build_gen: u64,
+    /// Static `of_file` dedup key when eligible.
+    pub(super) static_key: Option<StaticFileKey>,
+}
+
+impl Built {
+    pub(super) fn same_descriptor(&self, other: &Built) -> bool {
+        self.compact_floor == other.compact_floor
+            && self.flags == other.flags
+            && self.sum == other.sum
+            && self.small == other.small
+            && self.topology_hash == other.topology_hash
+            && self.guarded_no_compact == other.guarded_no_compact
+            && self.static_key == other.static_key
+    }
 }
 
 /// Memory of one structure.
@@ -349,6 +404,75 @@ pub(super) fn rt_opt() -> bool {
 pub(super) fn hf29_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says("PROSECCO_HF29_RT_GUARD"))
+}
+
+/// Kill switch for Wave D2.9 HF29 smart safe-refit (`PROSECCO_HF29_SMART_REFIT=0` reverts to D2.8 forced full rebuilds).
+pub(super) fn smart_refit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("PROSECCO_HF29_SMART_REFIT"))
+}
+
+/// Maximum consecutive `PERFORM_UPDATE` refits before a clean full rebuild resets BVH AABB bloat (`PROSECCO_HF29_REFIT_PERIOD`, default 64).
+pub(super) fn hf29_refit_period() -> u16 {
+    static PERIOD: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| {
+        std::env::var("PROSECCO_HF29_REFIT_PERIOD")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(64)
+    })
+}
+
+/// Kill switch for static `of_file` BLAS auto-compaction and geometry-key dedup (`PROSECCO_STATIC_BLAS_COMPACT=0` disables).
+pub(super) fn static_blas_compact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("PROSECCO_STATIC_BLAS_COMPACT"))
+}
+
+static RT_POOL_REFITS: AtomicU64 = AtomicU64::new(0);
+static RT_POOL_FULL_REBUILDS: AtomicU64 = AtomicU64::new(0);
+static RT_POOL_STATIC_COMPACTED: AtomicU64 = AtomicU64::new(0);
+static RT_POOL_STATIC_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+static RT_POOL_BENCH_SHRUNK_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RtPoolStats {
+    pub(crate) refits: u64,
+    pub(crate) full_rebuilds: u64,
+    pub(crate) static_compacted: u64,
+    pub(crate) static_saved_bytes: u64,
+    pub(crate) bench_shrunk_bytes: u64,
+}
+
+pub(crate) fn rt_pool_stats() -> RtPoolStats {
+    RtPoolStats {
+        refits: RT_POOL_REFITS.load(Relaxed),
+        full_rebuilds: RT_POOL_FULL_REBUILDS.load(Relaxed),
+        static_compacted: RT_POOL_STATIC_COMPACTED.load(Relaxed),
+        static_saved_bytes: RT_POOL_STATIC_SAVED_BYTES.load(Relaxed),
+        bench_shrunk_bytes: RT_POOL_BENCH_SHRUNK_BYTES.load(Relaxed),
+    }
+}
+
+pub(super) fn note_refit() {
+    RT_POOL_REFITS.fetch_add(1, Relaxed);
+}
+
+pub(super) fn note_full_rebuild() {
+    RT_POOL_FULL_REBUILDS.fetch_add(1, Relaxed);
+}
+
+pub(super) fn note_static_compact(saved_bytes: u64) {
+    RT_POOL_STATIC_COMPACTED.fetch_add(1, Relaxed);
+    if saved_bytes != 0 {
+        RT_POOL_STATIC_SAVED_BYTES.fetch_add(saved_bytes, Relaxed);
+    }
+}
+
+pub(super) fn note_bench_shrunk(bytes: u64) {
+    if bytes != 0 {
+        RT_POOL_BENCH_SHRUNK_BYTES.fetch_add(bytes, Relaxed);
+    }
 }
 
 pub(super) fn cpu_opt() -> bool {
@@ -428,6 +552,60 @@ pub(crate) struct Counts {
     pub(super) early: AtomicU64,
 }
 
+const STATIC_READBACK_SLOTS: usize = 512;
+
+struct StaticReadbackPool {
+    resource: ID3D12Resource,
+    cpu: usize,
+    free_slots: Vec<u16>,
+}
+
+impl StaticReadbackPool {
+    fn new(device: &ID3D12Device) -> Result<Self, String> {
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: (STATIC_READBACK_SLOTS * 8) as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let device10: ID3D12Device10 = device.cast().map_err(err("the device is no ID3D12Device10"))?;
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain readback buffer creation.
+        unsafe { device10.CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut made) }
+            .map_err(err("static compact readback pool"))?;
+        let resource = made.ok_or("no static compact readback pool")?;
+        // SAFETY: debug name on owned COM resource.
+        let _ = unsafe { resource.SetName(w!("static blas compact readbacks")) };
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: readback buffer permanently mapped for host reads after fence retirement.
+        unsafe { resource.Map(0, None, Some(&mut mapped)) }.map_err(err("static compact readback map"))?;
+        if mapped.is_null() {
+            return Err("static compact readback map: null".into());
+        }
+        // SAFETY: newly created buffer, idle before any GPU copy.
+        unsafe { std::ptr::write_bytes(mapped.cast::<u8>(), 0, STATIC_READBACK_SLOTS * 8) };
+        Ok(Self {
+            resource,
+            cpu: mapped as usize,
+            free_slots: (0..STATIC_READBACK_SLOTS as u16).rev().collect(),
+        })
+    }
+}
+
+pub(super) struct PendingStaticCompact {
+    pub(super) source_va: u64,
+    pub(super) original_size: u64,
+    pub(super) build_gen: u64,
+    pub(super) built_frame: u64,
+    pub(super) slot: u16,
+}
+
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
@@ -459,6 +637,10 @@ pub(crate) struct Rays {
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     drops: Option<Drops<ID3D12Resource>>,
+    static_readbacks: Mutex<Option<StaticReadbackPool>>,
+    pending_static_compacts: Mutex<VecDeque<PendingStaticCompact>>,
+    static_compacts_ready: AtomicBool,
+    next_build_gen: AtomicU64,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -787,6 +969,10 @@ impl Rays {
             frame: AtomicU64::new(0),
             old: Mutex::default(),
             drops: if super::dlss_inputs::says("LARP_PC_RAYS_ASYNC_DROP") { Drops::new() } else { None },
+            static_readbacks: Mutex::default(),
+            pending_static_compacts: Mutex::default(),
+            static_compacts_ready: AtomicBool::new(false),
+            next_build_gen: AtomicU64::new(1),
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -801,9 +987,92 @@ impl Rays {
         hf29_on() && hf29_target(self.nvidia, of.kind, of.wanted())
     }
 
-    /// Keep the prior NVIDIA driver workaround for any remaining refits.
+    /// Keep the prior NVIDIA driver workaround for any remaining refits,
+    /// and strip `ALLOW_COMPACTION` at initial build time under smart safe-refit (`0xb -> 0x9`).
     pub(super) fn submitted_flags(&self, of: &Inputs, again: bool) -> u32 {
-        hf29_flags(self.nvidia, of.kind, of.wanted(), again)
+        let wanted = of.wanted();
+        if hf29_on() && smart_refit_on() {
+            hf29_smart_flags(self.nvidia, of.kind, wanted, again, true)
+        } else {
+            hf29_flags(self.nvidia, of.kind, wanted, again)
+        }
+    }
+
+    pub(super) fn frame_now(&self) -> u64 {
+        self.frame.load(Relaxed)
+    }
+
+    pub(super) fn next_build_gen(&self) -> u64 {
+        self.next_build_gen.fetch_add(1, Relaxed)
+    }
+
+    pub(super) fn has_ready_static_compacts(&self) -> bool {
+        self.static_compacts_ready.load(Acquire)
+    }
+
+    pub(super) fn alloc_static_readback(&self) -> Option<(ID3D12Resource, u64, u16)> {
+        let mut guard = self.static_readbacks.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let dev: ID3D12Device = self.device.cast().ok()?;
+            *guard = StaticReadbackPool::new(&dev).ok();
+        }
+        let pool = guard.as_mut()?;
+        let slot = pool.free_slots.pop()?;
+        Some((pool.resource.clone(), u64::from(slot) * 8, slot))
+    }
+
+    pub(super) fn read_static_readback(&self, slot: u16) -> u64 {
+        let guard = self.static_readbacks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_ref() else { return 0 };
+        if usize::from(slot) >= STATIC_READBACK_SLOTS {
+            return 0;
+        }
+        // SAFETY: slot offset lies inside mapped readback buffer; GPU copy has retired.
+        unsafe { ((pool.cpu + usize::from(slot) * 8) as *const u64).read_volatile() }
+    }
+
+    pub(super) fn release_static_readback(&self, slot: u16) {
+        let mut guard = self.static_readbacks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pool) = guard.as_mut() else { return };
+        if usize::from(slot) >= STATIC_READBACK_SLOTS {
+            return;
+        }
+        // SAFETY: slot offset lies inside mapped readback buffer and fence has retired.
+        unsafe { ((pool.cpu + usize::from(slot) * 8) as *mut u64).write(0) };
+        pool.free_slots.push(slot);
+    }
+
+    pub(super) fn queue_static_compact(&self, source_va: u64, original_size: u64, build_gen: u64, slot: u16) {
+        let built_frame = self.frame.load(Relaxed);
+        self.pending_static_compacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(PendingStaticCompact { source_va, original_size, build_gen, built_frame, slot });
+    }
+
+    pub(super) fn take_ready_static_compacts(&self) -> Vec<PendingStaticCompact> {
+        if !self.static_compacts_ready.load(Acquire) {
+            return Vec::new();
+        }
+        let now = self.frame.load(Relaxed);
+        let mut pending = self.pending_static_compacts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ready = Vec::new();
+        while pending.front().is_some_and(|p| p.built_frame + super::field::FRAMES <= now) {
+            if let Some(item) = pending.pop_front() {
+                ready.push(item);
+            }
+        }
+        self.static_compacts_ready.store(pending.front().is_some_and(|p| p.built_frame + super::field::FRAMES <= now), Release);
+        ready
+    }
+
+    pub(super) fn set_static_compact_floor(&self, address: u64, floor: u64) -> bool {
+        let at = address.wrapping_sub(self.structures.va);
+        let mut taken = self.taken();
+        let Some(t) = taken.get_mut(&at) else { return false };
+        let Some(built) = t.built.as_mut() else { return false };
+        built.compact_floor = floor;
+        true
     }
 
     pub(super) fn program(&self, which: Program) -> &ID3D12PipelineState {
@@ -843,13 +1112,30 @@ impl Rays {
     // What the engine asks.
     // -----------------------------------------------------------------------
 
-    /// How big a structure gets.
-    pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
+    /// How big a structure gets for an explicit flag set.
+    pub(super) fn sizes_with_flags(&self, of: &Inputs, geometries: &[Geometry], flags: u32) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
         let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
-        ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+        ask(&self.device, &inputs(of.kind, flags, if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+    }
+
+    /// How big a structure gets. For static `BOTTOM` (`!ALLOW_UPDATE`) queries when `PROSECCO_STATIC_BLAS_COMPACT=1`,
+    /// also accounts for `ALLOW_COMPACTION` prebuild sizing so `room` fits internal auto-compaction (`>= 64 KiB`).
+    pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
+        let base_flags = self.submitted_flags(of, false);
+        let base = self.sizes_with_flags(of, geometries, base_flags);
+        if static_blas_compact_on()
+            && of.kind == BOTTOM
+            && of.wanted() & ALLOW_UPDATE == 0
+            && (base_flags & ALLOW_COMPACTION == 0)
+            && base[0] >= (64 << 10)
+        {
+            let compact = self.sizes_with_flags(of, geometries, FAST_TRACE | ALLOW_COMPACTION);
+            return [base[0].max(compact[0]), base[1].max(compact[1]), base[2].max(compact[2])];
+        }
+        base
     }
 
     /// The same for a description of the engine's. Where none are built those of geometry take nothing: that is the engine's own word for none, and it
@@ -1004,22 +1290,38 @@ impl Rays {
     pub(super) fn updated(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
-        let fast = self.inspect(|taken| {
-            let t = taken.get(&at)?;
-            if t.geometry == top || t.built != Some(built) {
-                return None;
-            }
-            match (beside, t.beside) {
-                (0, None) => Some(NOWHERE),
-                (b, Some((place, have))) if b != 0 && serves(have) => Some(place as u32),
-                _ => None,
-            }
-        });
-        if let Some(place) = fast {
-            self.notes("updated", at, built.flags.into());
-            return place;
+        enum Outcome {
+            Exact(u32),
+            UpdateStreak(u32),
+            Fallback,
         }
-        self.built(address, built, beside, top)
+        let fast = self.inspect(|taken| {
+            let Some(t) = taken.get(&at) else { return Outcome::Fallback };
+            let Some(existing) = t.built else { return Outcome::Fallback };
+            if t.geometry == top || !existing.same_descriptor(&built) {
+                return Outcome::Fallback;
+            }
+            let place = match (beside, t.beside) {
+                (0, None) => NOWHERE,
+                (b, Some((place, have))) if b != 0 && serves(have) => place as u32,
+                _ => return Outcome::Fallback,
+            };
+            if existing == built { Outcome::Exact(place) } else { Outcome::UpdateStreak(place) }
+        });
+        match fast {
+            Outcome::Exact(place) => {
+                self.notes("updated", at, built.flags.into());
+                place
+            }
+            Outcome::UpdateStreak(place) => {
+                if let Some(t) = self.taken().get_mut(&at) {
+                    t.built = Some(built);
+                }
+                self.notes("updated", at, built.flags.into());
+                place
+            }
+            Outcome::Fallback => self.built(address, built, beside, top),
+        }
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
@@ -1070,6 +1372,59 @@ impl Rays {
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
     }
 
+    /// A structure was cloned without compaction (e.g., guarded `0x9` dynamic BLAS).
+    pub(super) fn made_cloned(&self, from: u64, to: u64) {
+        let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
+        self.notes("cloned at", from, self.structures.va + to);
+        let mut taken = self.taken();
+        let Some(&source) = taken.get(&from) else { return };
+        if !taken.contains_key(&to) {
+            return;
+        }
+        if let Some(t) = taken.get_mut(&from) {
+            t.beside = None;
+        }
+        if let Some(t) = taken.get_mut(&to) {
+            if let Some((place, bytes)) = t.beside.take() {
+                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+            }
+            (t.geometry, t.built, t.beside) = (source.geometry, source.built, source.beside);
+        }
+        self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+    }
+
+    /// Moves compacted BLAS state back from `staging_va` onto the engine-referenced `target_va` and shrinks the
+    /// vacated tail of `target_va` inside `Field` so freed tiles return real physical VRAM!
+    pub(super) fn clone_static_back(&self, staging_va: u64, target_va: u64, compact_aligned: u64) {
+        let [staging, target] = [staging_va, target_va].map(|a| a.wrapping_sub(self.structures.va));
+        self.notes("static compact cloned back", staging, target_va);
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        let Some(&staged) = taken.get(&staging) else { return };
+        if !taken.contains_key(&target) {
+            return;
+        }
+        if let Some(t) = taken.get_mut(&staging) {
+            t.beside = None;
+        }
+        let mut shrink: Option<(u64, u64, bool)> = None;
+        if let Some(t) = taken.get_mut(&target) {
+            if let Some((place, bytes)) = t.beside.take() {
+                self.pool.leave(place, bytes, now);
+            }
+            (t.geometry, t.built, t.beside) = (staged.geometry, staged.built, staged.beside);
+            if compact_aligned > 0 && compact_aligned < t.len {
+                shrink = Some((t.len, compact_aligned, !t.dealt));
+                t.len = compact_aligned;
+            }
+        }
+        drop(taken);
+        if let Some((old_len, new_len, release_addresses)) = shrink {
+            self.structures.shrink_tail(target, old_len, new_len, now, release_addresses);
+        }
+        self.places.put((target / ALIGN) as u32, staged.beside.map_or(UNKEPT, |(place, _)| place as u32));
+    }
+
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
     pub(super) fn beside(&self, address: u64) -> Option<u64> {
         self.inspect(|taken| taken.get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place))
@@ -1105,6 +1460,15 @@ impl Rays {
             } else {
                 drop(gone);
             }
+        }
+        let has_ready = self
+            .pending_static_compacts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .front()
+            .is_some_and(|p| p.built_frame + super::field::FRAMES <= now);
+        if has_ready {
+            self.static_compacts_ready.store(true, Release);
         }
     }
 
@@ -1188,6 +1552,17 @@ fn hf29_flags(nvidia: bool, _kind: u32, flags: u32, again: bool) -> u32 {
     if !again { return flags; }
     let mask = if nvidia { ALLOW_COMPACTION } else { 0 };
     (flags & !mask) | PERFORM_UPDATE
+}
+
+/// Wave D2.9 smart safe-refit flags: strips `ALLOW_COMPACTION` at initial build time (`0xb -> 0x9`)
+/// and on refit (`0xb -> 0x29`) when `smart` is enabled for the NVIDIA guarded class.
+pub(super) fn hf29_smart_flags(nvidia: bool, kind: u32, flags: u32, again: bool, smart: bool) -> u32 {
+    if smart && hf29_target(nvidia, kind, flags) {
+        let stripped = flags & !ALLOW_COMPACTION;
+        if again { stripped | PERFORM_UPDATE } else { stripped }
+    } else {
+        hf29_flags(nvidia, kind, flags, again)
+    }
 }
 
 #[test]

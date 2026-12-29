@@ -10,10 +10,14 @@ use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
@@ -22,15 +26,24 @@ use super::fast::{Map, Sum};
 use super::pipelines::{key_into, with_key};
 
 const FILE: &str = "drawn.bin";
-/// In front of the file. Behind it each pipeline: the length of the engine's description (u32), whether it was drawn with the quad mask
-/// (u32), a sum of the description (u64), and the description ([`created`]). Between them, in the same form, lists of what was drawn with in the
-/// minutes before ([`USED`]).
-const TAG: &[u8; 8] = b"HPCDRAW1";
+/// Legacy v1 header tag (auto-migrated seamlessly to [`TAG`] on open with zero data loss).
+const TAG_V1: &[u8; 8] = b"HPCDRAW1";
+/// In front of the v2 file. Behind it each pipeline: the length of the engine's description (u32), kind + metadata flags (u32),
+/// a sum of the description (u64), and the description ([`created`]). Between them, in the same form, lists of what was drawn with
+/// in the minutes before ([`USED`]) and frequency bucket updates ([`HITS_PREFIX`]).
+const TAG: &[u8; 8] = b"HPCDRAW2";
 const BEFORE: usize = 16;
-/// Where others say whether with the quad mask: this is a list of names, behind [`NAMES`].
+/// Where others say whether with the quad mask: this is a list of names, behind [`NAMES`], or hit buckets behind [`HITS_PREFIX`].
 const USED: u32 = 2;
+const KIND_QUAD_BIT: u32 = 1 << 0;
+const KIND_USED_BIT: u32 = 1 << 1;
+const KIND_EARLY_BIT: u32 = 1 << 2;
+const KIND_HIT_SHIFT: u32 = 8;
 /// (No description begins like this: a version of this program that knows no such lists passes over them.)
 const NAMES: [u8; 16] = [0xff; 16];
+const HITS_PREFIX: [u8; 16] = [0xfe; 16];
+/// Maximum number of `first_seen_early` PSOs awaited by the bounded splash spawn-sync.
+pub(crate) const SPAWN_CRITICAL_CAP: usize = 400;
 /// With more than this of lists in it the file is written anew at a start: in the order they say, without them.
 const LISTS: usize = 256 << 10;
 const WAITING: usize = 1024;
@@ -86,9 +99,120 @@ fn sum(words: &[u8]) -> u64 {
     s.finish()
 }
 
+/// Saturating log2 usage bucket for frequency x recency prewarm ordering (`0` if unused, `1..=255` otherwise).
+pub(crate) fn hit_bucket_of(hits: u32) -> u8 {
+    if hits == 0 { 0 } else { (32 - hits.leading_zeros()).min(255) as u8 }
+}
+
+fn encode_pipeline_kind(quad: bool, first_seen_early: bool, hit_bucket: u8) -> u32 {
+    u32::from(quad) | if first_seen_early { KIND_EARLY_BIT } else { 0 } | (u32::from(hit_bucket) << KIND_HIT_SHIFT)
+}
+
+fn decode_pipeline_kind(kind: u32) -> (bool, bool, u8) {
+    ((kind & KIND_QUAD_BIT) != 0, (kind & KIND_EARLY_BIT) != 0, ((kind >> KIND_HIT_SHIFT) & 0xff).max(1) as u8)
+}
+
+/// Returns whether the bounded 1.5 s splash spawn-sync is enabled (`LARP_PC_PSO_BOOT_SYNC=0` disables).
+pub(crate) fn pso_boot_sync_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PC_PSO_BOOT_SYNC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Coordinates the one-shot bounded `1.5 s` splash spawn-sync for `first_seen_early` PSOs.
+pub(crate) struct SpawnCriticalSync {
+    target: AtomicUsize,
+    done: AtomicUsize,
+    ran_once: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl SpawnCriticalSync {
+    pub(crate) fn new(target: usize) -> Self {
+        Self {
+            target: AtomicUsize::new(target.min(SPAWN_CRITICAL_CAP)),
+            done: AtomicUsize::new(0),
+            ran_once: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn set_target(&self, target: usize) {
+        let capped = target.min(SPAWN_CRITICAL_CAP);
+        self.target.store(capped, Release);
+        if self.done.load(Acquire) >= capped {
+            let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn mark_queued(&self) {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn note_one_done(&self) {
+        let done = self.done.fetch_add(1, AcqRel) + 1;
+        if done >= self.target.load(Acquire) {
+            let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn target(&self) -> usize {
+        self.target.load(Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn done(&self) -> usize {
+        self.done.load(Acquire)
+    }
+
+    /// Executes AT MOST ONCE right before first 3D world draws, waiting up to `timeout` (1,500 ms hard cap)
+    /// for `spawn_critical_target` early PSOs to finish loading.
+    pub(crate) fn wait_for_spawn_critical(&self, timeout: Duration) -> Option<(usize, usize, u64)> {
+        self.wait_with_enabled(pso_boot_sync_on(), timeout)
+    }
+
+    pub(crate) fn wait_with_enabled(&self, enabled: bool, timeout: Duration) -> Option<(usize, usize, u64)> {
+        if !enabled || self.ran_once.swap(true, AcqRel) {
+            return None;
+        }
+        let target = self.target.load(Acquire);
+        if target == 0 {
+            return None;
+        }
+        let timeout = timeout.min(Duration::from_millis(1_500));
+        let began = Instant::now();
+        let deadline = began + timeout;
+        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let cur_target = self.target.load(Acquire);
+            let done = self.done.load(Acquire);
+            if cur_target == 0 || done >= cur_target {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = self.cv.wait_timeout(guard, deadline.saturating_duration_since(now)).unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        let final_target = self.target.load(Acquire);
+        let final_done = self.done.load(Acquire).min(final_target);
+        Some((final_done, final_target, began.elapsed().as_millis() as u64))
+    }
+}
+
 enum Entry {
     Pipeline(Box<[u8]>, u32),
     Lately(Box<[Name]>),
+    Hits(Box<[(Name, u8)]>),
 }
 
 impl Entry {
@@ -97,6 +221,15 @@ impl Entry {
             Self::Pipeline(words, kind) => record(&words, kind),
             Self::Lately(names) => {
                 let words: Vec<u8> = NAMES.into_iter().chain(names.iter().flat_map(|n| n.to_le_bytes())).collect();
+                record(&words, USED)
+            }
+            Self::Hits(hits) => {
+                let mut words = Vec::with_capacity(HITS_PREFIX.len() + hits.len() * 17);
+                words.extend(HITS_PREFIX);
+                for (name, bucket) in hits {
+                    words.extend(name.to_le_bytes());
+                    words.push(bucket);
+                }
                 record(&words, USED)
             }
         }
@@ -112,17 +245,27 @@ struct Append {
 /// Only the writer owns the open file. A full queue can cost a warmup hint, never a draw.
 pub(crate) struct Drawn {
     known: RwLock<Set<Name>>,
+    buckets: RwLock<Map<Name, u8>>,
+    early_count: usize,
     to_write: Option<SyncSender<Append>>,
     writer: Option<JoinHandle<()>>,
     asynchronous: bool,
     skipped: Arc<AtomicUsize>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Meta {
+    first_seen_early: bool,
+    hit_bucket: u8,
+}
+
 /// What a file says: its pipelines as they were met, with the engine's words for each; how many of them stand before each list of names, and which
 /// that names; and how much of the file is whole.
 #[derive(Default)]
 struct Said<'a> {
+    version: u8,
     met: Vec<(Wanted, &'a [u8])>,
+    meta: Vec<Meta>,
     lists: Vec<(usize, Vec<usize>)>,
     names: Map<Name, usize>,
     whole: usize,
@@ -130,18 +273,39 @@ struct Said<'a> {
 
 impl<'a> Said<'a> {
     fn of(have: &'a [u8]) -> Said<'a> {
-        let Some(mut rest) = have.strip_prefix(TAG) else { return Said::default() };
-        let mut said = Said { names: Map::with_capacity_and_hasher(rest.len() / 512, Default::default()), ..Said::default() };
+        let (version, mut rest) = if let Some(rest) = have.strip_prefix(TAG) {
+            (2, rest)
+        } else if let Some(rest) = have.strip_prefix(TAG_V1) {
+            (1, rest)
+        } else {
+            return Said::default();
+        };
+        let mut said = Said {
+            version,
+            names: Map::with_capacity_and_hasher(rest.len() / 512, Default::default()),
+            ..Said::default()
+        };
         // (The last one may have been cut short: it is written again when it is drawn with.)
         while let Some((words, kind)) = one(rest) {
             rest = &rest[BEFORE + words.len()..];
             if let Some(names) = words.strip_prefix(&NAMES).filter(|_| kind == USED) {
                 let known = |n: &[u8; 16]| said.names.get(&Name::from_le_bytes(*n)).copied();
                 said.lists.push((said.met.len(), names.as_chunks::<16>().0.iter().filter_map(known).collect()));
-            } else if let Ok(of) = created::pipeline(words) {
-                let quad = kind != 0;
+            } else if let Some(hits) = words.strip_prefix(&HITS_PREFIX).filter(|_| kind == USED) {
+                for chunk in hits.chunks_exact(17) {
+                    let name = Name::from_le_bytes(chunk[..16].try_into().unwrap());
+                    let bucket = chunk[16];
+                    if let Some(&idx) = said.names.get(&name) {
+                        said.meta[idx].hit_bucket = said.meta[idx].hit_bucket.max(bucket);
+                    }
+                }
+            } else if (kind & KIND_USED_BIT) == 0
+                && let Ok(of) = created::pipeline(words)
+            {
+                let (quad, first_seen_early, hit_bucket) = decode_pipeline_kind(kind);
                 said.names.entry(name_of(&of, quad)).or_insert_with(|| {
                     said.met.push(((of, quad), words));
+                    said.meta.push(Meta { first_seen_early, hit_bucket });
                     said.met.len() - 1
                 });
             }
@@ -158,6 +322,16 @@ impl<'a> Said<'a> {
         let after = self.lists.last().map_or(all, |l| l.0);
         let listed = self.lists.iter().rev().enumerate().flat_map(|(i, l)| l.1.iter().copied().chain(if i == 0 { after..all } else { 0..0 }));
         listed.chain(0..all).filter(|&i| !std::mem::replace(&mut seen[i], true)).collect()
+    }
+
+    /// Orders boot prewarm entries strictly by `(first_seen_early DESC, hit_bucket DESC, recency DESC)`.
+    fn by_priority(&self) -> Vec<usize> {
+        let mut order: Vec<(usize, usize)> = self.by_use().into_iter().enumerate().collect();
+        order.sort_by_key(|&(recency_pos, idx)| {
+            let m = self.meta[idx];
+            (std::cmp::Reverse(m.first_seen_early), std::cmp::Reverse(m.hit_bucket), recency_pos)
+        });
+        order.into_iter().map(|(_, idx)| idx).collect()
     }
 }
 
@@ -189,15 +363,23 @@ impl Drawn {
         let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(of)?;
         let have = std::fs::read(&path).map_err(of)?;
         let said = Said::of(&have);
-        let order = said.by_use();
+        let order = said.by_priority();
+        let early_count = said.meta.iter().filter(|m| m.first_seen_early).count();
         let mut whole = said.whole;
-        if said.lists.iter().map(|l| 16 * l.1.len()).sum::<usize>() > LISTS {
-            let mut anew = Vec::with_capacity(said.whole);
+        let needs_migration = said.version == 1 && !have.is_empty();
+        let needs_compaction = said.lists.iter().map(|l| 16 * l.1.len()).sum::<usize>() > LISTS;
+        if needs_migration || needs_compaction {
+            let mut anew = Vec::with_capacity(said.whole.max(TAG.len()));
             anew.extend(TAG);
             for &i in &order {
-                anew.extend(record(said.met[i].1, u32::from(said.met[i].0.1)));
+                let m = said.meta[i];
+                anew.extend(record(said.met[i].1, encode_pipeline_kind(said.met[i].0.1, m.first_seen_early, m.hit_bucket)));
             }
-            tracing::info!(records = order.len(), bytes = anew.len(), "PC renderer: compacting the list of drawn pipelines");
+            if needs_migration {
+                tracing::info!(records = order.len(), bytes = anew.len(), "PC renderer: migrated drawn.bin v1 -> v2");
+            } else {
+                tracing::info!(records = order.len(), bytes = anew.len(), "PC renderer: compacting the list of drawn pipelines");
+            }
             drop(file);
             match replace(&path, &anew) {
                 Ok(()) => whole = anew.len(),
@@ -210,6 +392,10 @@ impl Drawn {
             file.write_all(TAG).map_err(of)?;
         }
         let known = said.names.keys().copied().collect();
+        let mut buckets = Map::with_capacity_and_hasher(said.names.len(), Default::default());
+        for (&name, &idx) in &said.names {
+            buckets.insert(name, said.meta[idx].hit_bucket);
+        }
         let (to_write, waiting) = sync_channel::<Append>(WAITING);
         let skipped = Arc::<AtomicUsize>::default();
         let missed = skipped.clone();
@@ -231,12 +417,19 @@ impl Drawn {
         let writer = std::thread::Builder::new().name("pipelines drawn".into()).spawn(write).map_err(of)?;
         let drawn = Drawn {
             known: RwLock::new(known),
+            buckets: RwLock::new(buckets),
+            early_count,
             to_write: Some(to_write),
             writer: Some(writer),
             asynchronous: super::dlss_inputs::says("LARP_PC_DRAWN_ASYNC"),
             skipped,
         };
         Ok((drawn, order.iter().map(|&i| said.met[i].0.clone()).collect()))
+    }
+
+    /// Number of `first_seen_early` entries persisted in this `drawn.bin` for bounded boot spawn-sync.
+    pub(crate) fn early_count(&self) -> usize {
+        self.early_count
     }
 
     fn append(&self, entry: Entry) -> bool {
@@ -260,6 +453,12 @@ impl Drawn {
 
     /// Something is drawn with a pipeline. `words`: how the engine described it.
     pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
+        let frame = super::frames::so_far();
+        self.note_with_early(of, quad, words, (1..=300).contains(&frame));
+    }
+
+    /// Records a newly drawn pipeline along with whether it was first seen within the early startup/spawn window.
+    pub(crate) fn note_with_early(&self, of: &Pipeline, quad: bool, words: &[u8], first_seen_early: bool) {
         let name = name_of(of, quad);
         if self.known.read().unwrap_or_else(PoisonError::into_inner).contains(&name) {
             return;
@@ -267,8 +466,35 @@ impl Drawn {
         if !self.known.write().unwrap_or_else(PoisonError::into_inner).insert(name) {
             return;
         }
-        if !self.append(Entry::Pipeline(words.into(), u32::from(quad))) {
+        let kind = encode_pipeline_kind(quad, first_seen_early, 0);
+        if !self.append(Entry::Pipeline(words.into(), kind)) {
             self.known.write().unwrap_or_else(PoisonError::into_inner).remove(&name);
+        } else {
+            self.buckets.write().unwrap_or_else(PoisonError::into_inner).insert(name, 1);
+        }
+    }
+
+    /// Persists monotonically increasing log-bucketed usage counts for drawn pipelines.
+    pub(crate) fn note_hits(&self, hits: &[(Name, u8)]) {
+        if hits.is_empty() {
+            return;
+        }
+        let mut updates = Vec::new();
+        {
+            let known = self.known.read().unwrap_or_else(PoisonError::into_inner);
+            let mut buckets = self.buckets.write().unwrap_or_else(PoisonError::into_inner);
+            for &(name, bucket) in hits {
+                if bucket > 1 && known.contains(&name) {
+                    let prev = buckets.get(&name).copied().unwrap_or(1);
+                    if bucket > prev {
+                        buckets.insert(name, bucket);
+                        updates.push((name, bucket));
+                    }
+                }
+            }
+        }
+        if !updates.is_empty() {
+            self.append(Entry::Hits(updates.into_boxed_slice()));
         }
     }
 
@@ -852,7 +1078,13 @@ mod tests {
     fn a_full_drawn_queue_drops_only_hints_and_leaves_new_names_retryable() {
         let (to_write, waiting) = sync_channel(1);
         let drawn = Drawn {
-            known: RwLock::default(), to_write: Some(to_write), writer: None, asynchronous: true, skipped: Arc::default(),
+            known: RwLock::default(),
+            buckets: RwLock::default(),
+            early_count: 0,
+            to_write: Some(to_write),
+            writer: None,
+            asynchronous: true,
+            skipped: Arc::default(),
         };
         let note = |hash| drawn.note(&of(&compute(hash)), false, &compute(hash));
         note(1);

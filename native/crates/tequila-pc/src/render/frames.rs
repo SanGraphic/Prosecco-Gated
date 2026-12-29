@@ -378,6 +378,26 @@ pub(super) fn shown() {
         let memory = super::card::memory();
         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones"));
         tracing::info!("{past}{all}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
+        let kp = super::figures::kept();
+        tracing::info!(
+            "vram_pools: files={} MiB (free {} MiB) drawn={} MiB buffers={} MiB (space_slack {} MiB) rays={} MiB (refits={} rebuilds={} static_saved={} MiB) stream={}/{} MiB (slack {} MiB, clamps={}) alias={} MiB (saved {} MiB, rtds_slack {} MiB)",
+            kp.files >> 20,
+            kp.free >> 20,
+            kp.drawn >> 20,
+            kp.buffers >> 20,
+            kp.space_slack >> 20,
+            kp.rays >> 20,
+            kp.rt_refits,
+            kp.rt_rebuilds,
+            kp.rt_static_saved >> 20,
+            kp.stream_used >> 20,
+            kp.stream_cap >> 20,
+            kp.stream_slack >> 20,
+            kp.stream_clamp_hits,
+            kp.alias_physical >> 20,
+            kp.alias_saved >> 20,
+            kp.rtds_pool_slack >> 20,
+        );
         if let Some(steps) = STEPS.lock().unwrap_or_else(PoisonError::into_inner).said().filter(|_| !all.is_empty()) {
             tracing::info!("with the generated ones {steps}");
         }

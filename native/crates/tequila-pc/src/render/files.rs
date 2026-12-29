@@ -1544,7 +1544,8 @@ impl Files {
     /// Textures nobody shows go when the card has no room for them.
     fn trim(&self) {
         let budget = self.card.budget();
-        let (_, spare, beside) = self.card.usage();
+        let (files_local, spare, beside) = self.card.usage();
+        let local = super::card::local_vram_snapshot();
         let mut retired = Vec::new();
         let mut books = self.books();
         let before = books.store.kept_bytes;
@@ -1557,7 +1558,16 @@ impl Files {
         if let Some((budget, used)) = budget {
             crate::system::pool_size::card(used.saturating_sub(spare + kept), budget.saturating_sub(RESERVE));
         }
-        let most = kept_most(budget, spare, kept, beside, kept_asked(), memory_v7()).min(super::promise::may_stay(kept, spare));
+        crate::system::pool_size::card_local(local.used, files_local, local.headroom_target, local.physical);
+        let collapse_kept = crate::system::pool_size::stream_clamp_enabled()
+            && local.physical > 0
+            && local.physical < (12 << 30)
+            && local.used > local.physical.saturating_sub(384 << 20);
+        let most = if collapse_kept {
+            0
+        } else {
+            kept_most(budget, spare, kept, beside, kept_asked(), memory_v7()).min(super::promise::may_stay(kept, spare))
+        };
         let gone = if stream_opt() { books.store.trim_into(most, Some(&mut retired)) } else { books.store.trim(most) };
         drop(books);
         drop(retired);

@@ -4,6 +4,7 @@
 //! read, has it from Windows, unpacks it into its place and says that it has landed. What is urgent goes first, but not at the cost of everything
 //! else ([`Lanes`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -20,6 +21,25 @@ use super::shield;
 use super::store::{Key, Store};
 use super::warm::{self, Warm};
 use crate::render::{Landing, landed, landing};
+
+/// Urgent batch queue wait threshold (microseconds) above which a Zen 4 background-biased decode worker
+/// temporarily lifts priority from `THREAD_PRIORITY_BELOW_NORMAL` to `THREAD_PRIORITY_NORMAL`.
+const URGENT_LIFT_US: u64 = 4_000;
+static URGENT_PRIORITY_LIFTS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static URGENT_LIFTED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn urgent_pick_lift_action(zen4_bg: bool, currently_lifted: bool, urgent: bool, waited_us: u64) -> bool {
+    zen4_bg && !currently_lifted && urgent && waited_us > URGENT_LIFT_US
+}
+
+#[inline]
+fn urgent_drain_demote_action(zen4_bg: bool, currently_lifted: bool, urgent_queue_empty: bool) -> bool {
+    zen4_bg && currently_lifted && urgent_queue_empty
+}
 
 /// What was done to a file's bytes, and has to be undone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -816,6 +836,15 @@ impl Reads {
                 }
             }
         }
+        crate::engine::placement::bias_background_thread(reader);
+        let zen4_bg = crate::engine::placement::zen4_placement_active();
+        URGENT_LIFTED.set(false);
+        let drop_raised = |raised: &mut Option<shield::Raised>| {
+            if raised.take().is_some() && zen4_bg && !URGENT_LIFTED.get() {
+                // SAFETY: this worker's own thread; shield::end() resets to NORMAL, restore Zen 4 background priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            }
+        };
         let helper = reader >= self.workers;
         let mut room = Room { experiment_worker: self.helpers != 0, ..Room::default() };
         let mut together = Vec::new();
@@ -827,7 +856,7 @@ impl Reads {
                 // or wait for a producer at elevated priority.
                 let mut lanes = if raised.is_some() {
                     self.lanes.try_lock().unwrap_or_else(|_| {
-                        drop(raised.take());
+                        drop_raised(&mut raised);
                         lock(&self.lanes)
                     })
                 } else {
@@ -840,6 +869,14 @@ impl Reads {
                     lanes.busy = lanes.busy.saturating_sub(1);
                 }
                 let next = loop {
+                    if urgent_drain_demote_action(zen4_bg, URGENT_LIFTED.get(), lanes.waiting[URGENT].is_empty()) && raised.is_none() {
+                        drop(lanes);
+                        URGENT_LIFTED.set(false);
+                        // SAFETY: this worker's own thread; urgent queue is empty so restore BELOW_NORMAL off-lock.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        lanes = lock(&self.lanes);
+                        continue;
+                    }
                     if (!helper || lanes.want_help(self.workers, self.read_help))
                         && let Some(next) = lanes.next()
                     {
@@ -849,7 +886,7 @@ impl Reads {
                         // Demotion may deschedule us immediately. Release the lock
                         // first, then recheck the predicate to avoid a lost wake.
                         drop(lanes);
-                        drop(raised.take());
+                        drop_raised(&mut raised);
                         lanes = lock(&self.lanes);
                         continue;
                     }
@@ -878,6 +915,15 @@ impl Reads {
             if spare {
                 self.more.notify_one();
             }
+            let pick_waited_us = Instant::now().saturating_duration_since(next.queued).as_micros() as u64;
+            if urgent_pick_lift_action(zen4_bg, URGENT_LIFTED.get(), next.lane == URGENT, pick_waited_us) {
+                URGENT_LIFTED.set(true);
+                URGENT_PRIORITY_LIFTS.fetch_add(1, Relaxed);
+                if raised.is_none() {
+                    // SAFETY: this worker's own thread; temporarily lift for urgent batch drain.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+                }
+            }
             let mut behind = behind;
             if !group.is_empty() && let Some(read) = behind.take() {
                 let began = Instant::now();
@@ -899,10 +945,16 @@ impl Reads {
                 let critical = one.left.asked.load(Relaxed) != 0 || shield::late(urgent, waited) || urgent && texture;
                 let carry = self.opt && one.lane == URGENT && !helper;
                 if !carry {
-                    drop(raised.take());
+                    drop_raised(&mut raised);
                 }
                 crate::engine::placement::behind(!(self.unpin && critical && reader < shield::READERS));
-                shield::adjust(&mut raised, self.shield.lift(reader, urgent, texture, waited));
+                let lift = self.shield.lift(reader, urgent, texture, waited);
+                let prev_raised = raised.is_some();
+                shield::adjust(&mut raised, lift);
+                if prev_raised && raised.is_none() && zen4_bg && !URGENT_LIFTED.get() {
+                    // SAFETY: this worker's own thread; shield::end() resets to NORMAL, restore Zen 4 background priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                }
                 let helper_rank = if helper { ReadRank::set(helper_unpack_rank(one.lane, waited)) } else { None };
                 super::quiet::next(urgent, texture);
                 let delayed = carry && queued >= Duration::from_millis(1);
@@ -920,7 +972,7 @@ impl Reads {
                 self.finish(one, &mut room, packed);
                 drop(helper_rank);
                 if !carry {
-                    drop(raised.take());
+                    drop_raised(&mut raised);
                 }
             }
         }
@@ -1225,7 +1277,7 @@ pub(super) fn line() -> String {
     format!(
         "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {}; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {} by helpers, {} late, {} grouped, {} unbuffered recoveries; {}; \
          urgent={} soon={} background={} urgent_queue_max_us={} soon_queue_max_us={} background_queue_max_us={} caller_wait_max_us={} \
-         prefetch_max_us={} to_decode_max_us={} zlib_max_us={} bcpack_max_us={} {}",
+         prefetch_max_us={} to_decode_max_us={} zlib_max_us={} bcpack_max_us={} {} urgent_lifts={}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
@@ -1253,6 +1305,7 @@ pub(super) fn line() -> String {
         take(&counts.zlib_us),
         take(&counts.bcpack_us),
         shield::line(),
+        URGENT_PRIORITY_LIFTS.swap(0, Relaxed),
     )
 }
 
@@ -1301,9 +1354,13 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
             .map_err(|e| format!("a thread that reads files: {e}"))?;
     }
     if reads().store.is_some() {
+        let helper_idx = scaled + config.helpers;
         std::thread::Builder::new()
             .name("pc-kept".into())
-            .spawn(|| reads().store.as_ref().map(Store::work))
+            .spawn(move || {
+                crate::engine::placement::bias_background_thread(helper_idx);
+                reads().store.as_ref().map(Store::work)
+            })
             .map_err(|e| format!("the thread that keeps textures: {e}"))?;
     }
     Ok(())
@@ -1539,5 +1596,28 @@ mod burst_tests {
         }
         assert!(grouped.next().is_none());
         assert!(lefts.iter().all(|left| left.none()));
+    }
+
+    #[test]
+    fn wave_d29_urgent_decode_priority_lift_threshold() {
+        // Below or at URGENT_LIFT_US (4_000 us): zero Win32 priority syscalls in steady/idle loops.
+        assert!(!urgent_pick_lift_action(true, false, true, 0));
+        assert!(!urgent_pick_lift_action(true, false, true, URGENT_LIFT_US));
+        // Non-urgent lanes never lift even with long waits.
+        assert!(!urgent_pick_lift_action(true, false, false, 10_000));
+        // Disabled Zen 4 placement never triggers background lift/demote syscalls.
+        assert!(!urgent_pick_lift_action(false, false, true, 10_000));
+        assert!(!urgent_drain_demote_action(false, true, true));
+
+        // Exceeding URGENT_LIFT_US triggers lift exactly once while draining the urgent batch.
+        assert!(urgent_pick_lift_action(true, false, true, URGENT_LIFT_US + 1));
+        // Already lifted -> zero syscalls for subsequent urgent pieces.
+        assert!(!urgent_pick_lift_action(true, true, true, URGENT_LIFT_US + 5_000));
+        // Urgent queue still non-empty -> stays lifted (hysteresis).
+        assert!(!urgent_drain_demote_action(true, true, false));
+        // Urgent queue drained -> demote back to BELOW_NORMAL once.
+        assert!(urgent_drain_demote_action(true, true, true));
+        // Already demoted -> zero syscalls on idle loops.
+        assert!(!urgent_drain_demote_action(true, false, true));
     }
 }

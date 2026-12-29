@@ -803,3 +803,13 @@ pub static SETTINGS: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::ne
     }
     all
 });
+
+/// Formats a signed pre-Apply VRAM delta for `key` if changing from `from_value` to `to_value`
+/// impacts local VRAM at `resolution`.
+pub fn vram_delta_label(key: &str, from_value: &str, to_value: &str, resolution: [u32; 2]) -> Option<(i32, String)> {
+    if !crate::panels::vram_delta::enabled() {
+        return None;
+    }
+    let delta = crate::panels::vram_delta::delta_mib(key, from_value, to_value, resolution)?;
+    Some((delta, crate::panels::vram_delta::format_delta(delta)))
+}

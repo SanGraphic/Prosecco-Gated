@@ -87,7 +87,17 @@ fn v713_geometry_handles_padding_packed_inputs_and_overflow() {
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, compact_floor: 0 };
+    let is = Built {
+        flags: ALLOW_COMPACTION,
+        sum: 7,
+        small: false,
+        compact_floor: 0,
+        topology_hash: 0,
+        refit_streak: 0,
+        guarded_no_compact: false,
+        build_gen: 0,
+        static_key: None,
+    };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };

@@ -269,6 +269,28 @@ impl Field {
         self.lock().leaving.push_back((now, at, bytes, Of { addresses: false, memory: true }));
     }
 
+    /// Shrinks a live reservation `[at, at + old_bytes)` down to `[at, at + new_bytes)` after in-place static BLAS
+    /// compaction, releasing excess VA tail (`release_addresses`) and decrementing `pieces` strictly on vacated tail blocks
+    /// so `given_back` later releases `[at, at + new_bytes)` with 100% exact refcount conservation.
+    pub(super) fn shrink_tail(&self, at: u64, old_bytes: u64, new_bytes: u64, now: u64, release_addresses: bool) {
+        let old_eff = if release_addresses { Self::whole(old_bytes) } else { old_bytes };
+        let new_eff = if release_addresses { Self::whole(new_bytes) } else { new_bytes };
+        if new_eff == 0 || new_eff >= old_eff {
+            return;
+        }
+        let old_blocks = blocks_of(at, old_eff);
+        let new_blocks = blocks_of(at, new_eff);
+        let mut b = self.lock();
+        if release_addresses {
+            b.leaving.push_back((now, at + new_eff, old_eff - new_eff, Of { addresses: true, memory: false }));
+        }
+        if new_blocks.end < old_blocks.end {
+            let tail_start = new_blocks.end as u64 * BLOCK;
+            let tail_bytes = (old_blocks.end - new_blocks.end) as u64 * BLOCK;
+            b.leaving.push_back((now, tail_start, tail_bytes, Of { addresses: false, memory: true }));
+        }
+    }
+
     pub(super) fn frame(&self, now: u64) {
         self.frame_with(now, card::short(), field_reclaim_on());
     }

@@ -38,6 +38,16 @@ pub use memory::stays;
 
 pub use reverb::set_echo;
 
+/// Whether the savings of processor time in here and around the films (`system/skip.rs`) are on. `LARP_PC_AUDIO_OPT=0`: all as it was before them.
+pub fn optimized() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| optimized_with(std::env::var("LARP_PC_AUDIO_OPT").ok().as_deref()))
+}
+
+fn optimized_with(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|no| v.trim().eq_ignore_ascii_case(no)))
+}
+
 /// What the library needs from the program around it.
 #[derive(Default)]
 pub struct Host {
@@ -70,6 +80,8 @@ struct Sound {
     rooms: reverb::Rooms,
     counts: counts::Counts,
     record: Option<record::Recorder>,
+    /// [`Host::ahead`].
+    ahead: u32,
 }
 
 impl Sound {
@@ -86,6 +98,7 @@ impl Sound {
             rooms: reverb::Rooms::new(),
             counts: counts::Counts::default(),
             record: record.map(record::Recorder::new),
+            ahead,
         }
     }
 }
@@ -120,7 +133,13 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
 
 /// What happened since it was asked last, for the log, every ten seconds or so.
 pub fn line() -> String {
-    SOUND.get().map_or_else(|| "sound: not installed".into(), |sound| sound.counts.line())
+    SOUND.get().map_or_else(
+        || "sound: not installed".into(),
+        |sound| {
+            sound.counts.warn(sound.ahead);
+            sound.counts.line()
+        },
+    )
 }
 
 /// Runs ours where the engine called: nothing may unwind into it.
@@ -141,6 +160,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn the_savings_are_on_unless_they_are_turned_off() {
+        assert!([None, Some(""), Some("1"), Some("nonsense")].into_iter().all(optimized_with));
+        assert!(!["0", " off ", "FALSE", "no"].into_iter().any(|v| optimized_with(Some(v))));
+    }
 
     #[test]
     fn a_folder_for_recordings_is_there_only_if_it_is_named() {

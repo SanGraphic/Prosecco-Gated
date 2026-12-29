@@ -4,8 +4,9 @@
 //! made, or between a lock and its unlock. The card gets a copy then, at the same address of its own space ([`Space`]). Memory in which both
 //! are to see each other's writes at any time is shown to the card where it is, and nothing is ever copied. But only what was opened for that when it
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, hash_map};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -70,8 +71,79 @@ struct Record {
     shown: bool,
 }
 
+/// LARP_PC_BUF_SIMD_OPT=0 restores the locked registry walks.
+fn buffer_simd_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_BUF_SIMD_OPT"))
+}
+
+/// Both hints are maintained under the owning shard lock. Neither holds a pointer to a buffer.
+struct Hints {
+    id: u64,
+    starts: Box<[AtomicU64]>,
+    retired: Box<[AtomicU64]>,
+}
+
+// Engine objects are aligned and often a fixed stride apart. Take high product bits.
+fn object_hash(object: usize) -> usize {
+    object.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+impl Hints {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Relaxed),
+            starts: (0..16384).map(|_| AtomicU64::new(0)).collect(),
+            retired: (0..1024).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    // Streaming removes objects by start, including shown objects. Fold the title's address
+    // space into 1 MiB buckets. Collisions only send us through the ordinary locked search.
+    fn bucket(&self, region: u64) -> &AtomicU64 {
+        &self.starts[region as usize % self.starts.len()]
+    }
+
+    fn empty(&self, address: u64, len: u64) -> bool {
+        let first = address >> 20;
+        let last = address.saturating_add(len.saturating_sub(1)) >> 20;
+        last - first < 64 && (first..=last).all(|i| self.bucket(i).load(Acquire) == 0)
+    }
+
+    fn generation(&self, object: usize) -> &AtomicU64 {
+        &self.retired[object_hash(object) >> 54]
+    }
+
+    fn remove(&self, object: usize, address: u64) {
+        self.generation(object).fetch_add(1, Release);
+        self.bucket(address >> 20).fetch_sub(1, Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    registry: u64,
+    object: usize,
+    generation: u64,
+    range: (u64, u64),
+}
+
+// A small ring per set keeps successive frames' objects without shared cursor traffic.
+// Removal (including streaming) revokes every thread's hit before unlocking the book.
+#[derive(Default)]
+struct Recent {
+    slots: [Cell<Option<Held>>; 4],
+    next: Cell<usize>,
+}
+
+thread_local! {
+    static RECENT: [Recent; 16] = Default::default();
+}
+
 #[derive(Default)]
 struct Books {
+    hints: Option<Arc<Hints>>,
     by_object: HashMap<usize, Record>,
     by_address: BTreeSet<(u64, usize)>,
     held: usize,
@@ -79,6 +151,9 @@ struct Books {
 
 impl Books {
     fn insert(&mut self, object: usize, record: Record) {
+        if let Some(hints) = &self.hints {
+            hints.bucket(record.address >> 20).fetch_add(1, Release);
+        }
         let old = self.by_object.insert(object, record);
         debug_assert!(old.is_none(), "the old buffer must be released first");
         self.by_address.insert((record.address, object));
@@ -87,6 +162,9 @@ impl Books {
 
     fn remove(&mut self, object: usize) -> Option<Record> {
         let record = self.by_object.remove(&object)?;
+        if let Some(hints) = &self.hints {
+            hints.remove(object, record.address);
+        }
         self.by_address.remove(&(record.address, object));
         self.held -= usize::from(!record.shown);
         Some(record)
@@ -100,6 +178,9 @@ impl Books {
             match self.by_object.entry(object) {
                 hash_map::Entry::Occupied(e) if e.get().address == at => {
                     let record = e.remove();
+                    if let Some(hints) = &self.hints {
+                        hints.remove(object, record.address);
+                    }
                     self.held -= usize::from(!record.shown);
                     gone.push((object, record));
                 }
@@ -113,30 +194,65 @@ impl Books {
 /// Split by object, since a remake can move to an entirely different address. The pager visits one shard at a time.
 struct Registry {
     shards: Box<[Mutex<Books>]>,
+    hints: Option<Arc<Hints>>,
 }
 
 impl Registry {
     fn new(sharded: bool) -> Self {
-        Self { shards: (0..if sharded { 32 } else { 1 }).map(|_| Mutex::default()).collect() }
+        Self::with_hints(sharded, buffer_simd_opt())
+    }
+
+    fn with_hints(sharded: bool, enabled: bool) -> Self {
+        let hints = enabled.then(|| Arc::new(Hints::new()));
+        let shards = (0..if sharded { 32 } else { 1 }).map(|_| Mutex::new(Books { hints: hints.clone(), ..Books::default() })).collect();
+        Self { shards, hints }
+    }
+
+    fn held(&self, object: usize) -> Option<(u64, u64)> {
+        let lock = || self.book(object).lock().unwrap_or_else(|e| e.into_inner());
+        let lookup = |b: &Books| {
+            let r = b.by_object.get(&object)?;
+            (!r.shown).then_some((r.address, r.len))
+        };
+        let Some(hints) = &self.hints else { return lookup(&lock()) };
+        RECENT.with(|sets| {
+            let set = &sets[object_hash(object) >> 60];
+            let generation = hints.generation(object);
+            for slot in &set.slots {
+                if let Some(hit) = slot.get() && hit.object == object && hit.registry == hints.id && hit.generation == generation.load(Acquire) {
+                    return Some(hit.range);
+                }
+            }
+            // Sample the generation while the record cannot be removed or remade.
+            let book = lock();
+            let range = lookup(&book)?;
+            let next = set.next.get();
+            set.slots[next].set(Some(Held { registry: hints.id, object, generation: generation.load(Relaxed), range }));
+            set.next.set((next + 1) % set.slots.len());
+            Some(range)
+        })
     }
 
     fn book(&self, object: usize) -> &Mutex<Books> {
-        // Use high product bits: engine objects are aligned and often a fixed stride apart.
-        let hash = object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
+        let hash = object_hash(object) >> 59;
         &self.shards[hash & (self.shards.len() - 1)]
     }
 
-    fn drain_into(&self, address: u64, len: u64, gone: &mut Vec<(usize, Record)>) {
-        for shard in &self.shards {
-            shard.lock().unwrap_or_else(|e| e.into_inner()).drain(address, len, gone);
+    fn drain_with(&self, address: u64, len: u64, scratch: impl FnOnce() -> Vec<(usize, Record)>) -> Vec<(usize, Record)> {
+        // Test before borrowing scratch so an empty range takes no registry or scratch locks.
+        if self.hints.as_ref().is_some_and(|h| h.empty(address, len)) {
+            return Vec::new();
         }
+        let mut gone = scratch();
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).drain(address, len, &mut gone);
+        }
+        gone
     }
 
     #[cfg(test)]
     fn drain(&self, address: u64, len: u64) -> Vec<(usize, Record)> {
-        let mut gone = Vec::new();
-        self.drain_into(address, len, &mut gone);
-        gone
+        self.drain_with(address, len, Vec::new)
     }
 }
 
@@ -260,9 +376,7 @@ impl Buffers {
     }
 
     fn held(&self, object: usize) -> Option<(u64, u64)> {
-        let b = self.book(object);
-        let record = b.by_object.get(&object)?;
-        (!record.shown).then_some((record.address, record.len))
+        self.books.held(object)
     }
 
     fn why(&self, whole: &str) {
@@ -547,8 +661,7 @@ impl Buffers {
         self.counts.stream_ranges.fetch_add(1, Relaxed);
         let mut held = 0;
         let lent = || self.streamed.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gone = if self.opt2 { std::mem::take(&mut *lent()) } else { Vec::new() };
-        self.books.drain_into(address, len, &mut gone);
+        let mut gone = self.books.drain_with(address, len, || if self.opt2 { std::mem::take(&mut *lent()) } else { Vec::new() });
         // (Without a lock: see retire.)
         for (object, record) in gone.drain(..) {
             held += u64::from(self.retire(object, Some(record)));
@@ -770,6 +883,36 @@ mod tests {
         let independent = (1..=256).filter(|n| books.book(n * 0x1000).try_lock().is_ok()).count();
         assert!(independent > 220);
         drop(first);
+    }
+
+    #[test]
+    fn registry_hints_survive_remakes_streaming_collisions_and_other_threads() {
+        let books = Registry::with_hints(true, true);
+        let other = Registry::with_hints(true, true);
+        let object = 0x10100;
+        let a = (1 << 20) - 1;
+        let b = a + (16384 << 20);
+        let insert = |id, address, shown| books.book(id).lock().unwrap().insert(id, Record { address, len: 4096, shown });
+        insert(object, a, false);
+        insert(object + 1, b, true);
+        assert_eq!(books.held(object), Some((a, 4096)));
+        assert_eq!(other.held(object), None);
+        assert!(books.drain_with(a + 1, 0, || panic!("empty range borrowed scratch")).is_empty());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(books.drain(a, 2)[0].0, object);
+                insert(object, a + 1, true);
+            });
+        });
+        assert_eq!(books.held(object), None);
+        assert_eq!(books.drain(b, 0)[0].0, object + 1);
+        assert!(books.hints.as_ref().unwrap().empty(a, 1));
+        assert_eq!(books.drain(a, 2)[0].0, object);
+        insert(object, b, false);
+        assert_eq!(books.held(object), Some((b, 4096)));
+        books.book(object).lock().unwrap().remove(object);
+        assert_eq!(books.held(object), None);
+        assert!(books.hints.as_ref().unwrap().empty(b, 1));
     }
 
     #[test]

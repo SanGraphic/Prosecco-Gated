@@ -39,6 +39,7 @@ struct Ran {
     tokens: Vec<usize>,
     wasted: usize,
     refuse_next: bool,
+    engine_order: bool,
     /// Done once before the next list that runs beside the others.
     meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -73,7 +74,7 @@ impl Lists for AtOnce {
         self.ran.lock().unwrap().tokens.push(token);
     }
     fn beside(&self) -> bool {
-        true
+        !self.ran.lock().unwrap().engine_order
     }
     fn send_beside(&self, open: Open, _: usize) {
         let meanwhile = self.ran.lock().unwrap().meanwhile.take();
@@ -1687,4 +1688,161 @@ mod keep_draws;
 fn constants_are_copied_longer_where_a_program_reads_past_them() {
     assert_eq!([padded(256, 260), padded(16, 16), padded(16, 256), padded(32, 0x1_0000)], [512, 0, 256, 0x1_0000]);
     assert_eq!([padded(260, 260), padded(32, 0x1_0010), padded(0, 100), padded(300, 0)], [0; 4]);
+}
+
+#[test]
+fn overlap_copy_walk_matches_search_across_skipped_entries() {
+    let mut copies: Vec<_> = (0..2048).step_by(3).map(|e| (e, e + 9)).collect();
+    copies.extend([(2047, 17), (2047, 18), (u32::MAX, NULL)]);
+    for entries in [&copies[..0], &copies[..1], &copies[..]] {
+        let mut next = 0;
+        for entry in (0..2050).filter(|e| e % 5 != 0).chain([u32::MAX, u32::MAX]) {
+            assert_eq!(copy_at(entries, &mut next, entry, true), copy_at(entries, &mut 0, entry, false));
+        }
+        assert_eq!(next, entries.partition_point(|c| c.0 < u32::MAX));
+    }
+}
+
+#[test]
+fn transient_words_match_the_general_walk_through_rebinds() {
+    let record = |optimized| {
+        let mut d = Desk::new("transient-words", &[], &[])?;
+        d.rec.record_opt = optimized;
+        persistent(&d);
+        let mut roots = Roots::default();
+        // A hole, an unbound record, two shifted views, a repeated entry (last wins),
+        // short constants, a forced descriptor and a line beyond the table.
+        roots.tables[0] = (d.layout(9, &[(2, 0), (3, 2), (4, 3), (2, 4), (3, 4), (5, 5), (3, 30)], &[], &[(1, 6), (2, 7), (4, 8)]), TABLE_A);
+        for (slot, place) in [(2, 7), (3, 8), (4, 20)] {
+            d.bind(0, slot, d.record(place));
+        }
+        d.constants(1, ARENA + 0x40, 16);
+        d.constants(2, ARENA + 0x100, 256);
+        d.constants(4, ARENA + 0x210, 16);
+        let plan = Plan { slot_entries: vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)], stages: vec![], system: None, dwords: 0 };
+        let mut result = Vec::new();
+        for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
+            for place in [7, 8] {
+                d.bind(0, 2, d.record(place));
+                d.rec.tables[n][0].dirty = true;
+                // SAFETY: all layouts, slots and records belong to this desk. No GPU work reads the upload.
+                unsafe {
+                    d.rec.table(pipe, n, 0, &roots);
+                    assert_eq!(d.rec.transient_cell(n, 0, u32::MAX).slot, NULL);
+                    for packed in [false, true] {
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[(TABLE_A, 1)]);
+                        let words = get::<[u32; 9]>(d.r.views.tables.cpu + at as usize);
+                        assert_eq!(
+                            [words[0], words[1], words[2], words[3], words[4], words[5]],
+                            [place, NULL, 8, 20, 8, NULL].map(|slot| d.r.views.slot_word(slot, packed))
+                        );
+                        result.push((at, words));
+                    }
+                }
+            }
+        }
+        d.quiet();
+        Some(result)
+    };
+    let Some(reference) = record(false) else { return };
+    assert_eq!(record(true), Some(reference));
+}
+
+#[test]
+fn ordinary_words_match_across_layout_changes_and_holes() {
+    let Some(mut d) = Desk::new("ordinary-words", &[], &[]) else { return };
+    assert_eq!(d.rec.recorder_opt, super::super::dlss_inputs::says("LARP_PC_RECORDER_OPT"));
+    persistent(&d);
+    d.bind(0, 2, d.record(7));
+    d.bind(0, 4, d.record(8));
+    d.constants(2, ARENA + 0x100, 80);
+    let mut roots = Roots::default();
+    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, dwords: 0 };
+    let layouts = [
+        d.layout(16, &[(2, 0), (4, 15)], &[], &[(2, 3)]),
+        d.layout(16, &[(2, 1), (4, 1)], &[], &[]),
+        d.layout(0, &[], &[], &[]),
+        d.layout(1, &[], &[], &[(2, 0)]),
+        d.layout(17, &[(4, 15)], &[], &[(2, 16)]),
+    ];
+    let mut record = |opt| {
+        d.rec.recorder_opt = opt;
+        let mut result = vec![];
+        for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
+            for layout in layouts {
+                roots.tables[0] = (layout, TABLE_A);
+                // SAFETY: the desk owns each layout, record and upload.
+                unsafe {
+                    d.rec.table(pipe, n, 0, &roots);
+                    let count = d.rec.tables[n][0].cells.len();
+                    for packed in [false, true] {
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[]);
+                        assert_eq!(d.rec.words(n, 0, TABLE_A, packed, &plan, &[]), at);
+                        for e in 0..count {
+                            result.push(get::<u32>(d.r.views.tables.cpu + at as usize + e * 4));
+                        }
+                    }
+                }
+            }
+        }
+        result
+    };
+    assert_eq!(record(false), record(true));
+    d.quiet();
+}
+
+#[test]
+fn overread_copies_keep_zeroes_and_count_only_new_uploads() {
+    if std::env::var("LARP_CBV_PAD").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        return;
+    }
+    let Some(mut d) = Desk::new("constant-padding", &[], &[]) else { return };
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(1, &[], &[], &[(2, 0)]), TABLE_A);
+    for j in 0..10 {
+        let offset = 256 * j;
+        d.arena_words(offset, &[0xaaaa_aaaa; 64]);
+        d.constants(2, ARENA + offset as u64, 80);
+        d.rec.tables[0][0].dirty = true;
+        // SAFETY: the desk owns the title bytes and the entire upload.
+        unsafe {
+            d.rec.table(Pipe::Graphics, 0, 0, &roots);
+            let (va, reusable) = d.rec.cbv_va(0, 0, 0, 84);
+            assert!(reusable);
+            assert_eq!(d.rec.cbv_va(0, 0, 0, 128), (va, true));
+            let at = (va - d.r.views.tables.va) as usize;
+            let data = get::<[u32; 64]>(d.r.views.tables.cpu + at);
+            assert_eq!(&data[..20], &[0xaaaa_aaaa; 20]);
+            assert_eq!(&data[20..], &[0; 44]);
+            assert_ne!(d.rec.cbv_va(0, 0, 0, 80).0, va);
+        }
+    }
+    assert_eq!((d.rec.tally.beside, d.rec.tally.beside_bytes), (10, 2560));
+    assert!(d.r.line().contains(&format!("({PADDED_CONSTANTS:?}, 10)")));
+}
+
+#[test]
+fn recorder_opt_preserves_transient_slot_and_cbv_va_caches() {
+    let Some(mut d) = Desk::new("recorder-opt-cache-composition", &[], &[]) else { return };
+    d.rec.record_opt = true;
+    d.rec.recorder_opt = true;
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(2, &[], &[], &[(2, 0), (3, 1)]), TABLE_A);
+    d.constants(2, ARENA + 0x100, 256);
+    d.constants(3, ARENA + 0x100, 256);
+    let plan = Plan { slot_entries: vec![(TABLE_A, 0), (TABLE_A, 1)], stages: vec![], system: None, dwords: 0 };
+    // SAFETY: the desk owns all layouts, records and arena memory.
+    unsafe {
+        d.rec.table(Pipe::Graphics, 0, 0, &roots);
+        let at = d.rec.words(0, 0, TABLE_A, false, &plan, &[]);
+        let words = get::<[u32; 2]>(d.r.views.tables.cpu + at as usize);
+        if view_cache_on() {
+            assert_eq!(words[0], words[1], "identical CBV slots must deduplicate via cbv_ring_slot");
+            assert!(d.rec.tally.ring_cached >= 1);
+        }
+        let (va1, reusable1) = d.rec.cbv_va(0, 0, 0, 64);
+        assert!(reusable1 && va1 != 0);
+        assert_eq!(d.rec.cbv_va(0, 0, 0, 128), (va1, true));
+    }
+    d.quiet();
 }

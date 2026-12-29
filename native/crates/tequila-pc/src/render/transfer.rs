@@ -59,6 +59,14 @@ pub(crate) struct Uploads {
 }
 
 impl Uploads {
+    /// One CPU-provided DXR size, retained by the ordinary upload ring until retirement.
+    pub(super) fn size_bound(&self, bytes: u64) -> Result<(ID3D12Resource, u64), String> {
+        let (page, offset) = self.take(8, 8)?;
+        // SAFETY: take reserved these eight bytes exclusively in the mapped upload page.
+        unsafe { ((page.cpu + offset as usize) as *mut u64).write_unaligned(bytes) };
+        Ok((page.resource.clone(), offset))
+    }
+
     pub(super) fn new(device: &ID3D12Device) -> Uploads {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Uploads { device: device.clone(), chunks: Mutex::default(), frame: AtomicU64::new(0), id: NEXT.fetch_add(1, Relaxed) }

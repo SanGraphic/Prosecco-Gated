@@ -856,3 +856,114 @@ fn a_late_list_runs_behind_the_word_and_belongs_to_its_batch() {
     assert!(lock(&b.s.pairs).iter().all(|p| !p.begun), "a list was forgotten");
     b.quiet();
 }
+
+#[test]
+fn copies_in_separate_lists_share_only_one_engine_call() {
+    let Some(b) = Bench::new() else { return };
+    let s = &b.s;
+    let buffers = [(); 6].map(|_| own_buffer(&b.gpu.device, 256).unwrap());
+    let source = 73u32.to_le_bytes();
+    b.gpu.write_buffer(&buffers[0], 0, &source);
+    for buf in &buffers[1..] {
+        b.gpu.write_buffer(buf, 0, &[0; 4]);
+    }
+    lock(&s.cards[0].going).end = true;
+    let copy = |from: usize, to: usize| {
+        let mut o = s.open(false).unwrap();
+        let mut t = Box::<overlap::Touch>::default();
+        // SAFETY: separate buffers kept until the batch lands.
+        unsafe {
+            t.bytes(buffers[from].GetGPUVirtualAddress(), 4, false);
+            t.bytes(buffers[to].GetGPUVirtualAddress(), 4, true);
+            o.list.CopyBufferRegion(&buffers[to], 0, &buffers[from], 0, 4);
+            o.list.Close().unwrap();
+        }
+        o.touch = Some(t);
+        s.go(0, vec![Order::Run(o)]);
+    };
+    copy(0, 1);
+    copy(0, 2);
+    copy(1, 3); // Depends on the first copy, even though the second is independent.
+    s.sent(0);
+    copy(0, 4);
+    s.sent(0);
+    copy(0, 5);
+    let done = Arc::<Word>::default();
+    s.signal(0, &done, 1);
+    b.until("the end and its copies", || done.now() == 1);
+    let combined = u64::from(s.across_lists);
+    assert_eq!(s.counts.coalesced.load(Relaxed), combined);
+    assert_eq!(s.counts.calls[0].load(Relaxed), 5 - combined);
+    assert_eq!(lock(&s.cards[0].going).signalled, 5 - combined);
+    for buf in &buffers {
+        assert_eq!(b.gpu.read_buffer(buf, 0, 4), source);
+    }
+    b.quiet();
+}
+
+#[test]
+fn ordered_waits_and_notes_share_a_pending_compute_signal() {
+    let Some(b) = Bench::new() else { return };
+    let s = &b.s;
+    // SAFETY: plain fence creation and wait on queue 0.
+    let hold: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { s.cards[0].queue.Wait(&hold, 1) }.unwrap();
+    let source = AtomicU64::new(0);
+    let address = source.as_ptr() as u64;
+    let note = AtomicU64::new(0);
+    let done: [Arc<Word>; 3] = Default::default();
+    s.go(0, vec![Order::Write { address, value: 7 }, Order::Wait { address, value: 7 }]);
+    s.go(1, vec![Order::Wait { address, value: 7 }]);
+    s.signal(1, &done[0], 1);
+    s.go(1, vec![Order::Wait { address, value: 6 }, Order::Note { address: note.as_ptr() as u64, value: 23 }]);
+    s.signal(1, &done[1], 2);
+    s.go(1, vec![Order::Wait { address, value: 8 }]);
+    s.signal(1, &done[2], 3);
+    s.land();
+    let held = (done.each_ref().map(|w| w.now()), note.load(Acquire));
+    // SAFETY: release queue 0.
+    unsafe { hold.Signal(1) }.unwrap();
+    b.until("the first two batches", || done[1].now() == 2);
+    let first = (done.each_ref().map(|w| w.now()), note.load(Acquire));
+    s.go(0, vec![Order::Write { address, value: 8 }]);
+    b.until("the stronger wait", || done[2].now() == 3);
+    assert_eq!(held, ([0; 3], 0));
+    assert_eq!(first, ([1, 2, 0], 23));
+    assert_eq!(source.load(Acquire), 8);
+    assert_eq!(s.signals.ordered_waits.load(Relaxed), 2 * u64::from(s.coalesce));
+    let shared = u64::from(s.coalesce && s.signals.optimize);
+    assert_eq!(s.counts.shared_signals.load(Relaxed), shared);
+    assert_eq!(s.counts.signals.load(Relaxed), 3 - shared);
+    b.quiet();
+}
+
+#[test]
+fn a_completed_cpu_wait_can_share_but_an_external_queue_wait_cannot() {
+    let Some(b) = Bench::new() else { return };
+    let s = &b.s;
+    let cpu = AtomicU64::new(1);
+    let address = cpu.as_ptr() as u64;
+    s.told(address, 1);
+    let done: [Arc<Word>; 3] = Default::default();
+    // SAFETY: plain fences holding compute queue 1.
+    let first: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let next: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { s.cards[1].queue.Wait(&first, 1) }.unwrap();
+    s.signal(1, &done[0], 1);
+    s.go(1, vec![Order::Wait { address, value: 1 }]);
+    s.signal(1, &done[1], 2);
+    // As in alone(), a wait can be added without taking this queue's going.
+    unsafe { s.cards[1].queue.Wait(&next, 1) }.unwrap();
+    lock(&s.end).compute_wait[1] += 1;
+    s.signal(1, &done[2], 3);
+    // SAFETY: release first gate only.
+    unsafe { first.Signal(1) }.unwrap();
+    b.until("the idle batch", || done[1].now() == 2);
+    let before = done[2].now();
+    // SAFETY: release second gate.
+    unsafe { next.Signal(1) }.unwrap();
+    b.until("the external wait", || done[2].now() == 3);
+    assert_eq!(before, 0);
+    assert_eq!(s.counts.shared_signals.load(Relaxed), u64::from(s.coalesce && s.signals.optimize && s.signals.opt2));
+    b.quiet();
+}

@@ -82,7 +82,7 @@ fn encode(s: &Sums, rate: f64, overlap: u64, mode: &str) -> String {
     let mut data = format!(
         "V715_RT schema=1 mode={mode} frames={} world={} ns={} late={} rr={} sr={} full={} lite={} size={w}x{h}-{x}x{y} unpaired={} mixed={} missing={} clipped={} invalid={} lists={} hz={:.0} overlap={overlap} stages=",
         s.frames, a.frames, a.ns, a.late, a.rr, a.sr, a.full, a.lite, a.misses, u8::from(a.mixed),
-        s.without, s.clipped, s.invalid, s.queues[0].lists + s.queues[1].lists, rate * 1000.0);
+        s.without, s.clipped, s.invalid, s.spans.len(), rate * 1000.0);
     for id in (5..=46).filter(|i| !matches!(i, 6 | 9)) {
         for q in 0..=1 {
             if let Some((ticks, intervals)) = s.kinds.get(&(q,id)) {

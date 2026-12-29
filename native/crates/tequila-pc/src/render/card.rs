@@ -542,6 +542,22 @@ pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     format!("{} of {} MiB on the card, {} beside it", used >> 20, room >> 20, beside >> 20)
 }
 
+/// How the card is while the game stands still: its device's end with the exact code, if it is gone, else its memory. This asks the driver, and one that
+/// hangs may not answer: whatever else there is to say of such a game is said before. (VK #42, #3966, v0.9.2, GPL-3.0-or-later.)
+pub(super) fn standing() -> String {
+    // SAFETY: a plain query.
+    let gone = get().and_then(|card| unsafe { card.device.GetDeviceRemovedReason() }.err());
+    state(gone, memory_used)
+}
+
+fn state(gone: Option<windows::core::Error>, memory: impl FnOnce() -> Option<[u64; 2]>) -> String {
+    if let Some(why) = gone {
+        // (Last, in the form the launcher reads: [`crash::ended`].)
+        return format!("the card's device is gone: {}; dxgi_removal_reason={:#010x}", why.message(), why.code().0);
+    }
+    memory().map_or("the card does not say what memory it has".into(), |[used, room]| format!("the card's device is there and has {} of {} MiB", used >> 20, room >> 20))
+}
+
 /// What this process has of one kind of memory, and what Windows gives it.
 fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
@@ -755,6 +771,17 @@ pub(super) fn make() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_is_gone_is_told_of_with_its_exact_code() {
+        for (code, says) in [(DXGI_ERROR_DEVICE_HUNG, "0x887a0006"), (DXGI_ERROR_DEVICE_RESET, "0x887a0007"), (DXGI_ERROR_DRIVER_INTERNAL_ERROR, "0x887a0020")] {
+            let line = state(Some(code.into()), || panic!("a device that is gone is not asked for its memory"));
+            assert!(line.starts_with("the card's device is gone: ") && line.ends_with(&format!("; dxgi_removal_reason={says}")), "{line}");
+        }
+        let there = state(None, || Some([5886 << 20, 6971 << 20]));
+        assert!(there.contains("5886 of 6971 MiB") && !there.contains("dxgi_removal_reason"), "{there}");
+        assert!(!state(None, || None).contains("dxgi_removal_reason"));
+    }
 
     #[test]
     fn frame_polls_reuse_a_sample_for_fifty_ms_without_extending_its_lifetime() {

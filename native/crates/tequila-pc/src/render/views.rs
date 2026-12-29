@@ -68,6 +68,22 @@ const ADDRESS: u32 = 48;
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
 const SAMPLER_SLOTS: u32 = 2048;
+
+/// What a sampler slot has before the engine writes one there: linear, and past the engine's own slots, which nobody ever writes, clamped. A program
+/// that works out such a number (VK names decals) would otherwise mix in the texture's opposite edge. Adapted from VK v0.9.2 #1272 (GPL-3.0-or-later).
+/// `clamp`: rollback `LARP_PC_SAMPLER_CLAMP=0`, all of them wrap.
+fn fallback_sampler(slot: u32, clamp: bool) -> D3D12_SAMPLER_DESC {
+    let past = if clamp && slot >= SAMPLERS { D3D12_TEXTURE_ADDRESS_MODE_CLAMP } else { D3D12_TEXTURE_ADDRESS_MODE_WRAP };
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: past,
+        AddressV: past,
+        AddressW: past,
+        MaxAnisotropy: 1,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }
+}
 /// Frames after which no list reads a view that was written over, or a place that was given back.
 pub(super) const FRAMES: u64 = 6;
 /// Frames a retired `Tex` remains untouched in `Views::keeps` before the non-blocking zombie reaper nulls its descriptor
@@ -452,6 +468,7 @@ impl Counts {
 }
 
 struct Options {
+    lighting: bool,
     optimize: bool,
     opt2: bool,
     opt3: bool,
@@ -460,12 +477,15 @@ struct Options {
     ring: bool,
     retire: bool,
     metadata: bool,
+    /// See [`fallback_sampler`].
+    clamp: bool,
 }
 
 impl Options {
     fn new() -> Self {
         let on = super::dlss_inputs::says;
         Self {
+            lighting: on("LARP_PC_LIGHTING_OPT"),
             optimize: on("LARP_PC_VIEWS_OPT"),
             opt2: on("LARP_PC_VIEWS_OPT2"),
             opt3: on("LARP_PC_VIEWS_OPT3"),
@@ -474,6 +494,7 @@ impl Options {
             ring: on("LARP_PC_VIEWS_RING"),
             retire: on("LARP_PC_VIEWS_RETIRE"),
             metadata: on("LARP_PC_VIEWS_METADATA"),
+            clamp: on("LARP_PC_SAMPLER_CLAMP"),
         }
     }
 }
@@ -557,20 +578,59 @@ pub(crate) struct Views {
 
 const SHARDS: usize = 64;
 
+/// The complete identity of a decoded buffer SRV. Format zero denotes raw.
+/// For a typed SRV decode::buffer derives the texel size from the format.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ReadKey {
+    address: u64,
+    count: u32,
+    stride: u32,
+    shift: u32,
+    format: u32,
+}
+
+impl ReadKey {
+    #[inline]
+    fn of(v: &BufferView) -> Self {
+        let format = match v.form {
+            Form::Raw => 0,
+            Form::Typed { format, .. } => format,
+        };
+        Self { address: v.address, count: v.count, stride: v.stride, shift: v.shift, format }
+    }
+
+    // Adapted from VK v0.9.2 FedTableSrvCache (GPL-3.0-or-later). Different
+    // lengths at one base would otherwise compete for the same two slots.
+    #[inline]
+    fn index(&self, spread: bool) -> usize {
+        // Mix after hashing so equal-length reads retain exactly the old
+        // collision pattern, even for regularly spaced aligned addresses.
+        let base = (self.address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+        if spread { base ^ (self.count.wrapping_mul(0x9e37_79b9) >> 26) as usize } else { base }
+    }
+}
+
+/// Both ways fit in a single cache line. A decoded view always has a
+/// nonzero count, so a default key cannot match, even after begin().
+#[repr(align(64))]
+#[derive(Clone, Copy, Default)]
+struct ReadSet([(ReadKey, u32); 2]);
+const _: () = assert!(size_of::<ReadSet>() == 64);
+
 /// A recorder owns its blocks. Within a list an ordinary buffer SRV in one of them
 /// is immutable in both heaps. A slot used for a patch or a copy is never inserted.
 pub(super) struct DrawViews {
     block: u64,
     used: u32,
     valid: u64,
-    recent: Box<[[Option<(BufferView, u32)>; 2]]>,
+    recent: Box<[ReadSet]>,
     written: u64,
     reused: u64,
 }
 
 impl DrawViews {
     pub(super) fn new() -> Self {
-        Self { block: 0, used: BLOCK, valid: 0, recent: vec![[None; 2]; 64].into_boxed_slice(), written: 0, reused: 0 }
+        Self { block: 0, used: BLOCK, valid: 0, recent: vec![ReadSet::default(); 64].into_boxed_slice(), written: 0, reused: 0 }
     }
 
     pub(super) fn begin(&mut self, new_frame: bool) {
@@ -688,7 +748,7 @@ impl Views {
         v.files.shown_by(me);
         v.empty();
         for s in 0..SAMPLER_SLOTS {
-            v.sampler(s, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]));
+            v.sampler(s, &fallback_sampler(s, v.options.clamp));
         }
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
         debug_assert_eq!(at, 0);
@@ -1131,9 +1191,21 @@ impl Views {
         self.says_all(slot, va, size, 0, 0, 0);
     }
 
+    /// A ring slot never enters loose or bare. It needs no saved copy of the record.
+    fn stand_draw(&self, address: u64, len: u64) {
+        if !self.space.backed(address, len)
+            && let Err(why) = self.space.show(address, len, Wants::Always("a draw's view"))
+        {
+            self.why_with(|| format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
+        }
+    }
+
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.
     fn stands(&self, slot: u32, address: u64, len: u64, says: &Says, last: bool) {
         let ring = Self::of_ring(slot);
+        if ring && self.options.ring {
+            return self.stand_draw(address, len);
+        }
         if last && !ring && !self.space.backed(address, len) && pieces::around(address as usize).is_none() {
             // Not streamed memory: whoever puts a buffer there says so, if late, and the view shows its place already. (To be shown now, the page would
             // have to be opened by its address, while others write into it. See [`pieces`].)
@@ -1147,10 +1219,6 @@ impl Views {
                 self.why_with(|| format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
                 return;
             }
-        }
-        // A draw never enters loose or bare. The second range walk could only discard its result.
-        if ring && self.options.ring {
-            return;
         }
         if self.space.backed(address, len) {
             if !ring && self.space.may_go(address) {
@@ -1821,20 +1889,25 @@ impl Views {
     /// As [`Self::read`]. `ring` belongs to this list.
     pub(super) unsafe fn draw_slot(&self, ring: &mut DrawViews, record: u64) -> u32 {
         // SAFETY: the caller's.
-        let says = unsafe { self.read(record) };
-        if let Some(r) = &says
-            && let Some(v) = self.draw_buffer(r)
-        {
+        let words = unsafe { get::<Words>(record as usize) };
+        let direct = self.options.lighting && self.options.ring && placed_srv(&words);
+        let view = if direct { self.placed_buffer(&words) } else { None };
+        // Keep the full decoder for objects (including their turns), UAVs and all diagnostics.
+        let says = if view.is_none() { records::read(&self.shapes, &words) } else { None };
+        if let Some(v) = view.or_else(|| self.draw_buffer(says.as_ref()?)) {
+            // Twelve-byte texels may require a second window and additional tile
+            // mappings. UAVs must register their write range even on a repeat.
             let cache = !v.unordered && !matches!(v.form, Form::Typed { texel: 12, .. });
             let bytes = v.own_bytes();
-            let index = (v.address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+            let key = ReadKey::of(&v);
+            let index = key.index(self.options.optimize && self.options.opt2);
             let bit = 1 << index;
+            // Aligned raw views with different shifts, lengths or strides
+            // often alternate at the same address. Probe the displaced SRV
+            // only on a miss. Both ways belong exclusively to this list.
             if cache
                 && ring.valid & bit != 0
-                && let Some(&(_, slot)) = ring.recent[index][0]
-                    .as_ref()
-                    .filter(|p| p.0 == v)
-                    .or_else(|| ring.recent[index][1].as_ref().filter(|p| p.0 == v))
+                && let Some(&(_, slot)) = ring.recent[index].0.iter().find(|p| p.0 == key)
                 && self.same_buffer(slot, &v, bytes)
             {
                 ring.reused += 1;
@@ -1846,11 +1919,15 @@ impl Views {
             let slot = ring.take(self, 1);
             ring.written += 1;
             self.turn(slot, None);
-            self.stands(slot, v.address, bytes, r, false);
+            if let Some(r) = &says {
+                self.stands(slot, v.address, bytes, r, false);
+            } else {
+                self.stand_draw(v.address, bytes);
+            }
             if self.buffer_range(slot, &v, bytes) && cache {
-                let bucket = &mut ring.recent[index];
-                bucket[1] = if self.options.opt2 && ring.valid & bit != 0 { bucket[0] } else { None };
-                bucket[0] = Some((v, slot));
+                let bucket = &mut ring.recent[index].0;
+                bucket[1] = if self.options.opt2 && ring.valid & bit != 0 { bucket[0] } else { Default::default() };
+                bucket[0] = (key, slot);
                 ring.valid |= bit;
             }
             return slot;
@@ -1895,6 +1972,15 @@ impl Views {
         }
     }
 
+    /// The buffer case of records::described. There is no numbered shape or object
+    /// to resolve. Keep alignment, bounds, format conversion and slack in decode::buffer.
+    #[inline]
+    fn placed_buffer(&self, w: &Words) -> Option<BufferView> {
+        let memory = u64::from(w[2]) | u64::from(w[3]) << 32;
+        let desc = [w[4] & 255, decode::BUFFER, w[7], 0, w[5], w[4] >> 8 & 255, w[6], w[4] >> 16, w[1] >> 8 & 1, 0];
+        decode::buffer(&desc, false, self.space.title_address(memory)).ok()
+    }
+
     /// The bytes a view made for one draw shows, if it is one of raw bytes for shaders to read: their address and number.
     ///
     /// # Safety
@@ -1906,6 +1992,13 @@ impl Views {
 
     #[inline]
     pub(super) fn raw_bytes_of(&self, record: &Words) -> Option<(u64, u64)> {
+        if !records::may_be_raw_shader(record) {
+            return None;
+        }
+        if self.options.lighting && placed_srv(record) {
+            let v = self.placed_buffer(record)?;
+            return raw_range(v);
+        }
         let (words, memory) = match records::read(&self.shapes, record)? {
             Says::Shader { resource, desc } => match resource.what()? {
                 What::Buffer { address, bytes } => (desc.unwrap_or_else(|| whole_buffer(bytes, false)), address),
@@ -1918,7 +2011,7 @@ impl Views {
             _ => return None,
         };
         let v = decode::buffer(&words, false, self.space.title_address(memory)).ok()?;
-        (v.form == Form::Raw).then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)))
+        raw_range(v)
     }
 
     /// The bytes a view shows, whatever its kind and format: their address and number. None of a texture.
@@ -2701,6 +2794,21 @@ fn placed_view<const N: usize>(desc: &[u32; N]) -> (&[u32; 10], u64) {
     (&desc.as_chunks::<10>().0[0], u64::from(desc[10]) | u64::from(desc[11]) << 32)
 }
 
+// Header bits of the engine's 32-byte records (records::head and records::describe).
+const PLACED_SHADER: u32 = 4;
+const DESCRIBED: u32 = 1 << 3;
+
+#[inline]
+fn placed_srv(w: &Words) -> bool {
+    // Only ordinary 47-bit addresses. Folded file handles need records::unfold.
+    w[0] == records::TAG && w[1] & 255 == (PLACED_SHADER | DESCRIBED | decode::BUFFER << 4) && w[3] < 0x8000
+}
+
+#[inline]
+fn raw_range(v: BufferView) -> Option<(u64, u64)> {
+    (v.form == Form::Raw).then(|| (v.address + u64::from(v.shift), v.bytes() - u64::from(v.shift)))
+}
+
 /// A whole buffer as raw bytes, in a view's words.
 fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
     let mut w = [0u32; 10];
@@ -3385,7 +3493,8 @@ mod tests {
         let last = draw(&mut ring, false, 1, 16, 4);
         ring.begin(false);
         assert_ne!(draw(&mut ring, false, 1, 16, 4), last);
-        let writes = if v.options.opt2 { 9 } else { 10 };
+        // With range hashing the 18-dword reads no longer evict the first 17-dword read.
+        let writes = if !v.options.opt2 { 10 } else if v.optimize() { 8 } else { 9 };
         assert_eq!(ring.used, writes);
         ring.report(&v);
         ring.report(&v);
@@ -3605,5 +3714,178 @@ mod tests {
             assert_eq!(zweak.strong_count(), 0, "reaped zombie must drain out of Views::old after FRAMES frames");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_slots_the_engine_never_writes_are_clamped() {
+        for slot in [0, 1, SAMPLERS - 1, SAMPLERS, SAMPLERS + 1, SAMPLER_SLOTS - 1] {
+            for clamp in [false, true] {
+                let d = fallback_sampler(slot, clamp);
+                let past = if clamp && slot >= SAMPLERS { D3D12_TEXTURE_ADDRESS_MODE_CLAMP } else { D3D12_TEXTURE_ADDRESS_MODE_WRAP };
+                assert_eq!([d.AddressU, d.AddressV, d.AddressW], [past; 3], "{slot}");
+                assert_eq!((d.Filter, d.MipLODBias, d.MinLOD, d.MaxLOD), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 0.0, 0.0, f32::MAX));
+            }
+        }
+    }
+
+    /// Reads a texture of the columns 0 and 1 at its left edge and in its middle, through both kinds of slots.
+    #[test]
+    fn unwritten_sampler_slots_stay_linear_and_clamped_in_every_heap() {
+        const READ: &str = r#"Texture2D<float> t : register(t0); SamplerState s : register(s0); RWByteAddressBuffer o : register(u0);
+            [RootSignature("DescriptorTable(SRV(t0)), DescriptorTable(Sampler(s0)), UAV(u0)")]
+            [numthreads(1,1,1)] void main() {
+                o.Store(0, asuint(t.SampleLevel(s, float2(0, 0.5), 0))); o.Store(4, asuint(t.SampleLevel(s, float2(0.5, 0.5), 0))); }"#;
+        let (Some(gpu), Some(code)) = (Gpu::get(), crate::render::pipelines::tests::compiled("cs_6_0", READ)) else { return };
+        let d = &gpu.device;
+        // SAFETY: our own shader with its root signature; plain creations.
+        let (root, state, texture, shown) = unsafe {
+            let root: ID3D12RootSignature = d.CreateRootSignature(0, &code).unwrap();
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let state: ID3D12PipelineState = d.CreateComputePipelineState(&desc).unwrap();
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            let plane = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture: Option<ID3D12Resource> = None;
+            d.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &plane, D3D12_RESOURCE_STATE_COMMON, None, &mut texture).unwrap();
+            let texture = texture.unwrap();
+            let shown = Heap::new(d, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true).unwrap();
+            d.CreateShaderResourceView(&texture, None, shown.at(0));
+            (root, state, texture, shown)
+        };
+        let rows = super::super::testgpu::committed(d, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        gpu.write_buffer(&rows, 0, &[0f32, 1.0].map(f32::to_le_bytes).concat());
+        gpu.copy_rows(&texture, &rows, DXGI_FORMAT_R32_FLOAT, [2, 1], 256, true);
+        // Transition the uploaded texture from COPY_DEST to NON_PIXEL_SHADER_RESOURCE for D3D12 debug layer parity.
+        gpu.run(|l| {
+            let transition = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    }),
+                },
+            };
+            // SAFETY: live texture just uploaded via `copy_rows`, transitioning once before compute SRV reads.
+            unsafe {
+                l.ResourceBarrier(&[transition]);
+            }
+        });
+        let out = super::super::testgpu::committed(d, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let space = Arc::new(Space::new(d).unwrap());
+        for clamp in [true, false] {
+            let tables = Arc::new(Mapped::new(d, WORDS + 65536).unwrap());
+            let options = Options { clamp, ..Options::new() };
+            let v = Views::with(d, space.clone(), Arc::new(Textures::new(d).unwrap()), tables, Files::new(d).unwrap(), options).unwrap();
+            for frame in 0..=FRAMES {
+                for (slot, edge) in [(0, 0.5), (SAMPLERS - 1, 0.5), (SAMPLERS, if clamp { 0.0 } else { 0.5 }), (SAMPLER_SLOTS - 1, if clamp { 0.0 } else { 0.5 })] {
+                    // SAFETY: heaps and memory that live until the list has run.
+                    gpu.run(|l| unsafe {
+                        l.SetDescriptorHeaps(&[Some(shown.heap.clone()), v.heaps()[1].clone()]);
+                        l.SetComputeRootSignature(&root);
+                        l.SetPipelineState(&state);
+                        l.SetComputeRootDescriptorTable(0, shown.card(0));
+                        l.SetComputeRootDescriptorTable(1, v.sampler_card(slot));
+                        l.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                        l.Dispatch(1, 1, 1);
+                    });
+                    let read: Vec<f32> = gpu.read_buffer(&out, 0, 8).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                    assert_eq!(read, [edge, 0.5], "slot {slot}, frame {frame}, clamp {clamp}");
+                }
+                v.frame();
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    fn lighting_views(gpu: &Gpu) -> Views {
+        let d = &gpu.device;
+        let space = Arc::new(Space::new(d).unwrap());
+        let textures = Arc::new(Textures::new(d).unwrap());
+        let tables = Arc::new(Mapped::new(d, WORDS + 65536).unwrap());
+        let views = Views::new(d, space, textures, tables, Files::new(d).unwrap()).unwrap();
+        Arc::try_unwrap(views).unwrap_or_else(|_| panic!("only the test owns the views"))
+    }
+
+    #[test]
+    fn lighting_reads_match_the_full_decoder() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut v = lighting_views(&gpu);
+        let address = 9u64 << 30;
+        let cpu = v.space.arena(address, 65536, 65536, 65536).unwrap() as u64;
+        let mut check = |w: Words| {
+            v.options.lighting = false;
+            let expected = v.raw_bytes_of(&w);
+            v.options.lighting = true;
+            assert_eq!(v.raw_bytes_of(&w), expected, "{w:x?}");
+            if placed_srv(&w) {
+                assert_eq!(v.placed_buffer(&w), v.draw_buffer(&records::read(&v.shapes, &w).unwrap()), "{w:x?}");
+            }
+        };
+        let shapes = Shapes::new(1);
+        let mut d = [0; 16];
+        d[1] = decode::BUFFER;
+        for at in [0, cpu, cpu + 4, address + 12, address + 3, 1 << 62 | 1234] {
+            (d[10], d[11]) = (at as u32, (at >> 32) as u32);
+            for (format, stride, raw) in [(39, 0, 1), (39, 0, 0), (0, 12, 0), (0, 0, 0), (6, 0, 0), (42, 0, 0), (255, 0, 0)] {
+                (d[0], d[7], d[8]) = (format, stride, raw);
+                for (low, high, count) in [(0, 0, 0), (3, 0, 13), (u32::MAX, 255, u32::MAX)] {
+                    (d[4], d[5], d[6]) = (low, high, count);
+                    check(records::placed(&shapes, false, &[1; 14], &d, 11).unwrap());
+                }
+            }
+        }
+        check([0; 8]);
+        check(records::constants(address, 256, 1));
+        let object = crate::render::resources::tests::buffer(address, 65536);
+        let name = Name::of(object);
+        for unordered in [false, true] {
+            check(records::of_object(unordered, name, None, 0).unwrap());
+            check(records::of_object(unordered, name, Some(&whole_buffer(128, unordered)), 0).unwrap());
+            check(records::of_object(unordered, name, Some(&[28, 4, 0, 0, 0, 1, 0, 0, 0, 0]), 0).unwrap());
+        }
+        assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
+        check(records::of_object(false, name, None, 0).unwrap());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn compact_read_keys_distinguish_every_decoded_buffer_format() {
+        let mut reads = Vec::new();
+        for format in 0..=255 {
+            let mut words = whole_buffer(128, false);
+            words[0] = format;
+            words[8] = 0;
+            if let Ok(v) = decode::buffer(&words, false, 65536) {
+                reads.push(v);
+            }
+        }
+        for (first, count, stride) in [(0, 32, 4), (1, 31, 4), (2, 30, 4), (3, 29, 4), (0, 16, 8), (0, 32, 65535)] {
+            let words = [0, decode::BUFFER, 0, 0, first, 0, count, stride, 0, 0];
+            reads.push(decode::buffer(&words, false, 65536).unwrap());
+        }
+        for a in &reads {
+            let key = ReadKey::of(a);
+            assert!(key != ReadKey::default());
+            for b in &reads {
+                assert_eq!(key == ReadKey::of(b), a == b, "{a:?} vs {b:?}");
+            }
+        }
     }
 }

@@ -68,12 +68,51 @@ pub(crate) struct Program {
     whole: Arc<Made>,
     quad: OnceLock<Arc<Made>>,
     no_depth: OnceLock<Box<Program>>,
+    /// Whether it is of the world and may fade in and out ([`may_fade`]).
+    fades: bool,
+    /// A draw waited for the form that leaves out pixels, and it was not there in time.
+    in_vain: AtomicBool,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
     /// Which of the passes a player can leave out it is of ([`light::part_of`]).
     light: u8,
     /// What of ours follows it while rays find nothing.
     pub(crate) role: Option<super::recorder::estimate::Role>,
+}
+
+/// So long a draw of something that fades waits for the form it fades with. (One that is kept on disk takes some milliseconds, a compile hundreds.)
+const A_MOMENT: Duration = Duration::from_millis(50);
+
+/// What decides how long a draw waits for its pipeline ([`Patience::of`]).
+struct Patience {
+    /// It wants the form that leaves out pixels, of something that fades.
+    fades: bool,
+    /// The form that is drawn whole is there.
+    whole: bool,
+    /// Somebody waited for it already.
+    in_vain: bool,
+}
+
+impl Patience {
+    /// What fades is drawn whole meanwhile: it comes a little early or goes a little late, but the picture does not stand for it.
+    /// Everything else waits up to `most`: what is left out is a hole in the picture, and may never come again.
+    fn of(&self, most: Duration) -> Duration {
+        match (self.fades && self.whole, self.in_vain) {
+            (false, _) => most,
+            (true, false) => most.min(A_MOMENT),
+            (true, true) => Duration::ZERO,
+        }
+    }
+}
+
+/// Whether what fades is drawn whole while the form for it is compiled.
+/// `LARP_QUAD_VARIANT_WAIT=1` or `PROSECCO_PIPELINE_PATIENCE=0`: draws wait for that too.
+fn whole_meanwhile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_QUAD_VARIANT_WAIT").map_or(true, |v| v.trim() != "1")
+            && super::dlss_inputs::says("PROSECCO_PIPELINE_PATIENCE")
+    })
 }
 
 /// The form for draws while no depth buffer is bound ([`Programs::for_targets`]). None: it has no other than its own.
@@ -91,12 +130,45 @@ pub(crate) type Describe = Box<dyn Fn(usize) -> Option<Arc<[u8]>> + Send + Sync>
 
 type Known = (Arc<[u8]>, Option<Arc<Program>>);
 
+// Keep the eight-way MRU search bounded. With one set a loop over nine
+// programs takes the shared index lock on every switch. Split that index too,
+// so misses on unrelated objects need not contend on the same reader count.
+const SET_BITS: u32 = 3;
+// Keep the shared index at eight shards. A recorder can cycle through more
+// than 64 programs across lists. Split each local set four ways so these
+// switches don't repeatedly take the shard lock and clone both shared Arcs.
+const RECENT_BITS: u32 = SET_BITS + 2;
+
+fn object_sets<T: Default>(count: usize) -> Box<[T]> {
+    std::iter::repeat_with(T::default).take(count).collect()
+}
+
+#[inline]
+fn object_set(object: usize, count: usize) -> usize {
+    // High bits of a product spread even regularly spaced, aligned addresses.
+    let bits = if count == 1 << RECENT_BITS { RECENT_BITS } else { SET_BITS };
+    (object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - bits)) & (count - 1)
+}
+
+#[derive(Default)]
+#[repr(align(64))]
+struct Shard(RwLock<Map<usize, Known>>);
+
 /// A recorder never outlives its renderer. API addresses are recycled, so a hit
 /// counts only while no object was freed since its description was looked at
 /// ([`objects::freed`]). Otherwise look again. The description comes as another
 /// count of an Arc all recording threads share, too much for each draw.
-#[derive(Default)]
-pub(super) struct Recent([Option<Seen>; 8]);
+pub(super) struct Recent {
+    sets: Box<[[Option<Seen>; 8]]>,
+}
+
+impl Default for Recent {
+    fn default() -> Self {
+        static FAST: OnceLock<bool> = OnceLock::new();
+        let fast = *FAST.get_or_init(|| super::dlss_inputs::says("LARP_PC_PSO_FAST_OPT"));
+        Self::new(super::pipelines::cache_opt(), fast)
+    }
+}
 
 struct Seen {
     object: usize,
@@ -106,32 +178,45 @@ struct Seen {
 }
 
 impl Recent {
+    fn new(optimized: bool, fast: bool) -> Self {
+        let count = match (optimized, fast) {
+            (false, _) => 1,
+            (true, false) => 1 << SET_BITS,
+            (true, true) => 1 << RECENT_BITS,
+        };
+        Self { sets: object_sets(count) }
+    }
+
+    #[inline]
     pub(super) fn get(&mut self, programs: &Programs, object: usize) -> Option<&Arc<Program>> {
         self.get_at(programs, object, objects::freed())
     }
 
+    #[inline]
     fn get_at(&mut self, programs: &Programs, object: usize, freed: u64) -> Option<&Arc<Program>> {
-        let index = self.0.iter().position(|entry| entry.as_ref().is_some_and(|s| s.object == object));
-        let i = index.unwrap_or(self.0.len() - 1);
-        let seen = index.and_then(|i| self.0[i].as_mut());
+        let bucket = object_set(object, self.sets.len());
+        let set = &mut self.sets[bucket];
+        let index = set.iter().position(|entry| entry.as_ref().is_some_and(|s| s.object == object));
+        let i = index.unwrap_or(set.len() - 1);
+        let seen = index.and_then(|i| set[i].as_mut());
         if seen.as_ref().is_none_or(|s| s.freed != freed) {
             let words = (programs.describe)(object)?;
             match seen {
                 Some(s) if Arc::ptr_eq(&s.program.words, &words) => s.freed = freed,
-                _ => self.0[i] = Some(Seen { object, freed, program: programs.described(object, words)? }),
+                _ => set[i] = Some(Seen { object, freed, program: programs.described(object, words)? }),
             }
         }
         if i != 0 {
-            self.0[..=i].rotate_right(1);
+            set[..=i].rotate_right(1);
         }
-        self.0[0].as_ref().map(|s| &s.program)
+        set[0].as_ref().map(|s| &s.program)
     }
 }
 
 pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
     describe: Describe,
-    by_object: RwLock<Map<usize, Known>>,
+    by_object: Box<[Shard]>,
     /// Compute programs in another form than the engine's own, by hash and form ([`super::raw`], [`super::raw_shadows`]).
     seconds: Map<(u64, u8), (Pipeline, Arc<Made>)>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
@@ -155,6 +240,8 @@ pub(crate) struct Counts {
     pub(crate) late: AtomicU64,
     pub(crate) without: AtomicU64,
     waited_us: AtomicU64,
+    /// Draws of what fades that were drawn whole meanwhile ([`Patience`]).
+    whole: AtomicU64,
     /// Threads whose draw waits now.
     standing: AtomicU64,
     /// Previously-drawn disk-cached pipelines asynchronously warm-loaded by `pc-met` when residency had headroom.
@@ -190,10 +277,15 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
+        Self::with_cache(pipelines, describe, wait, super::pipelines::cache_opt())
+    }
+
+    fn with_cache(pipelines: Pipelines, describe: Describe, wait: Duration, optimized: bool) -> Programs {
+        let by_object = object_sets(if optimized { 1 << SET_BITS } else { 1 });
         Programs {
             pipelines,
             describe,
-            by_object: RwLock::default(),
+            by_object,
             seconds: Map::default(),
             wait,
             drawn: None,
@@ -231,7 +323,7 @@ impl Programs {
         match made.failed() {
             Some(why) => self.say(why),
             // (It may have gone because nobody wanted it for long.)
-            None => drop(self.pipelines.get(of, false)),
+            None => self.pipelines.request_again(made, of, false),
         }
         None
     }
@@ -387,7 +479,8 @@ impl Programs {
     }
 
     fn described(&self, object: usize, words: Arc<[u8]>) -> Option<Arc<Program>> {
-        if let Some((w, p)) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
+        let by_object = &self.by_object[object_set(object, self.by_object.len())].0;
+        if let Some((w, p)) = by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
             && Arc::ptr_eq(w, &words)
         {
             return p.clone();
@@ -395,17 +488,30 @@ impl Programs {
         let program = match created::pipeline(&words) {
             Ok(of) => {
                 let whole = self.pipelines.get(&of, false);
+                let fades = may_fade(&of);
                 // On `>= 8 GB` caps (`most >= 2 * KEPT`) or when explicitly opted in via `LARP_PSO_PREWARM_FADE=1`,
                 // pre-warm the `quad=true` LOD-fade variant asynchronously off-thread (defaults OFF on 6 GB RTX 4050
                 // to avoid speculative fade bloat; cold-only LRU evicts unused `last == 0` speculative PSOs first).
-                if fade_prewarm_eligible(self.pipelines.most(), prewarm_fade_on()) && may_fade(&of) {
+                if fade_prewarm_eligible(self.pipelines.most(), prewarm_fade_on()) && fades {
                     let _ = self.pipelines.prepare(&of, true);
                 }
                 self.note(&of, false, &words);
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), no_depth: OnceLock::new(), samples, sample_mask }))
+                Some(Arc::new(Program {
+                    light,
+                    role: super::recorder::estimate::role_of(&of),
+                    of,
+                    words: words.clone(),
+                    whole,
+                    quad: OnceLock::new(),
+                    no_depth: OnceLock::new(),
+                    fades,
+                    in_vain: AtomicBool::new(false),
+                    samples,
+                    sample_mask,
+                }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -413,7 +519,7 @@ impl Programs {
                 None
             }
         };
-        self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
+        by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
         program
     }
 
@@ -427,8 +533,17 @@ impl Programs {
         p.no_depth.get_or_init(|| {
             let of = without_depth(&p.of).unwrap_or_else(|| p.of.clone());
             Box::new(Program {
-                whole: self.pipelines.get(&of, false), of, words: p.words.clone(), quad: OnceLock::new(),
-                no_depth: OnceLock::new(), samples: p.samples, sample_mask: p.sample_mask, light: p.light, role: p.role,
+                whole: self.pipelines.get(&of, false),
+                fades: may_fade(&of),
+                of,
+                words: p.words.clone(),
+                quad: OnceLock::new(),
+                no_depth: OnceLock::new(),
+                in_vain: AtomicBool::new(false),
+                samples: p.samples,
+                sample_mask: p.sample_mask,
+                light: p.light,
+                role: p.role,
             })
         })
     }
@@ -468,13 +583,26 @@ impl Programs {
             return None;
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
-        let _ = self.pipelines.get(&p.of, quad);
+        self.pipelines.request_again(made, &p.of, quad);
+        let fades = quad && p.fades && whole_meanwhile();
+        let patience = Patience { fades, whole: fades && self.pipelines.want(&p.whole), in_vain: p.in_vain.load(Relaxed) };
+        let most = patience.of(self.wait);
+        if patience.fades && patience.whole && most.is_zero() {
+            self.counts.whole.fetch_add(1, Relaxed);
+            return Some(&p.whole);
+        }
         let began = Instant::now();
         self.counts.standing.fetch_add(1, Relaxed);
-        let there = !self.wait.is_zero() && made.comes(self.wait);
+        let there = !most.is_zero() && made.comes(most);
         self.counts.standing.fetch_sub(1, Relaxed);
-        self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        slow::spent(On::Programs, began.elapsed());
+        let took = if most.is_zero() { Duration::ZERO } else { began.elapsed() };
+        self.counts.waited_us.fetch_add(took.as_micros() as u64, Relaxed);
+        slow::spent(On::Programs, took);
+        if !there && patience.fades && patience.whole {
+            p.in_vain.store(true, Relaxed);
+            self.counts.whole.fetch_add(1, Relaxed);
+            return Some(&p.whole);
+        }
         if !there {
             if let Some(of) = made.stuck() {
                 self.say(&format!("{of}: the driver has been compiling it for more than half a minute; what it draws is left out until it is there"));
@@ -525,7 +653,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for, {} disk warmed; {}",
+             {} draws left out until theirs is there, {} for good, {} drawn whole while the form they fade with was made; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for, {} disk warmed; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -539,6 +667,7 @@ impl Programs {
             s.failed,
             n(&c.late),
             n(&c.without),
+            n(&c.whole),
             n(&c.waited_us) / 1000,
             s.signatures,
             self.pipelines.kept(),
@@ -579,5 +708,115 @@ mod tests {
         assert_eq!(warm_ceiling(4096), 4032);
         assert_eq!(warm_ceiling(16), 14);
         assert_eq!(ahead_ceiling(16), 12);
+    }
+
+    #[test]
+    fn what_fades_waits_a_moment_once_and_is_drawn_whole_then() {
+        let most = Duration::from_secs(60);
+        assert_eq!(Patience { fades: true, whole: true, in_vain: false }.of(most), A_MOMENT, "one from disk is there by then: no pop");
+        assert_eq!(Patience { fades: true, whole: true, in_vain: true }.of(most), Duration::ZERO, "each frame would stand otherwise");
+        assert_eq!(Patience { fades: true, whole: false, in_vain: true }.of(most), most);
+        assert_eq!(Patience { fades: false, whole: true, in_vain: true }.of(most), most);
+        assert_eq!(Patience { fades: true, whole: true, in_vain: false }.of(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn recorder_sets_preserve_the_shard_mapping_and_rollback() {
+        let rc3 = Recent::new(true, false);
+        let fast = Recent::new(true, true);
+        assert_eq!(Recent::new(false, true).sets.len(), 1);
+        assert_eq!(rc3.sets.len(), 8);
+        assert_eq!(fast.sets.len(), 32);
+        for i in 0..4096 {
+            let address = i * 160usize;
+            let shard = address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - SET_BITS);
+            assert_eq!(object_set(address, 1), 0);
+            assert_eq!(object_set(address, rc3.sets.len()), shard);
+            assert_eq!(object_set(address, fast.sets.len()) >> 2, shard);
+        }
+        let expected = match (super::super::pipelines::cache_opt(), super::super::dlss_inputs::says("LARP_PC_PSO_FAST_OPT")) {
+            (false, _) => 1,
+            (true, false) => 8,
+            (true, true) => 32,
+        };
+        assert_eq!(Recent::default().sets.len(), expected);
+    }
+
+    #[test]
+    fn recent_programs_promote_hits_and_revalidate_recycled_addresses() {
+        use super::super::bindings::tests::{COMPUTE, Data};
+        use super::super::pack::tests::pack;
+        use super::super::pipelines::tests::compiled;
+
+        let (Some(gpu), Some(code)) = (super::super::testgpu::Gpu::get(), compiled("cs_6_0", "[numthreads(1,1,1)] void main() {}")) else {
+            return;
+        };
+        let pack = Arc::new(pack("programs-recent", &[(0x11, 3, 0, Data::of(COMPUTE).written(), code)]));
+        let words = || -> Arc<[u8]> { [&[1, 5][..], &0x11u64.to_le_bytes(), &[1]].concat().into() };
+        let descriptions = Arc::new(RwLock::new((0..9).map(|_| words()).collect::<Vec<_>>()));
+        let asked = Arc::new(AtomicU64::new(0));
+        let programs = Programs::new(
+            Pipelines::new(&gpu.device, pack, 1).unwrap(),
+            Box::new({
+                let (descriptions, asked) = (descriptions.clone(), asked.clone());
+                move |object| {
+                    asked.fetch_add(1, Relaxed);
+                    descriptions.read().unwrap().get(object).cloned()
+                }
+            }),
+            Duration::from_secs(20),
+        );
+        let mut recent = Recent::new(false, true);
+        let first = recent.get_at(&programs, 0, 5).unwrap().clone();
+        for i in 1..8 {
+            recent.get_at(&programs, i, 5).unwrap();
+        }
+        assert!(Arc::ptr_eq(&first, recent.get_at(&programs, 0, 5).unwrap()));
+        recent.get_at(&programs, 8, 5).unwrap();
+        assert_eq!(recent.sets[0].each_ref().map(|s| s.as_ref().unwrap().object), [8, 0, 7, 6, 5, 4, 3, 2]);
+        assert!(Arc::ptr_eq(&first, recent.get_at(&programs, 0, 5).unwrap()));
+        assert_eq!(asked.load(Relaxed), 9);
+        for _ in 0..3 {
+            assert!(Arc::ptr_eq(&first, recent.get_at(&programs, 0, 6).unwrap()));
+        }
+        assert_eq!(asked.load(Relaxed), 10);
+        let mut wide = Recent::new(true, false);
+        for generation in [5, 6] {
+            let before = asked.load(Relaxed);
+            for _ in 0..3 {
+                for i in 0..9 {
+                    wide.get_at(&programs, i, generation).unwrap();
+                }
+            }
+            assert_eq!(asked.load(Relaxed) - before, 9);
+        }
+        descriptions.write().unwrap()[0] = words();
+        let replaced = recent.get_at(&programs, 0, 7).unwrap().clone();
+        assert!(!Arc::ptr_eq(&first, &replaced));
+        assert!(Arc::ptr_eq(&replaced, wide.get_at(&programs, 0, 7).unwrap()));
+        assert_eq!(recent.sets[0].each_ref().map(|s| s.as_ref().unwrap().object), [0, 8, 7, 6, 5, 4, 3, 2]);
+        assert!(Arc::ptr_eq(&replaced, &programs.of(0).unwrap()));
+        descriptions.write().unwrap().truncate(8);
+        assert!(recent.get_at(&programs, 8, 8).is_none());
+        assert!(wide.get_at(&programs, 8, 8).is_none());
+        let mut fast = Recent::new(true, true);
+        descriptions.write().unwrap().resize_with(128, words);
+        for generation in [10, 11] {
+            let before = asked.load(Relaxed);
+            for _ in 0..3 {
+                for i in 0..128 {
+                    fast.get_at(&programs, i, generation).unwrap();
+                }
+            }
+            assert_eq!(asked.load(Relaxed) - before, 128);
+        }
+        let old = fast.get_at(&programs, 127, 11).unwrap().clone();
+        descriptions.write().unwrap()[127] = words();
+        let new = fast.get_at(&programs, 127, 12).unwrap();
+        assert!(!Arc::ptr_eq(&old, new));
+        assert!(Arc::ptr_eq(new, &programs.of(127).unwrap()));
+        descriptions.write().unwrap().pop();
+        assert!(fast.get_at(&programs, 127, 13).is_none());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

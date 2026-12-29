@@ -292,6 +292,39 @@ impl Mapper {
         self.enqueue(buffer, heap, rows, true);
     }
 
+    /// Resolve and retain the entire multi-group mapping request before taking `pending`.
+    /// No queue can observe a prefix if a later window or heap fails to resolve.
+    pub(super) fn map_groups<'a, R: Iterator<Item = Row>>(
+        &self,
+        count: usize,
+        groups: impl Iterator<Item = Result<(&'a ID3D12Resource, &'a ID3D12Heap, R), String>>,
+    ) -> Result<(), String> {
+        let mut asked = Vec::with_capacity(count);
+        for group in groups {
+            let (buffer, heap, rows) = group?;
+            for row in rows {
+                asked.push(Asked { buffer: buffer.clone(), heap: Some(heap.clone()), row });
+            }
+        }
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let added = asked.len() as u64;
+        let mut p = self.pending();
+        p.rows.append(&mut asked);
+        p.has_urgent = true;
+        p.urgent_target = p.urgent_target.max(p.value);
+        self.urgent_target.fetch_max(p.value, Release);
+        self.urgent_pending.store(true, Release);
+        let asleep = std::mem::take(&mut p.asleep);
+        drop(p);
+        self.asked.fetch_add(added, Relaxed);
+        if asleep {
+            self.some.notify_one();
+        }
+        Ok(())
+    }
+
     /// Queues NULL-unmaps of retired empty heaps without forcing active Graphics/Compute queues to flush or stall on `before()`.
     /// The background `Mapper::work()` thread coalesces them in batches while `space.rs` still waits on `done() >= sent()` before dropping the heap.
     pub(super) fn unmap_deferred(&self, buffer: &ID3D12Resource, rows: &[Row]) {
@@ -1158,6 +1191,50 @@ pub(super) mod tests {
         assert!(done.load(Acquire));
         assert!(m.needed.load(Acquire) >= 1);
         m.settle();
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn map_groups_batches_multi_group_requests_and_preserves_order_and_errors() {
+        const TILE: u64 = 65536;
+        let Some(gpu) = Gpu::get() else { return };
+        let m = Mapper::new(&gpu.device).expect("a mapper");
+        // SAFETY: plain creations.
+        let (buffer, heap) = unsafe {
+            let mut buffer: Option<ID3D12Resource> = None;
+            gpu.device.CreateReservedResource(&buffer_desc(32 * TILE, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer).unwrap();
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: 16 * TILE,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                ..Default::default()
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            gpu.device.CreateHeap(&desc, &mut heap).unwrap();
+            (buffer.unwrap(), heap.unwrap())
+        };
+        let row = |to, from, tiles| Row { to, from, tiles };
+        // Populate heap tiles 0, 1, 8, 9 with distinct bytes via buffer.
+        m.map(&buffer, Some(&heap), &[row(0, 0, 2), row(8, 8, 2)]);
+        for (tile, byte) in [(0u64, 1u8), (1, 2), (8, 4), (9, 5)] {
+            gpu.write_buffer(&buffer, tile * TILE + 64, &[byte; 4]);
+        }
+        m.settle();
+        let sent_before = m.sent();
+        // A failing later group must enqueue zero rows from earlier groups.
+        let failing = [Ok((&buffer, &heap, [row(24, 0, 1)].into_iter())), Err("window failed".to_owned())];
+        assert!(m.map_groups(2, failing.into_iter()).is_err());
+        assert_eq!(m.sent(), sent_before);
+        assert!(m.pending().rows.is_empty());
+        // Multi-group request after a pending null mapping: later groups win over earlier rows.
+        m.map(&buffer, None, &[row(24, 0, 2)]);
+        let groups = [[row(24, 0, 1), row(25, 1, 1)], [row(24, 9, 1), row(26, 8, 1)]];
+        m.map_groups(4, groups.into_iter().map(|rows| Ok((&buffer, &heap, rows.into_iter())))).unwrap();
+        assert_eq!(m.pending().rows.len(), 5);
+        m.settle();
+        let seen = |tile: u64| gpu.read_buffer(&buffer, tile * TILE + 64, 4)[0];
+        assert_eq!([24, 25, 26].map(seen), [5, 2, 4]);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
     }

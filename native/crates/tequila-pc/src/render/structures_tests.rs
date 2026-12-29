@@ -213,7 +213,102 @@ fn builds_beside_the_graphics_queue_are_of_what_was_there() {
 
 #[test]
 fn rays_hit_what_the_engine_described() {
+    exercise_rebuild_and_compaction(4, false);
+}
+
+#[test]
+fn hf29_fast_build_moved_vertices_and_compacted_update() {
+    exercise_rebuild_and_compaction(8, false);
+}
+
+/// Reproduce the command shapes seen together in the stress log. Synthetic
+/// geometry only. Validate both the ray hits and the renderer's retained corners.
+#[test]
+fn hf29_engine_order_mixed_28_update_and_6_new() {
     let Some(mut s) = Scene::new() else { return };
+    s.d.ran.lock().unwrap().engine_order = true;
+    let flags = ALLOW_UPDATE | ALLOW_COMPACTION | 8;
+    let guarded = s.d.r.rays.guarded(&Inputs::new(1, flags, 28, 0));
+    let plain = HIGH + 0x100;
+    let positions = |x: f32, z: f32| corners(x, z).into_iter().flatten().map(f32::to_bits).collect::<Vec<_>>();
+    let mut parts = Vec::new();
+    let indices = HIGH + 0x3000;
+    s.d.write(indices, &[1 << 16, 2]);
+    for i in 0..34 {
+        let at = plain + i * 64;
+        s.d.write(at, &positions(2.0 * i as f32, 5.0));
+        parts.push(s.geometry([57, 6], [3, 3], 0, indices, at, 12));
+    }
+    let (old, a) = s.record(flags, &parts[..28], 0);
+    let (fresh, b) = s.record(flags, &parts[28..], 0);
+    // SAFETY: the records and inputs belong to the scene and stay alive.
+    unsafe { s.d.rec.build(&[old], &[a], &[0]) };
+    s.top(&[(0.0, 1, a)]);
+    assert_eq!(s.hits()[0], hit(10000, 5.0, 28, 0.0));
+    for i in 0..16 {
+        let z = 6.0 + (i % 4) as f32;
+        s.d.write(plain, &positions(0.0, z));
+        s.d.write(plain + 28 * 64, &positions(2.0, 2.0));
+        // SAFETY: each previous dispatch has completed and owns no further reads.
+        unsafe { s.d.rec.build(&[old, fresh], &[a, b], &[1, 0]) };
+        s.top(&[(0.0, 1, a), (0.0, 2, b)]);
+        let hits = s.hits();
+        assert_eq!(hits[0], hit(10000, z, 28, 0.0));
+        assert_eq!(hits[1], hit(20000, 2.0, 6, 2.0));
+        assert_eq!(hits[2], hit(10200, 5.0, 28, 4.0));
+    }
+    let counts = &s.d.r.rays.counts;
+    assert_eq!(counts.apart.load(Relaxed), 0);
+    if guarded {
+        assert_eq!(counts.hf29_rebuilds.load(Relaxed), 16);
+    }
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+#[test]
+fn shared_packed_inputs_follow_refits_and_same_address_rebuilds() {
+    let Some(mut s) = Scene::new() else { return };
+    let (plain, packed) = (HIGH + 0x100, HIGH + 0x404);
+    let g = s.geometry([53, 6], [3, 6], 0, packed, plain, 12);
+    let [(a, left), (b, right)] = std::array::from_fn(|_| s.record(ALLOW_UPDATE | 4, &[g], 0));
+    for frame in 0..4 {
+        let z = 3.0 + frame as f32;
+        let vertices = [corners(0.0, z), corners(0.0, z + 8.0)].concat();
+        s.d.write(plain, &vertices.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        let first = if frame < 2 { 0 } else { 3 };
+        s.d.write(packed, &[1, 1, 0, 0, 0, 0, 0, 1 << 7 | 2 << 14, first | (first + 1) << 16, first + 2]);
+        // SAFETY: two distinct destinations, sharing the test's input ranges.
+        unsafe {
+            if frame % 2 == 0 {
+                s.d.rec.unpack(&[left, right], &[a, b]);
+            } else {
+                s.d.rec.build(&[a, b], &[left, right], &[1, 1]);
+            }
+        }
+        s.top(&[(0.0, 1, left), (2.0, 2, right)]);
+        let expected = if frame < 2 { z } else { z + 8.0 };
+        assert_eq!(s.hits()[..3], [hit(10000, expected, 1, 0.0), hit(20000, expected, 1, 0.0), MISS]);
+        s.d.rec.end();
+    }
+    let c = &s.d.r.rays.counts;
+    let sharing = crate::render::rays::rt_opt();
+    assert_eq!(c.unpacked.load(Relaxed), if sharing { 4 } else { 8 });
+    assert_eq!(c.indices_reused.each_ref().map(|n| n.load(Relaxed)), if sharing { [2, 2] } else { [0, 0] });
+    assert_eq!(c.repeated_files.load(Relaxed), 2);
+    assert_eq!(c.updated.load(Relaxed), 4);
+    if crate::render::recorder::structures::beside_on() {
+        assert_eq!(c.copied.load(Relaxed), 72 * if sharing { 4 } else { 8 });
+    }
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+fn exercise_rebuild_and_compaction(preference: u32, require_guard: bool) {
+    let Some(mut s) = Scene::new() else {
+        assert!(!require_guard, "HF29 requires a real GPU scene and shader compiler");
+        return;
+    };
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);
     let unbuilt = s.d.r.rays.take(4096).expect("memory for a structure");
@@ -229,7 +324,9 @@ fn rays_hit_what_the_engine_described() {
     let moved = s.d.m.of([1.0f32, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
     let first = s.geometry([57, 6], [6, 6], 0, numbers, plain, 12);
     let second = s.geometry([0, 6], [0, 3], moved as u64, 0, plain, 12);
-    let flags = ALLOW_UPDATE | ALLOW_COMPACTION | 4;
+    let flags = ALLOW_UPDATE | ALLOW_COMPACTION | preference;
+    let guarded = s.d.r.rays.guarded(&Inputs::new(1, flags, 2, 0));
+    assert!(!require_guard || guarded, "HF29 requires the NVIDIA guard path");
     let size = s.size_object(SIZES);
     s.d.write(SIZES, &[77, 77]);
     let (a, a_at) = s.record(flags, &[first, second], size);
@@ -277,6 +374,7 @@ fn rays_hit_what_the_engine_described() {
     // SAFETY: the record of the test's.
     let whole = unsafe { get::<u64>(a) };
     assert!(size[1] == 0 && size[0] > 0x40 && u64::from(size[0]) <= whole, "{size:?} of {whole}");
+    if guarded { assert_eq!(u64::from(size[0]), whole, "a refit may rebuild before compaction"); }
 
     // Moved corners: brought up to date.
     s.d.write(plain, &floats(&corners(0.0, 7.5)));
@@ -288,6 +386,11 @@ fn rays_hit_what_the_engine_described() {
 
     // Made smaller; the first one goes. It can still be brought up to date.
     let small = s.d.r.rays.take(size[0].into()).unwrap();
+    if guarded {
+        let floor = s.d.r.rays.at(a_at).unwrap().1.unwrap().compact_floor;
+        assert_eq!(floor, whole);
+        assert!(s.d.r.rays.at(small).unwrap().0 >= floor);
+    }
     // SAFETY: as above.
     unsafe { s.d.rec.make_small(&[a_at], &[small]) };
     s.top(&[(0.0, 4, small)]);
@@ -303,7 +406,12 @@ fn rays_hit_what_the_engine_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(50000, 2.0, 3, 0.0)));
     s.d.rec.tell();
     let line = s.d.r.rays.line();
-    assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
+    if guarded {
+        assert!(line.contains("4 built (0 of the game's files, 2 in place of an update), 0 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
+        assert!(line.contains("V72_HF29 rebuilt=2 compact_updates=0"), "{line}");
+    } else {
+        assert!(line.contains("2 built (0 of the game's files, 0 in place of an update), 2 brought up to date, 4 of instances (6 instances), 1 made smaller; 2 buffers unpacked"), "{line}");
+    }
 
     // Instances the card's builder must not see (it may never come back from them): of a structure that was given back, of memory nothing was
     // built in, of an address that is not ours or in the middle of ours, and one that lies nowhere. The good one behind them is hit.

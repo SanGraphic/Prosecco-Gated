@@ -1,5 +1,9 @@
 //! `native.pack`: the finished PC programs of the whole game in one file.
 //!
+//! `LARP_PC_NATIVE_SHADERS=0` disables only the embedded programs. Explicit requests for the title's own programs still apply.
+//! `LARP_PC_MESH_2EE0=1` opts back into the embedded `2ee026ab4e20bbd5` mesh override (off by default).
+//! `PROSECCO_ROAD_TILES=0` disables the Wave32-safe projected-decal road tile compute override (`0e90505eff274aa4`).
+//!
 //! The file, all numbers little endian: `HUSTLER2`, the number of programs (u32), nought (u32); for each program 56 bytes, by rising key:
 //! hash (u64), stage (u8, the order of [`Stage`]), form (u8), nought (u16), length of the code (u32), place in the file (u64), 24 bytes
 //! that mark what it was made from, length of the binding data (u32), nought (u32); then for each its binding data and its code, a DXIL
@@ -126,6 +130,7 @@ impl Entry {
 /// The code of a program: a DXIL container in the mapped file.
 #[derive(Clone)]
 pub struct Code {
+    road: Option<&'static [u8]>,
     pub(super) atmosphere: Option<&'static [u8]>,
     pub(super) reflected: Option<&'static [u8]>,
     embedded: Option<&'static [u8]>,
@@ -138,7 +143,7 @@ impl Deref for Code {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        self.reflected.or(self.atmosphere).or(self.embedded).unwrap_or_else(|| &self.map.bytes()[self.at..self.at + self.len])
+        self.road.or(self.reflected).or(self.atmosphere).or(self.embedded).unwrap_or_else(|| &self.map.bytes()[self.at..self.at + self.len])
     }
 }
 
@@ -267,6 +272,7 @@ const BUILTIN_NATIVE: &[BuiltinNative] = &[
     BuiltinNative { hash: 0xe5a6_ec76_5799_0b89, stage: Stage::Quad, expected_binds: "7e298cd268871ac2", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e5a6ec7657990b89.quad-mask-pixel.dxil") },
     BuiltinNative { hash: 0xe819_d0b3_1c21_3166, stage: Stage::Pixel, expected_binds: "5ffd2b5aba98ac49", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e819d0b31c213166.pixel.dxil") },
     BuiltinNative { hash: 0xe819_d0b3_1c21_3166, stage: Stage::Quad, expected_binds: "c5e2251f43c92423", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e819d0b31c213166.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xa3d1_a26a_d0c8_c2cd, stage: Stage::Compute, expected_binds: "25f52bc05b2cda15", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/a3d1a26ad0c8c2cd.compute.dxil") },
 ];
 
 struct BuiltinNative {
@@ -278,19 +284,30 @@ struct BuiltinNative {
     dxil: &'static [u8],
 }
 
+const MESH_2EE0: u64 = 0x2ee0_26ab_4e20_bbd5;
+
 struct Builtins {
     enabled: bool,
     shaders: &'static [BuiltinNative],
     nvidia: bool,
+    mesh_2ee0: bool,
+}
+
+fn opt_in(setting: Option<&str>) -> bool {
+    setting.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 impl Builtins {
     fn new(shaders: &'static [BuiltinNative], setting: Option<&str>, nvidia: bool) -> Self {
         let off = setting.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        Self { enabled: !off, shaders: if off { &[] } else { shaders }, nvidia }
+        let mesh_2ee0 = opt_in(std::env::var("LARP_PC_MESH_2EE0").ok().as_deref());
+        Self { enabled: !off, shaders: if off { &[] } else { shaders }, nvidia, mesh_2ee0 }
     }
 
     fn builtin_native(&self, hash: u64, stage: Stage, bindings_bytes: &[u8]) -> Option<&'static [u8]> {
+        if hash == MESH_2EE0 && !self.mesh_2ee0 {
+            return None;
+        }
         let shader = self.shaders.iter().find(|s| s.hash == hash && s.stage == stage && (!s.nvidia_only || self.nvidia))?;
         if theirs::wanted(hash) || (stage == Stage::Mesh && !theirs::instead(hash)) {
             return None;
@@ -304,15 +321,18 @@ impl Builtins {
 pub(super) fn ours() -> super::compiled::Name {
     let off = std::env::var("LARP_PC_NATIVE_SHADERS").ok();
     let builtins = Builtins::new(BUILTIN_NATIVE, off.as_deref(), super::is_nvidia());
-    named_by(builtins.shaders)
+    named_by(builtins.shaders, builtins.mesh_2ee0)
 }
 
-fn named_by(shaders: &[BuiltinNative]) -> super::compiled::Name {
+fn named_by(shaders: &[BuiltinNative], mesh_2ee0: bool) -> super::compiled::Name {
     use super::compiled::{NAMELESS, name};
-    shaders.iter().fold(name(NAMELESS, super::meshtrim::version()), |of, s| {
-        let of = name(name(of, &s.hash.to_le_bytes()), &[s.stage as u8, u8::from(s.nvidia_only)]);
-        name(name(of, s.expected_binds.as_bytes()), blake3::hash(s.dxil).as_bytes())
-    })
+    shaders
+        .iter()
+        .filter(|s| mesh_2ee0 || s.hash != MESH_2EE0)
+        .fold(name(NAMELESS, super::meshtrim::version()), |of, s| {
+            let of = name(name(of, &s.hash.to_le_bytes()), &[s.stage as u8, u8::from(s.nvidia_only)]);
+            name(name(of, s.expected_binds.as_bytes()), blake3::hash(s.dxil).as_bytes())
+        })
 }
 
 
@@ -364,7 +384,7 @@ impl Pack {
         let file = self.others.as_ref()?.join(format!("{hash:016x}.{}{form}.dxil", name(stage).replace(' ', "-")));
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
-        Some(Code { reflected: None, atmosphere: None, embedded: None, at: 0, len: map.len, map: Arc::new(map) })
+        Some(Code { road: None, reflected: None, atmosphere: None, embedded: None, at: 0, len: map.len, map: Arc::new(map) })
     }
 
     /// Whether it has a finished program `hash` of `stage`.
@@ -395,12 +415,20 @@ impl Pack {
             let mut handled = false;
             if stage == Stage::Compute {
                 base.atmosphere = super::shafts::variant(hash, &base);
+                if hash == ROAD_HASH && road_enabled() {
+                    let original = &self.map.bytes()[entry.at..entry.at + entry.bindings + entry.code];
+                    if base.at == entry.at + entry.bindings && road_matches(original, entry.bindings) {
+                        base.road = Some(ROAD_TILES);
+                    }
+                    static LOG: std::sync::Once = std::sync::Once::new();
+                    LOG.call_once(|| tracing::info!("V722_ROAD_TILES matched={}", base.road.is_some()));
+                }
                 if hash == super::rr_hit::RESOLVE && reflected_enabled() {
                     base.reflected = reflected_variant(hash, &base, true);
                     static LOG: std::sync::Once = std::sync::Once::new();
                     LOG.call_once(|| tracing::info!("V717_REFLECTED_SHADOWS opaque resolve matched={}", base.reflected.is_some()));
                 }
-                handled = base.atmosphere.is_some() || base.reflected.is_some();
+                handled = base.atmosphere.is_some() || base.reflected.is_some() || base.road.is_some();
             }
             if handled {
                 base
@@ -493,7 +521,7 @@ impl Pack {
     }
 
     fn code(&self, entry: &Entry) -> Code {
-        Code { reflected: None, atmosphere: None, embedded: None, map: self.map.clone(), at: entry.at + entry.bindings, len: entry.code }
+        Code { road: None, reflected: None, atmosphere: None, embedded: None, map: self.map.clone(), at: entry.at + entry.bindings, len: entry.code }
     }
 
     /// The keys of its joined programs of `stage`, rising.
@@ -517,6 +545,31 @@ impl Pack {
         self.programs.iter().filter(|e| e.form == USUAL).map(|e| (e.hash, e.stage))
     }
 }
+
+const ROAD_HASH: u64 = 0x0e90_505e_ff27_4aa4;
+const ROAD_TILES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/road_tiles.dxil"));
+
+fn road_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("PROSECCO_ROAD_TILES").as_deref() != Ok("0"))
+}
+
+// Only the verified Native pack's USUAL form. FNV-1a covers all VSH5 bindings
+// and DXIL together, so different raw-view shift layouts keep their own code.
+fn road_matches(original: &[u8], bindings: usize) -> bool {
+    bindings == 301
+        && original.len() == 301 + 4740
+        && original.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+            == 0x7afd_110d_9b9e_89a4
+}
+
+pub(super) fn road_stamp() -> &'static [u8] {
+    if road_enabled() { &ROAD_TILES[4..20] } else { &[] }
+}
+
+#[cfg(test)]
+#[path = "road_tiles_tests.rs"]
+mod road_tiles_tests;
 
 const REFLECTION_BASE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/v717-base.dxil"));
 const REFLECTION_FILTERED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/v717-filtered.dxil"));
@@ -781,14 +834,14 @@ pub(crate) mod tests {
 
     #[test]
     fn wave_d27_builtin_native_validates_blake3_bindings_and_kill_switch() {
-        assert_eq!(BUILTIN_NATIVE.len(), 122);
+        assert_eq!(BUILTIN_NATIVE.len(), 123);
         let sample = &BUILTIN_NATIVE[0];
         assert!(sample.dxil.starts_with(b"DXBC"));
         let on = Builtins::new(BUILTIN_NATIVE, None, true);
         let off = Builtins::new(BUILTIN_NATIVE, Some("0"), true);
         let non_nv = Builtins::new(BUILTIN_NATIVE, None, false);
         assert!(on.enabled && !off.enabled);
-        assert_ne!(named_by(on.shaders), named_by(off.shaders));
+        assert_ne!(named_by(on.shaders, on.mesh_2ee0), named_by(off.shaders, off.mesh_2ee0));
         // Wrong bindings bytes MUST be rejected by BLAKE3 digest guard.
         assert!(on.builtin_native(sample.hash, sample.stage, b"wrong bindings").is_none());
         // Synthetic shader entry matches exact BLAKE3 prefix and respects nvidia_only & off switch.
@@ -799,6 +852,30 @@ pub(crate) mod tests {
         assert!(Builtins::new(list, Some("0"), true).builtin_native(0xDEAD_BEEF, Stage::Compute, fake_binds).is_none());
         assert!(Builtins::new(list, None, false).builtin_native(0xDEAD_BEEF, Stage::Compute, fake_binds).is_none());
         assert!(non_nv.builtin_native(sample.hash, sample.stage, b"anything").is_none());
+    }
+
+    #[test]
+    fn mesh_2ee0_override_is_disabled_by_default_and_opt_in() {
+        const SYNTH: [BuiltinNative; 1] = [BuiltinNative {
+            hash: MESH_2EE0,
+            stage: Stage::Mesh,
+            expected_binds: "af1349b9f5f9a1a6", // blake3::hash(b"")
+            nvidia_only: false,
+            dxil: include_bytes!("../../shaders/native_overrides/2ee026ab4e20bbd5.mesh.dxil"),
+        }];
+        let mut builtins = Builtins::new(&SYNTH, None, false);
+        assert!(!builtins.mesh_2ee0);
+        assert!(builtins.builtin_native(MESH_2EE0, Stage::Mesh, b"").is_none());
+        builtins.mesh_2ee0 = true;
+        let code = builtins.builtin_native(MESH_2EE0, Stage::Mesh, b"").expect("2ee0 override should load when opted in");
+        assert_eq!(code, SYNTH[0].dxil);
+        assert_ne!(named_by(BUILTIN_NATIVE, false), named_by(BUILTIN_NATIVE, true));
+        for yes in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(opt_in(Some(yes)), "{yes}");
+        }
+        for no in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!opt_in(no), "{no:?}");
+        }
     }
 
     /// (a) Every program of the real pack reads, as a program of its stage, and its code is one whole container.

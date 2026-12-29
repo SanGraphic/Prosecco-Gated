@@ -87,7 +87,7 @@ fn v713_geometry_handles_padding_packed_inputs_and_overflow() {
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, compact_floor: 0 };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
@@ -96,6 +96,16 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert!(first != 0 && first != NOWHERE);
     assert_eq!((place(a), r.beside(a)), (first, Some(first.into())));
     assert_eq!(r.built(a, is, 4900, false), first, "the same place as long as it serves");
+    // Fast-path updated() reuses storage for matching kind/metadata and keeps TLAS unpublished as geometry.
+    assert_eq!(r.updated(a, is, 4900, false), first);
+    let instances = r.updated(a, is, 8192, true);
+    assert_eq!(place(a), NOWHERE);
+    assert_eq!(r.updated(a, is, 8188, true), instances);
+    let larger = r.updated(a, is, 16384, true);
+    assert_ne!(larger, instances);
+    assert_eq!(place(a), NOWHERE);
+    assert_eq!(r.updated(a, is, 16384, false), larger);
+    assert_eq!(place(a), larger);
     let more = r.built(a, is, 6000, false);
     assert_ne!(more, first);
     r.made_small(a, b);
@@ -325,8 +335,10 @@ fn narrowed_as_barriers_are_d3d12_valid_on_direct_and_compute_lists() {
         l.CopyBufferRegion(&dst, 0, &src, 0, 16);
         before_build(l);
         l.CopyBufferRegion(&dst, 16, &src, 16, 16);
-        after_build(l, false);
-        after_build(l, true);
+        after_build(l, false, false);
+        after_build(l, true, false);
+        after_build(l, false, true);
+        after_build(l, true, true);
         l.CopyBufferRegion(&dst, 32, &src, 32, 16);
         after_postbuild_copy(l);
         before_compact(l);
@@ -343,8 +355,10 @@ fn narrowed_as_barriers_are_d3d12_valid_on_direct_and_compute_lists() {
         list.CopyBufferRegion(&dst, 64, &src, 64, 16);
         before_build(&list);
         list.CopyBufferRegion(&dst, 80, &src, 80, 16);
-        after_build(&list, false);
-        after_build(&list, true);
+        after_build(&list, false, false);
+        after_build(&list, true, false);
+        after_build(&list, false, true);
+        after_build(&list, true, true);
         list.CopyBufferRegion(&dst, 96, &src, 96, 16);
         after_postbuild_copy(&list);
         before_compact(&list);

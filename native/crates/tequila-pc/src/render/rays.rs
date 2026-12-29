@@ -288,6 +288,8 @@ impl Geometry {
 /// What a structure was built as.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Built {
+    /// Guarded builds can change size before the engine consumes an older compact query.
+    pub(super) compact_floor: u64,
     pub(super) flags: u32,
     /// See [`Inputs::sum`].
     pub(super) sum: u64,
@@ -301,6 +303,8 @@ struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
+    /// Whether the built structure is bottom-level geometry (false for TLAS).
+    geometry: bool,
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
@@ -333,6 +337,18 @@ const VECTOR_CODE: [(&str, &[u8]); 4] = [
 
 pub(super) fn enabled(value: &str) -> bool {
     ["1", "on", "true", "yes"].iter().any(|on| value.trim().eq_ignore_ascii_case(on))
+}
+
+/// Roll back batch-local input sharing, binding and build command optimizations together.
+pub(super) fn rt_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_OPT"))
+}
+
+/// Kill switch for Prosecco V7.2.1 HF29 NVIDIA fast-build BLAS guard (`PROSECCO_HF29_RT_GUARD=0` disables).
+pub(super) fn hf29_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("PROSECCO_HF29_RT_GUARD"))
 }
 
 pub(super) fn cpu_opt() -> bool {
@@ -381,11 +397,16 @@ impl<T: Send + 'static> Drops<T> {
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
+    pub(super) hf29_rebuilds: AtomicU64,
+    pub(super) hf29_compact_updates: AtomicU64,
     pub(super) built: AtomicU64,
     pub(super) updated: AtomicU64,
     /// Those the engine wanted brought up to date, but there was nothing the same to start from.
     pub(super) anew: AtomicU64,
     pub(super) of_files: AtomicU64,
+    /// Matching metadata alone cannot prove that the source bytes stayed the same.
+    pub(super) repeated_files: AtomicU64,
+    pub(super) indices_reused: [AtomicU64; 2],
     /// File entries whose address fell in the DXR range without an exact tracked structure.
     pub(super) unmatched_files: AtomicU64,
     pub(super) of_instances: AtomicU64,
@@ -433,8 +454,8 @@ pub(crate) struct Rays {
     pub(super) least: u64,
     /// Structures are built (else rays hit nothing: [`super::light::rays`]).
     on: bool,
-    /// Flags a structure is not brought up to date with, though it was built with them.
-    not_again: u32,
+    /// Private HF29 comparison. This is fixed for the lifetime of the device.
+    nvidia: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     drops: Option<Drops<ID3D12Resource>>,
@@ -542,8 +563,8 @@ pub(super) fn before_build(list: &ID3D12GraphicsCommandList7) {
 
 /// Narrow barrier after `BuildRaytracingAccelerationStructure`:
 /// makes built AS memory visible to subsequent AS builds/compactions and raytracing/inline RayQuery shaders,
-/// and makes scratch/postbuild-info UAV writes visible to subsequent builds (and `COPY` when compacted sizes are copied out).
-pub(super) fn after_build(list: &ID3D12GraphicsCommandList7, postbuild_copy: bool) {
+/// and makes scratch/postbuild-info UAV writes (and optional merged `Step::Positions` pool writes) visible to subsequent passes.
+pub(super) fn after_build(list: &ID3D12GraphicsCommandList7, postbuild_copy: bool, with_positions: bool) {
     if !super::layouts::narrow() {
         return barrier(list);
     }
@@ -558,19 +579,31 @@ pub(super) fn after_build(list: &ID3D12GraphicsCommandList7, postbuild_copy: boo
         AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
             | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
     };
+    let mut sync_before = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    let mut sync_after = if postbuild_copy {
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY
+    } else {
+        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+    };
+    let mut access_after = if postbuild_copy {
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_SOURCE
+    } else {
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+    };
+    if with_positions {
+        // Positions ran alongside the BLAS build on the same unpack barrier, reading bench SRVs
+        // and writing the triangle pool UAV. Wait for both before scratch reuse or shaders reading the pool.
+        sync_before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        access_before |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        sync_after |= shading_sync(compute) | D3D12_BARRIER_SYNC_COPY;
+        access_after |= D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
+    }
     let memory = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-        SyncAfter: if postbuild_copy {
-            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY
-        } else {
-            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-        },
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: if postbuild_copy {
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_SOURCE
-        } else {
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-        },
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
     };
     emit_global(list, &[structures, memory]);
 }
@@ -648,6 +681,9 @@ fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRU
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: a description that lives for the call, and our own answer.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+    if info.ResultDataMaxSizeInBytes == 0 && inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL && inputs.NumDescs != 0 {
+        return [0; 3];
+    }
     [info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes].map(|n| n.max(1).next_multiple_of(ALIGN))
 }
 
@@ -729,12 +765,14 @@ impl Rays {
         let nothing = empty(device, &own, &queue, &structures, mapper)?;
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        let nvidia = of_nvidia(device);
+        tracing::info!("V72_HF29 direct BLAS rebuild guard nvidia={nvidia}, enabled={}, requested_flags=0xb", hf29_on());
         Ok(Rays {
             device: own,
             nothing,
             least,
             on: super::light::rays(),
-            not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
+            nvidia,
             structures,
             _numbers: numbers,
             exact_file_addresses,
@@ -759,9 +797,13 @@ impl Rays {
         self.on
     }
 
-    /// The flags a structure built with `flags` is brought up to date with.
-    pub(super) fn again(&self, flags: u32) -> u32 {
-        flags & !self.not_again | PERFORM_UPDATE
+    pub(super) fn guarded(&self, of: &Inputs) -> bool {
+        hf29_on() && hf29_target(self.nvidia, of.kind, of.wanted())
+    }
+
+    /// Keep the prior NVIDIA driver workaround for any remaining refits.
+    pub(super) fn submitted_flags(&self, of: &Inputs, again: bool) -> u32 {
+        hf29_flags(self.nvidia, of.kind, of.wanted(), again)
     }
 
     pub(super) fn program(&self, which: Program) -> &ID3D12PipelineState {
@@ -956,13 +998,15 @@ impl Rays {
         self.inspect(|taken| taken.get(&(address - self.structures.va)).map(|t| (t.len, t.built)))
     }
 
-    /// Fast-path BLAS update when existing `beside` pool slot already fits and `Built` flags haven't changed.
-    pub(super) fn updated(&self, address: u64, built: Built, beside: u64) -> u32 {
+    /// A rebuild or refit with unchanged metadata needs neither a new allocation nor a
+    /// write to the mapped offset table. Recheck the kind and size under the same guard.
+    /// This only reuses storage. The GPU still builds and writes the new contents.
+    pub(super) fn updated(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         let fast = self.inspect(|taken| {
             let t = taken.get(&at)?;
-            if t.built != Some(built) {
+            if t.geometry == top || t.built != Some(built) {
                 return None;
             }
             match (beside, t.beside) {
@@ -975,7 +1019,7 @@ impl Rays {
             self.notes("updated", at, built.flags.into());
             return place;
         }
-        self.built(address, built, beside, false)
+        self.built(address, built, beside, top)
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
@@ -996,6 +1040,7 @@ impl Rays {
             let bytes = if varies { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
+        t.geometry = !varies;
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
         // (One of instances may lie where one of geometry was that an old instance still names. To such a list it is no structure: a builder that was
@@ -1020,7 +1065,7 @@ impl Rays {
             if let Some((place, bytes)) = t.beside.take() {
                 self.pool.leave(place, bytes, self.frame.load(Relaxed));
             }
-            (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
+            (t.geometry, t.built, t.beside) = (source.geometry, source.built.map(|b| Built { small: true, ..b }), source.beside);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
     }
@@ -1101,7 +1146,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; {} file addresses in the DXR range without an exact tracked entry",
+             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; {} file addresses in the DXR range without an exact tracked entry; V72_HF29 rebuilt={} compact_updates={}; {} file builds with matching metadata, packed indices reused {} on builds and {} on refits",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1125,9 +1170,37 @@ impl Rays {
             n(&c.given_back),
             n(&c.refused),
             n(&c.early),
-            n(&c.unmatched_files)
+            n(&c.unmatched_files),
+            n(&c.hf29_rebuilds),
+            n(&c.hf29_compact_updates),
+            n(&c.repeated_files),
+            n(&c.indices_reused[0]),
+            n(&c.indices_reused[1]),
         )
     }
+}
+
+fn hf29_target(nvidia: bool, kind: u32, flags: u32) -> bool {
+    nvidia && kind == BOTTOM && flags == (ALLOW_UPDATE | ALLOW_COMPACTION | FAST_BUILD)
+}
+
+fn hf29_flags(nvidia: bool, _kind: u32, flags: u32, again: bool) -> u32 {
+    if !again { return flags; }
+    let mask = if nvidia { ALLOW_COMPACTION } else { 0 };
+    (flags & !mask) | PERFORM_UPDATE
+}
+
+#[test]
+fn hf29_only_changes_the_observed_nvidia_geometry_class() {
+    assert!(hf29_target(true, BOTTOM, 0xb));
+    assert_eq!(hf29_flags(true, BOTTOM, 0xb, false), 0xb);
+    assert_eq!(hf29_flags(true, BOTTOM, 0xb, true), 0x29);
+    assert!(!hf29_target(false, BOTTOM, 0xb));
+    assert!(!hf29_target(true, TOP, 0xb));
+    assert!(!hf29_target(true, BOTTOM, 7));
+    assert_eq!(hf29_flags(false, BOTTOM, 0xb, true), 0x2b);
+    assert_eq!(hf29_flags(true, BOTTOM, 7, true), 0x25);
+    assert_eq!(hf29_flags(true, TOP, 0xb, true), 0x29);
 }
 
 fn ray_numbers_on() -> bool {

@@ -6,6 +6,7 @@
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 use crate::feedback::Motors;
 use crate::pad::{PADS, PadState};
@@ -88,6 +89,24 @@ pub(crate) fn start(map: Option<&str>) {
     }
 }
 
+/// How long a thread that reads pads sleeps while there is none: then it only looks for one that comes. From VK v0.9.2 `gameinput/sdl.rs`
+/// (GPL-3.0-or-later).
+const IDLE: Duration = Duration::from_millis(16);
+
+/// How long such a thread sleeps: `busy` while a pad is there (`any`), else [`IDLE`]. `LARP_PAD_IDLE_POLL=0`: always `busy`.
+pub(crate) fn period(busy: Duration, any: bool) -> Duration {
+    static RESTS: LazyLock<bool> = LazyLock::new(|| rests(std::env::var("LARP_PAD_IDLE_POLL").ok().as_deref()));
+    period_of(busy, any, *RESTS)
+}
+
+fn rests(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+fn period_of(busy: Duration, any: bool, rests: bool) -> Duration {
+    if any || !rests { busy } else { busy.max(IDLE) }
+}
+
 /// Whether there is a pad that is not Sony's (or one of Sony's that SDL reads).
 pub(crate) fn connected() -> bool {
     xinput::connected() || sdl::active() && sdl::pads().iter().any(Option::is_some) || OURSELVES.load(Relaxed) && !others().is_empty()
@@ -158,6 +177,16 @@ mod tests {
         assert_eq!(places, [Some(pad(B)), Some(pad(A)), Some(pad(X)), None]);
         fill(&mut places, vec![pad(Y), pad(Y)]);
         assert_eq!(places[3], Some(pad(Y)));
+    }
+
+    #[test]
+    fn without_a_pad_the_threads_rest_unless_told_not_to() {
+        for busy in [1, 4].map(Duration::from_millis) {
+            assert_eq!(period_of(busy, true, true), busy, "a pad is read as often as before");
+            assert_eq!(period_of(busy, false, true), Duration::from_millis(16));
+            assert_eq!([period_of(busy, true, false), period_of(busy, false, false)], [busy; 2]);
+        }
+        assert_eq!([None, Some(""), Some("1"), Some("0"), Some(" 0 ")].map(rests), [true, true, true, false, false]);
     }
 
     #[test]

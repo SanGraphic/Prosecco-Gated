@@ -15,6 +15,47 @@ fn structures_opt() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_PC_STRUCTURES_OPT").map_or(true, |v| rays::enabled(&v)))
 }
 
+/// Keep the previous decode table, scratch reservations and position/build ordering with LARP_PC_RT_BATCH_OPT=0.
+fn batch_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::super::dlss_inputs::says("LARP_PC_RT_BATCH_OPT"))
+}
+
+// A refit reads the old BLAS in place. For the observed NVIDIA fast-build
+// class we can instead build from the current vertices. A compacted result
+// has its own size contract and must never be treated as a full allocation.
+fn hf29_plan(guard: bool, compatible: bool, small: bool, room: u64, sizes: [u64; 3]) -> Result<(bool, u64), &'static str> {
+    // A guarded allocation keeps full capacity through compaction. A legacy
+    // compact allocation below the bound can only take an in-place update.
+    let again = compatible && (!guard || (small && room < sizes[0]));
+    if !again && sizes[0] > room {
+        return Err("a structure that takes more than its memory");
+    }
+    if room == 0 || sizes[0] == 0 {
+        return Err("V72_HF29 empty acceleration structure allocation");
+    }
+    let scratch = sizes[if again { 2 } else { 1 }]
+        .max(256)
+        .checked_next_multiple_of(256)
+        .ok_or("V72_HF29 invalid scratch size")?;
+    Ok((again, scratch))
+}
+
+#[test]
+fn hf29_destination_and_scratch_follow_the_selected_operation() {
+    let sizes = [8192, 4097, 1536];
+    assert_eq!(hf29_plan(true, true, false, 8192, sizes), Ok((false, 4352)));
+    assert_eq!(hf29_plan(true, true, true, 4096, sizes), Ok((true, 1536)));
+    assert_eq!(hf29_plan(true, true, true, 8192, sizes), Ok((false, 4352)));
+    assert!(hf29_plan(true, false, true, 4096, sizes).is_err());
+    assert!(hf29_plan(true, true, false, 8191, sizes).is_err());
+    assert!(hf29_plan(true, true, true, 0, sizes).is_err());
+    assert!(hf29_plan(true, true, false, 8192, [0; 3]).is_err());
+    assert!(hf29_plan(true, true, false, 8192, [8192, u64::MAX, 0]).is_err());
+    assert_eq!(hf29_plan(false, true, false, 8192, sizes), Ok((true, 1536)));
+    assert_eq!(hf29_plan(true, false, false, 8192, sizes), Ok((false, 4352)));
+}
+
 const SIZE_SLOTS: usize = 256;
 const SIZE_WAYS: usize = 4;
 const MAX_GEOMETRIES: usize = 32;
@@ -125,6 +166,71 @@ impl std::ops::Deref for RunWords {
     }
 }
 
+/// After VK v0.9.2 (#20, GPL-3.0-or-later). All refreshes precede dispatch, and
+/// decoded ranges stay read-only through both the position pass and the builds.
+/// Keep only indices into the current unpacking list, never GPU addresses across
+/// flushes. Even on a refit the same address can contain different bytes next time.
+struct Decodes {
+    slots: [[u32; 256]; 2],
+    batch: bool,
+}
+
+impl Default for Decodes {
+    fn default() -> Self {
+        Self { slots: [[0; 256]; 2], batch: batch_opt() }
+    }
+}
+
+impl Decodes {
+    /// Return the output and whether it was shared. make_room still budgets the
+    /// full job before a possible flush, after which no producer can be assumed.
+    fn output(&mut self, runs: &mut Vec<Run>, step: Step, from: u64, words: [u32; 5], reserve: impl FnOnce() -> u64, opt: bool) -> (u64, bool) {
+        debug_assert!(matches!(step, Step::Triangles | Step::Corners));
+        if opt {
+            // A collision or an old slot is harmless. Only an exact match against
+            // a live producer in this batch can supply the output.
+            // More high bits split collisions between interleaved meshes without a second probe.
+            let index = (from.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> if self.batch { 56 } else { 59 }) as usize;
+            let slot = &mut self.slots[usize::from(step == Step::Corners)][index];
+            if let Some(run) = runs.get(*slot as usize)
+                && run.step == step
+                && run.from[0] == from
+                && *run.words == words
+            {
+                if !self.batch {
+                    reserve();
+                }
+                return (run.to, true);
+            }
+            *slot = runs.len() as u32;
+        }
+        let to = reserve();
+        let per_group = if step == Step::Triangles { THREADS * TRIANGLES_A_THREAD } else { THREADS };
+        let groups = words[0].div_ceil(per_group);
+        let words = RunWords::new(words, rays::cpu_opt());
+        runs.push(Run { step, words, from: [from; 2], to, beside: 0, groups });
+        (to, false)
+    }
+}
+
+/// Publish build/refit and triangle totals once per batch instead of two atomic adds per BLAS.
+#[derive(Default)]
+struct Bottoms {
+    built: u64,
+    updated: u64,
+    triangles: u64,
+}
+
+impl Bottoms {
+    fn publish(self, counts: &rays::Counts) {
+        for (counter, n) in [(&counts.built, self.built), (&counts.updated, self.updated), (&counts.triangles, self.triangles)] {
+            if n != 0 {
+                counter.fetch_add(n, Relaxed);
+            }
+        }
+    }
+}
+
 fn by_program(runs: &[Run], grouped: bool, kind: impl Fn(&Run) -> u32 + Copy) -> impl Iterator<Item = (u32, &Run)> {
     let kinds = runs.iter().fold(0u8, |all, run| all | 1 << kind(run));
     let whole = !grouped || kinds.count_ones() < 2;
@@ -134,6 +240,8 @@ fn by_program(runs: &[Run], grouped: bool, kind: impl Fn(&Run) -> u32 + Copy) ->
 }
 
 unsafe fn dispatch_runs(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &[Run], wide: Option<&ID3D12PipelineState>, opt: bool) {
+    let bind_changes = rays::rt_opt();
+    let mut inputs = [None; 2];
     let kind = |run: &Run| (run.step as u32) << 1 | u32::from(wide.is_some() && run.step == Step::Corners && four_corners(&run.words));
     let (mut last, mut outputs) = (None, [0; 2]);
     for (kind, run) in by_program(runs, opt, kind) {
@@ -145,8 +253,13 @@ unsafe fn dispatch_runs(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, ru
                 list.SetPipelineState(wide.unwrap_or_else(|| rays.program(run.step)));
             }
             list.SetComputeRoot32BitConstants(0, run.words.len() as u32, run.words.as_ptr().cast(), 0);
-            list.SetComputeRootShaderResourceView(1, run.from[0]);
-            list.SetComputeRootShaderResourceView(2, run.from[1]);
+            // All PSOs here share the bound root signature. Start afresh for each phase.
+            for (i, from) in run.from.into_iter().enumerate() {
+                if !bind_changes || inputs[i] != Some(from) {
+                    inputs[i] = Some(from);
+                    list.SetComputeRootShaderResourceView(1 + i as u32, from);
+                }
+            }
             for (i, to) in [run.to, if run.beside != 0 { run.beside } else { run.to }].into_iter().enumerate() {
                 if !opt || outputs[i] != to {
                     outputs[i] = to;
@@ -165,6 +278,7 @@ const GROUPED: usize = 64 * 256;
 #[derive(Default)]
 pub(super) struct Spare {
     pub(super) opt2: Opt2,
+    decodes: Decodes,
     sizes: SizeCache,
     corners: std::sync::OnceLock<Option<ID3D12PipelineState>>,
     descriptions: Vec<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>>,
@@ -255,6 +369,15 @@ pub(super) struct Bench {
     used: u64,
 }
 
+impl Bench {
+    fn reserve(&mut self, bytes: u64) -> u64 {
+        let at = self.used;
+        self.used = (at + bytes).next_multiple_of(256);
+        debug_assert!(self.used <= self.bytes);
+        self.va + at
+    }
+}
+
 fn checked_input(base: u64, head: u64, bytes: u64) -> Option<(u64, u64)> {
     let start = base.checked_sub(head)?;
     let size = bytes.checked_add(head)?;
@@ -338,6 +461,9 @@ struct Batch {
     apart: bool,
     taken: Vec<Taken>,
     unpacking: Vec<Run>,
+    indices_reused: [u64; 2],
+    bottoms: Bottoms,
+    has_top: bool,
     /// What reads the same as the builds.
     beside: Vec<Run>,
     builds: Vec<Build>,
@@ -347,12 +473,17 @@ pub(super) struct Build {
     to: u64,
     of: Inputs,
     again: bool,
+    room: u64,
+    scratch_bytes: u64,
+    small: bool,
     /// Instances, where they are on the card.
     instances: u64,
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
     size: Option<(u64, usize)>,
+    /// A guarded build sends the full bound through the same deferred readback.
+    size_upload: Option<(ID3D12Resource, u64)>,
 }
 
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
@@ -434,6 +565,10 @@ impl Recorder {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
                     continue;
                 };
+                if room < source.compact_floor {
+                    r.why("V72_HF29 refused a stale compacted size");
+                    continue;
+                }
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
                     self.structures(&[Job { of: Inputs::of_nothing(), to: to_va, again: false, size_to: 0, of_file: false }]);
@@ -594,7 +729,15 @@ impl Recorder {
             return 0;
         }
         let va = space.va(address);
-        if va != 0 { self.reads_at(address, len); }
+        if va != 0 {
+            if rays::rt_opt() {
+                if let Some(touch) = self.touch().filter(|_| address != 0) {
+                    touch.bytes(va, len, false);
+                }
+            } else {
+                self.reads_at(address, len);
+            }
+        }
         va
     }
 
@@ -623,11 +766,7 @@ impl Recorder {
 
     /// Room on the bench, which was seen to have it.
     fn bench(&mut self, bytes: u64) -> u64 {
-        let b = self.bench.as_mut().expect("a bench");
-        let at = b.used;
-        b.used = (at + bytes).next_multiple_of(256);
-        debug_assert!(b.used <= b.bytes);
-        b.va + at
+        self.bench.as_mut().expect("a bench").reserve(bytes)
     }
 
     /// Adds a job to those that can run beside each other. What is in the way of it runs first.
@@ -660,18 +799,18 @@ impl Recorder {
     ) -> Result<(), String> {
         let r = self.shared();
         let all = &r.rays;
+        let opt = rays::rt_opt();
         if geometries.iter().any(|g| g.checked_bytes().is_none()) {
             return Err("V713_DXR invalid ray input stride or span".into());
         }
         let sum = job.of.sum(geometries);
-        let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        let compatible = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        let guarded = all.guarded(&job.of);
+        let small = before.is_some_and(|b| b.small);
         // (Asked now: what the engine was told once may have been for fewer instances.)
         let ask = || all.sizes(&job.of, geometries);
         let sizes = if structures_opt() { self.spare.sizes.get(self.spare.opt2, &job.of, geometries, sum, ask) } else { ask() };
-        if !again && sizes[0] > room {
-            return Err("a structure that takes more than its memory".into());
-        }
-        let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        let (again, notes) = hf29_plan(guarded, compatible, small, room, sizes)?;
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -680,18 +819,32 @@ impl Recorder {
         }
         let mut places = Vec::with_capacity(geometries.len());
         let mut plan = Vec::new();
+        // Both fresh builds and refits have appeared in the affected batches.
+        // Route plain geometry through the existing checked scratch-copy path
+        // even in engine order. Packed data already unpacks into this batch.
+        let snapshot = batch.apart || guarded;
+        let mut triangles = 0u32;
+        let mut scratch = 0u64;
         for g in geometries {
             let [numbers, corners] = g.bytes();
+            if opt {
+                // Size decoded outputs and deferred snapshots while their source
+                // lengths are in hand, without three more walks of the geometry.
+                triangles += g.triangles();
+                let [indices, vertices] = g.unpacked();
+                scratch += if snapshot && indices == 0 { numbers.next_multiple_of(256) } else { indices };
+                scratch += if snapshot && vertices == 0 { corners.next_multiple_of(256) } else { vertices };
+            }
             let start_part = plan.len();
             let numbers_at = if numbers != 0 && g.of_triangles() && g.counts().0 != 0 {
-                self.ray_source(g.numbers_at(), numbers, batch.apart && !g.packed(), &mut plan)
+                self.ray_source(g.numbers_at(), numbers, snapshot && !g.packed(), &mut plan)
             } else { 0 };
             let middle = plan.len();
             // (What says how to read small corners lies in front of them.)
             let head = if g.small() { SMALL_HEAD } else { 0 };
             let corners_at = if corners != 0 {
                 let (start, len) = checked_input(g.corners_at(), head, corners).ok_or("V713_DXR invalid corner span")?;
-                let at = self.ray_source(start, len, batch.apart && !g.small(), &mut plan);
+                let at = self.ray_source(start, len, snapshot && !g.small(), &mut plan);
                 if at == 0 { 0 } else { at + head }
             } else { 0 };
             if numbers != 0 && g.counts().0 != 0 && numbers_at == 0 || corners != 0 && corners_at == 0 {
@@ -707,52 +860,61 @@ impl Recorder {
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
         // (What the builder would read where the engine has it is taken from there first: a build that runs apart may still read when the card
         // writes the next corners there.)
-        let apart = batch.apart;
-        let taken = |g: &Geometry, i: usize| if apart && g.unpacked()[i] == 0 { g.bytes()[i].next_multiple_of(256) } else { 0 };
-        let taken_bytes: u64 = geometries.iter().map(|g| taken(g, 0) + taken(g, 1)).sum();
-        let needs = notes + 512 + descriptions + taken_bytes + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        let taken = |g: &Geometry, i: usize| if snapshot && g.unpacked()[i] == 0 { g.bytes()[i].next_multiple_of(256) } else { 0 };
+        if !opt {
+            let taken_bytes: u64 = geometries.iter().map(|g| taken(g, 0) + taken(g, 1)).sum();
+            scratch = taken_bytes + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+            triangles = geometries.iter().map(Geometry::triangles).sum();
+        }
+        // The title can consume a compacted-size query several frames later,
+        // after a rebuild of the same geometry. The old compact size is then
+        // stale. Report the full upper bound, ordered like the normal readback.
+        // Allocate before make_room so nothing fallible follows target registration.
+        let compact_floor = if guarded { sizes[0] } else { 0 };
+        let size_upload = if guarded && job.size_to != 0 { Some(r.uploads.size_bound(compact_floor)?) } else { None };
+        let needs = notes + 512 + descriptions + scratch;
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         if reuse && batch.builds.capacity() == 0 {
             batch.builds = self.spare.groups.pop().unwrap_or_default();
         }
         let descriptors = if reuse { self.spare.descriptions(geometries.len()) } else { Vec::with_capacity(geometries.len()) };
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: descriptors, notes: 0, size: None };
-        let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
+        let mut build = Build { to: job.to, of: job.of, again, room, scratch_bytes: notes, small, instances, geometries: descriptors, notes: 0, size: None, size_upload };
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
-        let place = if reuse && again && !top { all.updated(job.to, is, kept) } else { all.built(job.to, is, kept, top) };
+        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), compact_floor };
+        let same = before == Some(is);
+        let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
 
         let mut first = 0;
         let mut parts = plan.into_iter();
         for (i, (g, &([mut numbers_at, mut corners_at], counts))) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let to = self.bench(numbers);
                 let (from, at) = split(numbers_at);
                 // The packed header can describe more triangles than this job reads.
                 // Never infer the end of its index table from this job's count.
-                let end = self.end_of(g.numbers_at(), at, u64::MAX);
-                let words = RunWords::new([g.triangles(), at, end, g.counts().1, u32::from(g.turned())], reuse);
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
-                numbers_at = to;
+                let end = Self::end_of_in(&r.space, g.numbers_at(), at, u64::MAX);
+                let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                let bench = self.bench.as_mut().expect("a bench");
+                let (output, shared) = self.spare.decodes.output(&mut batch.unpacking, Step::Triangles, from, words, || bench.reserve(numbers), opt);
+                numbers_at = output;
+                batch.indices_reused[usize::from(again)] += u64::from(shared);
             } else {
                 if g.turned() {
                     r.why("a geometry whose triangles are turned and not packed");
                 }
                 if numbers_at != 0 && taken(g, 0) != 0 {
-                    numbers_at = self.take(batch, g.bytes()[0], parts.by_ref().take(counts[0]));
+                    numbers_at = self.take(batch, g.bytes()[0], counts[0], parts.by_ref().take(counts[0]));
                 }
             }
             if corners != 0 {
-                let to = self.bench(corners);
                 let (from, at) = split(corners_at - SMALL_HEAD);
-                let end = self.end_of(g.corners_at() - SMALL_HEAD, at, SMALL_HEAD + g.bytes()[1]);
-                let words = RunWords::new([g.counts().1, at, end, g.stride() as u32, 0], reuse);
-                batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
-                corners_at = to;
+                let end = Self::end_of_in(&r.space, g.corners_at() - SMALL_HEAD, at, SMALL_HEAD + g.bytes()[1]);
+                let words = [g.counts().1, at, end, g.stride() as u32, 0];
+                let bench = self.bench.as_mut().expect("a bench");
+                corners_at = self.spare.decodes.output(&mut batch.unpacking, Step::Corners, from, words, || bench.reserve(corners), opt).0;
             } else if corners_at != 0 && taken(g, 1) != 0 {
-                corners_at = self.take(batch, g.bytes()[1], parts.by_ref().take(counts[1]));
+                corners_at = self.take(batch, g.bytes()[1], counts[1], parts.by_ref().take(counts[1]));
             }
             // (Rows of four floats, in the record itself.)
             let rows = match g.transform() {
@@ -794,22 +956,45 @@ impl Recorder {
         }
         build.notes = self.bench(notes);
         if job.size_to != 0 {
-            build.size = Some((self.bench(8), job.size_to));
+            build.size = Some((if guarded { 0 } else { self.bench(8) }, job.size_to));
         }
         batch.builds.push(build);
-        if rays::cpu_opt2() {
+        if rays::cpu_opt2() && !opt {
             self.spare.targets.insert(job.to, ());
         }
 
         let c = &all.counts;
+        if guarded && compatible {
+            let count = if again { &c.hf29_compact_updates } else { &c.hf29_rebuilds };
+            if count.fetch_add(1, Relaxed) == 0 {
+                tracing::info!("V72_HF29 first guarded BLAS refit={again} compacted={small} room={room} full={} scratch={notes} flags={:#x}", sizes[0], all.submitted_flags(&job.of, again));
+            }
+        }
         if top {
+            batch.has_top = true;
             c.of_instances.fetch_add(1, Relaxed);
             c.instances.fetch_add(job.of.count.into(), Relaxed);
         } else {
-            if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
-            c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
-            c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
-            c.triangles.fetch_add(triangles.into(), Relaxed);
+            if batch_opt() {
+                if again {
+                    batch.bottoms.updated += 1;
+                } else {
+                    batch.bottoms.built += 1;
+                }
+                batch.bottoms.triangles += u64::from(triangles);
+            } else {
+                if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
+                c.triangles.fetch_add(triangles.into(), Relaxed);
+            }
+            if !opt || job.again && !again {
+                c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
+            }
+            if !opt || job.of_file {
+                c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
+                if job.of_file && same {
+                    c.repeated_files.fetch_add(1, Relaxed);
+                }
+            }
         }
         Ok(())
     }
@@ -843,18 +1028,23 @@ impl Recorder {
     }
 
     /// How far a program of ours may read from an address of the engine's on, counted from the 16 bytes it lies in (`at` behind them).
-    fn end_of(&self, address: u64, at: u32, maximum: u64) -> u32 {
-        let space = &self.shared().space;
+    fn end_of_in(space: &Space, address: u64, at: u32, maximum: u64) -> u32 {
         (space.backed_prefix(space.title_address(address), maximum) + u64::from(at)).min(0xffff_fff0) as u32 & !3
     }
 
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
     unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
+        let scan = || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to);
+        // With room already on the bench there is no fallible preparation left.
+        // Register the target in the same probe that tests for a duplicate.
+        let register = rays::cpu_opt2() && rays::rt_opt();
         let twice = if rays::cpu_opt2() {
-            self.spare.targets.contains_key(&to)
+            let known = if register && !full { self.spare.targets.insert(to, ()).is_some() } else { self.spare.targets.contains_key(&to) };
+            debug_assert_eq!(known, scan());
+            known
         } else {
-            batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to)
+            scan()
         };
         if full || twice {
             // SAFETY: the caller's.
@@ -873,6 +1063,10 @@ impl Recorder {
                 r.rays.no_longer(old.buffer);
             }
         }
+        if register && (full || twice) {
+            // build_here cleared the previous group. Publish only after allocation succeeded.
+            self.spare.targets.insert(to, ());
+        }
         Ok(())
     }
 
@@ -886,7 +1080,26 @@ impl Recorder {
     }
 
     /// Bytes at a title address, taken to the bench. Where they are then.
-    fn take(&mut self, batch: &mut Batch, len: u64, parts: impl Iterator<Item = Taken>) -> u64 {
+    fn take(&mut self, batch: &mut Batch, len: u64, count: usize, mut parts: impl Iterator<Item = Taken>) -> u64 {
+        if rays::rt_opt() && count == 1 && let Some(part) = parts.next() {
+            // Both copies resolve the exact same single resource range in finish(), before any consumer can run.
+            if let Some(t) = batch
+                .taken
+                .iter()
+                .rev()
+                .take(2)
+                .find(|t| t.buffer.as_raw() == part.buffer.as_raw() && t.from == part.from && t.len == part.len)
+            {
+                let reused = t.to;
+                if !batch_opt() {
+                    self.bench(len);
+                }
+                return reused;
+            }
+            let to = self.bench(len);
+            batch.taken.push(Taken { to: part.to + to, ..part });
+            return to;
+        }
         let to = self.bench(len);
         batch.taken.extend(parts.map(|mut part| {
             part.to += to;
@@ -969,12 +1182,23 @@ impl Recorder {
     /// Records everything of a batch but its builds. Those wait for the list's end, or come right behind it.
     unsafe fn finish(&mut self, batch: &mut Batch) {
         let next = Batch { apart: batch.apart, ..Default::default() };
-        let batch = std::mem::replace(batch, next);
+        let mut batch = std::mem::replace(batch, next);
         if batch.builds.is_empty() {
             return;
         }
         let r = self.shared();
         let list = self.list();
+        let inline = !batch.apart && rays::cpu_opt() && self.apart.is_empty();
+        let reuse_list = inline && rays::rt_opt();
+        let batched = batch_opt();
+        let has_top = std::mem::take(&mut batch.has_top);
+        if batched {
+            std::mem::take(&mut batch.bottoms).publish(&r.rays.counts);
+        }
+        // Positions and BLAS both read the decoded inputs. Positions writes only
+        // the separate triangle pool. BeforeBuild covers unpacking for both readers,
+        // and after_build(with_positions=true) waits for both writers.
+        let together = batched && reuse_list && !has_top && !batch.unpacking.is_empty() && !batch.beside.is_empty();
         if !batch.unpacking.is_empty() || !batch.beside.is_empty() || !batch.taken.is_empty() {
             self.mark(clock::UNPACKING, || "structures for rays: unpacking".into());
         }
@@ -1002,12 +1226,33 @@ impl Recorder {
                     list.CopyBufferRegion(&bench.buffer, t.to - bench.va, &t.buffer, t.from, t.len);
                 }
             }
-            dispatch_runs(&list, &r.rays, &batch.unpacking, wide, opt);
-            if !batch.unpacking.is_empty() || !batch.taken.is_empty() {
-                rays::before_build(&list);
-                r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
+            let (dispatch, copy) = (!batch.unpacking.is_empty(), !batch.taken.is_empty());
+            if dispatch {
+                dispatch_runs(&list, &r.rays, &batch.unpacking, wide, opt);
             }
-            dispatch_runs(&list, &r.rays, &batch.beside, wide, opt);
+            if dispatch || copy {
+                // With no position pass (notably TLAS), BeforeBuild right before inline group()
+                // covers all unpacking. Deferred builds still need this barrier.
+                if together || !reuse_list || !batch.beside.is_empty() {
+                    rays::before_build(&list);
+                }
+                let unpacked = if batched && !has_top {
+                    batch.unpacking.len()
+                } else {
+                    batch.unpacking.iter().filter(|r| r.step != Step::Instances).count()
+                } as u64;
+                if unpacked != 0 || !reuse_list {
+                    r.rays.counts.unpacked.fetch_add(unpacked, Relaxed);
+                }
+                for (counter, hits) in r.rays.counts.indices_reused.iter().zip(std::mem::take(&mut batch.indices_reused)) {
+                    if hits != 0 {
+                        counter.fetch_add(hits, Relaxed);
+                    }
+                }
+            }
+            if !batch.beside.is_empty() {
+                dispatch_runs(&list, &r.rays, &batch.beside, wide, opt);
+            }
         }
         if super::layouts::narrow() {
             let after = if self.compute_queue {
@@ -1020,6 +1265,30 @@ impl Recorder {
             self.tracker.memory();
         }
         self.worked = true;
+        if inline {
+            // SAFETY: the same open list and live inputs as above. Reuse its COM reference directly.
+            unsafe {
+                if reuse_list {
+                    if !together {
+                        rays::before_build(&list);
+                    }
+                    self.group(&list, &batch.builds, together);
+                } else {
+                    rays::before_build(&list);
+                    self.group(&list, &batch.builds, false);
+                }
+            }
+            self.spare.clear(&mut batch.builds);
+            if batch.builds.capacity() != 0 && self.spare.groups.len() < 64 {
+                self.spare.groups.push(batch.builds);
+            }
+            self.spare.targets.clear();
+            if let Some(b) = &mut self.bench {
+                b.used = 0;
+            }
+            r.rays.counts.in_line.fetch_add(1, Relaxed);
+            return;
+        }
         self.apart.push(batch.builds);
         if !batch.apart {
             // SAFETY: the caller's.
@@ -1032,42 +1301,65 @@ impl Recorder {
         let list = self.list();
         for group in groups {
             // SAFETY: the caller's.
-            unsafe { self.group(&list, group) };
+            unsafe { self.group(&list, group, false) };
         }
     }
 
-    unsafe fn group(&mut self, list: &ID3D12GraphicsCommandList7, builds: &[Build]) {
+    unsafe fn group(&mut self, list: &ID3D12GraphicsCommandList7, builds: &[Build], with_positions: bool) {
         let r = self.shared();
         // SAFETY: the caller's list; buffers that live as long as it runs.
         unsafe {
+            // The clock already coalesces adjacent marks of one kind. Keep every
+            // individual marker when either diagnostic stream is active.
+            let detailed = !rays::rt_opt() || crash::on() || trail::on();
+            let mut previous = None;
             for b in builds {
-                let (id, label) = match (b.of.kind == TOP, b.again) {
-                    (true, true) => (clock::TOP_REFIT, "TLAS refit"),
-                    (true, false) => (clock::TOPS, "TLAS build"),
-                    (false, true) => (clock::REFIT, "BLAS refit"),
-                    (false, false) => (clock::STRUCTURES, "BLAS build"),
-                };
-                self.mark(id, || label.into());
-                self.crumb(|| format!("build {:#x} kind {} of {} flags {:#x}{}", b.to, b.of.kind, b.of.count, b.of.wanted(), if b.again { " again" } else { "" }));
-                let flags = if b.again { r.rays.again(b.of.wanted()) } else { b.of.wanted() };
+                let kind_key = (b.of.kind == TOP, b.again);
+                if detailed || previous != Some(kind_key) {
+                    let (id, label) = match kind_key {
+                        (true, true) => (clock::TOP_REFIT, "TLAS refit"),
+                        (true, false) => (clock::TOPS, "TLAS build"),
+                        (false, true) => (clock::REFIT, "BLAS refit"),
+                        (false, false) => (clock::STRUCTURES, "BLAS build"),
+                    };
+                    self.mark(id, || label.into());
+                    previous = Some(kind_key);
+                }
+                let flags = r.rays.submitted_flags(&b.of, b.again);
                 let count = if b.of.kind == TOP { b.of.count } else { b.geometries.len() as u32 };
+                if detailed {
+                    self.crumb(|| {
+                        format!(
+                            "build {:#x} kind {} of {count} flags {flags:#x}{} requested={:#x} room={} scratch={:#x}+{} prior_compact={}",
+                            b.to,
+                            b.of.kind,
+                            if b.again { " again" } else { "" },
+                            b.of.wanted(),
+                            b.room,
+                            b.notes,
+                            b.scratch_bytes,
+                            b.small
+                        )
+                    });
+                }
                 let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: b.to,
                     Inputs: rays::inputs(b.of.kind, flags, count, b.instances, &b.geometries),
                     SourceAccelerationStructureData: if b.again { b.to } else { 0 },
                     ScratchAccelerationStructureData: b.notes,
                 };
-                let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                let size = b.size.filter(|_| b.size_upload.is_none()).map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                     DestBuffer: at,
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
-            let has_sizes = builds.iter().any(|b| b.size.is_some());
-            rays::after_build(list, has_sizes);
+            let has_sizes = builds.iter().any(|b| b.size.is_some() && b.size_upload.is_none());
+            rays::after_build(list, has_sizes, with_positions);
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
-            for (at, object) in builds.iter().filter_map(|b| b.size) {
+            for b in builds {
+                let Some((at, object)) = b.size else { continue };
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
                 self.answers_at(address, 8);
@@ -1077,13 +1369,78 @@ impl Recorder {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };
-                list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
+                if let Some((upload, offset)) = &b.size_upload {
+                    list.CopyBufferRegion(buffer, to, upload, *offset, 8);
+                } else {
+                    list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
+                }
                 copied = true;
             }
             if copied {
                 rays::after_postbuild_copy(list);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn decode_reuse_needs_a_live_producer_and_every_shader_input() {
+        let mut cache = Decodes::default();
+        let mut runs = Vec::new();
+        let words = [129, 4, 4096, 8, 0];
+        for step in [Step::Triangles, Step::Corners] {
+            runs.clear();
+            assert_eq!(cache.output(&mut runs, step, 16, words, || 256, true), (256, false));
+            assert_eq!(cache.output(&mut runs, step, 16, words, || 512, true), (256, true));
+            assert_eq!(cache.output(&mut runs, step, 16, words, || 768, false), (768, false));
+            assert_eq!(cache.output(&mut runs, step, 32, words, || 1024, true), (1024, false));
+            for i in 0..5 {
+                let mut changed = words;
+                changed[i] ^= 1;
+                runs.clear();
+                cache.output(&mut runs, step, 16, words, || 256, true);
+                assert_eq!(cache.output(&mut runs, step, 16, changed, || 512, true), (512, false));
+                assert_eq!(runs.len(), 2);
+            }
+        }
+        runs.clear();
+        cache.output(&mut runs, Step::Triangles, 16, words, || 256, true);
+        assert_eq!(cache.output(&mut runs, Step::Corners, 16, words, || 512, true), (512, false));
+        runs.clear();
+        assert_eq!(cache.output(&mut runs, Step::Triangles, 16, words, || 1024, true), (1024, false));
+        assert_eq!(runs.len(), 1);
+    }
+
+    #[test]
+    fn interleaved_decodes_share_only_live_outputs_and_their_scratch() {
+        let measure = |batch: bool, distinct: u64| {
+            let mut cache = Decodes { batch, ..Default::default() };
+            let mut runs = Vec::new();
+            let mut used = 0;
+            for i in 0..192 {
+                let from = 0x1_0000_0000 + (i % distinct) * 16384;
+                let reserve = || {
+                    used += 6144;
+                    used
+                };
+                let before = runs.len();
+                let (to, shared) = cache.output(&mut runs, Step::Triangles, from, [1024, 0, 16384, 2048, 0], reserve, true);
+                let producer = runs.iter().find(|r| r.to == to).unwrap();
+                assert_eq!(producer.from[0], from);
+                assert_eq!(shared, runs.len() == before);
+            }
+            (runs.len(), used)
+        };
+        let [old, new] = [false, true].map(|batch| measure(batch, 64));
+        assert!(new.0 < old.0 && new.1 < old.1);
+        assert_eq!(old.1, 192 * 6144);
+        assert_eq!(new.1, new.0 as u64 * 6144);
+        assert_eq!(measure(false, 192), (192, 192 * 6144));
+        assert_eq!(measure(true, 192), (192, 192 * 6144));
     }
 }
 

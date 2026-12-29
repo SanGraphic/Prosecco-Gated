@@ -726,7 +726,7 @@ fn rejected_plain_upload_can_resend_identical_memory() {
     let job = lock(&p.loads.0).pop_front().expect("first load");
     p.lay(&job);
     assert!(p.books().get(handle).unwrap().own.as_ref().unwrap().sum.is_some());
-    job.tex.invalidate();
+    p.card.invalidate_queued(handle);
     p.settle();
     assert!(p.books().get(handle).unwrap().own.as_ref().unwrap().sum.is_none());
 

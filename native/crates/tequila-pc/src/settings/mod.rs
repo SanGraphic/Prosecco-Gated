@@ -247,6 +247,8 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         }
         match choice(o.def, e.value) {
             Some(pick) => o.pick = pick,
+            // (`#` begins a comment here, so `adapter = #2` reads as nothing, too: the start reads that key by itself.)
+            None if e.key == "adapter" && e.value.trim().is_empty() => o.pick = None,
             None if anothers_value(e.key, e.value) => {
                 o.pick = None;
                 tracing::info!("settings: {at}: {} = {} is another program's; here it is the default", e.key, e.value);
@@ -1536,6 +1538,15 @@ mod tests {
         assert_eq!(start(), (None, Some(1.0)));
         assert!(std::fs::read_to_string(&path).unwrap().contains("vignette = on"));
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_blank_adapter_is_the_default() {
+        for text in ["adapter =\n", "adapter =   \n", "adapter = #2\n", "adapter = default\n", "adapter\t=\t\n"] {
+            let all = opts(text);
+            let adapter = all.iter().find(|o| o.def.key == "adapter").unwrap();
+            assert_eq!((adapter.pick, adapter.running), (None, None), "{text}");
+        }
     }
 
     #[test]

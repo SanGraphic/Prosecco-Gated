@@ -708,6 +708,26 @@ mod tests {
     }
 
     #[test]
+    fn what_a_first_drive_met_is_made_ahead_at_the_next_start() {
+        let at = folder("drawn-first-drive");
+        let _ = std::fs::remove_dir_all(&at);
+        let drive = |hashes: std::ops::Range<u64>| {
+            let (mut drawn, before) = Drawn::open(&at).unwrap();
+            drawn.asynchronous = false;
+            hashes.for_each(|hash| drawn.note(&of(&compute(hash)), false, &compute(hash)));
+            before
+        };
+        assert!(drive(1..20).is_empty());
+        assert_eq!(drive(20..4252).len(), 19);
+        let before = drive(0..0);
+        assert_eq!(hashes(&before), (1..4252).map(|hash| (hash, 0, false)).collect::<Vec<_>>());
+        let others: Vec<_> = (4000..4300).map(|hash| of(&compute(hash))).collect();
+        let names: Vec<u8> = others.iter().flat_map(|p| name_of(p, false).to_le_bytes()).collect();
+        assert_eq!(hashes(&often(&names, &others, &before)), (4252..4300).map(|hash| (hash, 0, false)).collect::<Vec<_>>());
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
     fn what_others_drew_with_is_found_by_its_name() {
         let all = [compute(7), pair(1, 2), pair(3, 4)].map(|w| of(&w));
         let named = [(&all[2], true), (&all[0], false), (&all[1], false), (&of(&pair(8, 9)), false)];

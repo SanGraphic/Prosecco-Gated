@@ -38,6 +38,8 @@ pub(super) const LITTLE: u64 = 512 << 10;
 const ROOM: u64 = 3 << 30;
 /// Ended normally, and something is still missing.
 const NOT_ALL: i32 = 3;
+/// What the compiler ends with when it has filled the PC's memory (`native/`'s `render/filling.rs`).
+const NO_MEMORY: i32 = 0xc000_0017_u32 as i32;
 /// How long the compiler has to end what it has begun; and until the first number comes, how long nothing may be heard (`native/`'s `prepare.rs`).
 const PATIENCE: Duration = Duration::from_secs(12);
 const SILENT: Duration = Duration::from_secs(120);
@@ -55,6 +57,32 @@ fn name(card: &str, folder: &Path) -> String {
     };
     let of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll")].join("\n");
     blake3::hash(of.as_bytes()).to_hex().to_string()
+}
+
+/// The driver's compiler filled the PC's memory, and its process ended itself before the PC stood still.
+#[derive(Debug)]
+struct Filled;
+
+impl std::fmt::Display for Filled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the graphics driver filled this PC's memory while preparing shaders. Close other programs or update the graphics driver, then press Play again. What was prepared is kept")
+    }
+}
+
+impl std::error::Error for Filled {}
+
+/// How many go on after the driver has filled the PC's memory: a quarter of those before. None: there were too few for that to help.
+fn fewer(request: usize, cpus: usize) -> Option<usize> {
+    let had = if request == 0 { cpus } else { request.min(cpus) };
+    (had > 1).then_some((had / 4).max(1))
+}
+
+fn compiler_workers(request: usize, cpus: usize) -> String {
+    match request.min(cpus.max(1)).min(32) {
+        0 => "1".into(),
+        1 => "one".into(),
+        n => n.to_string(),
+    }
 }
 
 /// One round of compiling.
@@ -163,19 +191,39 @@ impl Job {
 
     /// Has everything compiled that is missing; whether nothing is, afterwards, which is written down then.
     fn compile(&self, priority: u32, look: &dyn Fn(Far) -> bool) -> Result<bool> {
+        let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+        let of = format!("{} {}", name(&self.card, self.folder()), self.lists().sum::<u64>());
+        let whole = match self.compile_on(self.threads, cpus, priority, look) {
+            Err(why) if why.is::<Filled>() => {
+                // What is finished is kept. Many programs at once may have been the reason, or one alone: that does it again.
+                let Some(few) = fewer(self.threads, cpus) else { return Err(why) };
+                eprintln!("Shader compiler hit RAM guard; retrying once with {few} workers (completed progress kept).");
+                self.compile_on(few, cpus, priority, look)?
+            }
+            other => other?,
+        };
+        if whole {
+            super::put(&self.folder().join(DONE), of.as_bytes())?;
+        }
+        Ok(whole)
+    }
+
+    /// [`Self::compile`]'s process, once.
+    fn compile_on(&self, threads: usize, cpus: usize, priority: u32, look: &dyn Fn(Far) -> bool) -> Result<bool> {
         let mut other = Command::new(&self.program);
-        other.current_dir(self.folder()).env("LARP_PC_RENDER_COMPILE", self.threads.to_string());
+        let workers = if threads == 0 || threads == 1 {
+            // Preserve legacy caller convention (`threads == 1` meant automatic budget before retry).
+            if threads == 1 && self.threads == 1 { "1".into() } else { compiler_workers(threads, cpus) }
+        } else {
+            compiler_workers(threads, cpus)
+        };
+        other.current_dir(self.folder()).env("LARP_PC_RENDER_COMPILE", workers);
         match &self.log {
             Some(log) => other.env("LARP_LOG_FILE", log),
             None => other.env_remove("LARP_LOG_FILE"),
         };
         other.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW | priority);
-        let of = format!("{} {}", name(&self.card, self.folder()), self.lists().sum::<u64>());
-        let whole = with_sheet(other, look)?;
-        if whole {
-            super::put(&self.folder().join(DONE), of.as_bytes())?;
-        }
-        Ok(whole)
+        with_sheet(other, look)
     }
 }
 
@@ -326,6 +374,9 @@ fn with_sheet(mut other: Command, look: &dyn Fn(Far) -> bool) -> Result<bool> {
     if hung {
         bail!("nothing was heard of the program that makes the pipelines for {} s", SILENT.as_secs());
     }
+    if ended.code() == Some(NO_MEMORY) && stopped.is_none() {
+        return Err(Filled.into());
+    }
     if !ended.success() && stopped.is_none() {
         bail!("the program that makes the pipelines ended with {ended}");
     }
@@ -422,6 +473,14 @@ mod tests {
         assert!(heard.borrow().iter().any(|far| far.made == 2));
         assert!(!with_sheet(other("all"), &|far| far.made < 1).unwrap());
         assert!(with_sheet(other("fails"), &|_| true).is_err());
+    }
+
+    #[test]
+    fn a_full_pc_is_tried_once_more_with_fewer() {
+        assert_eq!([(0, 16), (12, 16), (32, 8), (2, 16), (0, 2)].map(|(request, cpus)| fewer(request, cpus)), [Some(4), Some(3), Some(2), Some(1), Some(1)]);
+        assert_eq!([fewer(1, 16), fewer(0, 1)], [None, None]);
+        assert!(anyhow::Error::from(Filled).is::<Filled>());
+        assert_eq!(NO_MEMORY as u32, 0xc000_0017);
     }
 
     #[test]

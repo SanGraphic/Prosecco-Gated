@@ -515,7 +515,7 @@ pub(crate) fn run() -> String {
     SHARED.active.store(true, Release);
     tracing::info!("pads: read by {what}");
     loop {
-        std::thread::sleep(TICK);
+        std::thread::sleep(pads::period(TICK, thread.pads.iter().any(Option::is_some)));
         thread.tick();
     }
 }

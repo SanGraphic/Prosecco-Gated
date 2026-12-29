@@ -63,6 +63,7 @@ fn is_left_out(film: *mut Film) -> bool {
         return false;
     }
     let mut open = lock(&OPEN);
+    let mut found = None;
     let (out, _) = *open.get_or_insert_default().entry(film as usize).or_insert_with(|| {
         // SAFETY: the film the library opened for the engine.
         let Film { width, height, pictures, flags, .. } = unsafe { film.read_unaligned() };
@@ -70,17 +71,21 @@ fn is_left_out(film: *mut Film) -> bool {
         // (Other tests of this process draw worlds of theirs.)
         let in_the_world = !cfg!(test) && crate::render::frames::world_drawn();
         let out = left_out(WHICH.load(Relaxed), again, pictures, in_the_world);
-        let what = if out { "left out" } else { "played" };
-        tracing::info!("films: one of {width}x{height} with {pictures} pictures{} is {what}", if again { ", over and over," } else { "" });
-        let began = (!again && !in_the_world).then(|| {
-            crate::render::frames::loading("intro opened");
-            Instant::now()
-        });
-        (out, began)
+        let intro = !again && !in_the_world;
+        found = Some((width, height, pictures, again, intro));
+        (out, intro.then(Instant::now))
     });
     if out {
         // SAFETY: as above; the engine reads these, and the library does nothing with this film any more but close it.
         unsafe { ((*film).now, (*film).last) = ((*film).pictures, (*film).pictures) };
+    }
+    let _held = (!tequila_sound::optimized()).then_some(open);
+    if let Some((width, height, pictures, again, intro)) = found {
+        let what = if out { "left out" } else { "played" };
+        tracing::info!("films: one of {width}x{height} with {pictures} pictures{} is {what}", if again { ", over and over," } else { "" });
+        if intro {
+            crate::render::frames::loading("intro opened");
+        }
     }
     out
 }

@@ -244,7 +244,8 @@ pub(crate) fn watch() {
     const EVERY: Duration = Duration::from_millis(4);
     let watching = std::thread::Builder::new().name("input: between frames".into()).spawn(|| {
         loop {
-            std::thread::sleep(EVERY);
+            // (Without a pad there is no press to miss.)
+            std::thread::sleep(pads::period(EVERY, playstation::connected() || pads::connected()));
             // (The frame reads for itself what it needs; it is not waited for.)
             if is_the_games()
                 && let Ok(mut reader) = READER.try_lock()

@@ -167,6 +167,58 @@ pub(super) const URGENT: usize = 0;
 pub(super) const SOON: usize = 1;
 pub(super) const SOMETIME: usize = 2;
 
+/// Keep the caller's allocation. A barrier can overtake thousands of pieces without
+/// moving any of them under the lanes lock. The time belongs to the whole submission.
+struct Batch {
+    queued: Instant,
+    pieces: std::vec::IntoIter<Underway>,
+}
+
+enum Queue {
+    Flat(VecDeque<Underway>),
+    Batches(VecDeque<Batch>),
+}
+
+impl Queue {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Flat(q) => q.is_empty(),
+            Self::Batches(q) => q.is_empty(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(q) => q.len(),
+            Self::Batches(q) => q.iter().map(|b| b.pieces.len()).sum(),
+        }
+    }
+
+    /// The head and the distance to the next candidate in this representation.
+    fn head(&self, i: usize) -> Option<(&Underway, usize)> {
+        match self {
+            Self::Flat(q) => q.get(i).map(|one| (one, one.run)),
+            Self::Batches(q) => Some((q.get(i)?.pieces.as_slice().first()?, 1)),
+        }
+    }
+
+    fn take(&mut self, lane: usize, i: usize) -> Option<Underway> {
+        match self {
+            Self::Flat(q) => q.remove(i),
+            Self::Batches(q) => {
+                let batch = q.get_mut(i)?;
+                let mut next = batch.pieces.next()?;
+                next.queued = batch.queued;
+                next.lane = lane;
+                if batch.pieces.len() == 0 {
+                    q.remove(i);
+                }
+                Some(next)
+            }
+        }
+    }
+}
+
 /// The reads nobody has begun yet, by how urgent they are. Each kind pays for what it takes, the more urgent ones less, and the one that has paid
 /// least is next.
 ///
@@ -175,22 +227,35 @@ pub(super) const SOMETIME: usize = 2;
 /// [`Lanes::BEFORE`] times in a row at the most. (From Tequila's `crates/larp-hle/src/modules/dstorage.rs`, GPL-3.0-or-later, which has it from VODKA
 /// v0.9.1. `LARP_DSTORAGE_BARRIER_PRIO=0`: only in the order.)
 struct Lanes {
-    waiting: [VecDeque<Underway>; 3],
+    waiting: [Queue; 3],
     paid: [u64; 3],
     /// How often in a row something went before the oldest; nothing: it never does.
     before: Option<u32>,
     rebase: bool,
-    /// So many threads at the most do what is wanted sometime while something else keeps coming (`None`: all of them may).
+    /// Limit for lower lanes together, or just SOMETIME during pressure on rollback.
     most: Option<usize>,
-    /// How many do.
-    sometime: usize,
+    active: [usize; 3],
+    /// Keep the last slot available even before the first urgent submission.
+    reserve: bool,
+    /// Of the regular threads (`reader < workers`), how many are currently busy with a read (for `want_help`).
+    busy: usize,
     /// When something more urgent came last.
     pressed: Option<Instant>,
 }
 
 impl Default for Lanes {
     fn default() -> Lanes {
-        Lanes { waiting: Default::default(), paid: [0; 3], before: Some(0), rebase: true, most: None, sometime: 0, pressed: None }
+        Lanes {
+            waiting: std::array::from_fn(|_| Queue::Flat(VecDeque::new())),
+            paid: [0; 3],
+            before: Some(0),
+            rebase: true,
+            most: None,
+            active: [0; 3],
+            reserve: false,
+            busy: 0,
+            pressed: None,
+        }
     }
 }
 
@@ -200,7 +265,20 @@ impl Lanes {
     /// So long after the last of the more urgent reads one thread stays free for the next.
     const PRESSED: Duration = Duration::from_millis(250);
 
+    fn new(opt: bool, group: bool) -> Self {
+        let mut lanes = Self { reserve: opt, ..Self::default() };
+        if opt && group {
+            lanes.waiting = std::array::from_fn(|_| Queue::Batches(VecDeque::new()));
+        }
+        lanes
+    }
+
+    #[cfg(test)]
     fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
+        self.submit(lane, reads.collect());
+    }
+
+    fn submit(&mut self, lane: usize, reads: Vec<Underway>) {
         // (One that had nothing to do cannot save up for later.)
         if self.waiting[lane].is_empty() {
             if let Some(least) = (0..3).filter(|&other| !self.waiting[other].is_empty()).map(|other| self.paid[other]).min() {
@@ -216,7 +294,26 @@ impl Lanes {
         if lane != SOMETIME {
             self.pressed = Some(queued);
         }
-        self.waiting[lane].extend(reads.map(|read| Underway { lane, queued, ..read }));
+        match &mut self.waiting[lane] {
+            Queue::Flat(q) => q.extend(reads.into_iter().map(|read| Underway { lane, queued, ..read })),
+            Queue::Batches(q) => {
+                // Both stream hand-in and synchronous reads submit one Left. Also
+                // accept mixed submissions, with one barrier candidate per run.
+                let mut pieces = reads.into_iter();
+                if lane == URGENT {
+                    while let Some(head) = pieces.as_slice().first()
+                        && head.run < pieces.len()
+                    {
+                        let run = head.run;
+                        let part = pieces.by_ref().take(run).collect::<Vec<_>>();
+                        q.push_back(Batch { queued, pieces: part.into_iter() });
+                    }
+                }
+                if pieces.len() != 0 {
+                    q.push_back(Batch { queued, pieces });
+                }
+            }
+        }
     }
 
     /// Which of the urgent ones goes before the oldest.
@@ -225,67 +322,89 @@ impl Lanes {
             return None;
         }
         let waiting = &self.waiting[URGENT];
-        let oldest = &waiting.front()?.left;
+        let oldest = &waiting.head(0)?.0.left;
         // Only a run's head can win (same Left, earliest index). Removing it leaves
         // every other piece's suffix length valid, even for a barrier overtaking FIFO.
         let mut best = (u64::MAX, usize::MAX);
         let mut i = 0;
-        while let Some(one) = waiting.get(i) {
+        while let Some((one, step)) = waiting.head(i) {
             if !Arc::ptr_eq(&one.left, oldest) {
                 let asked = one.left.asked.load(Relaxed);
                 if asked != 0 {
                     best = best.min((asked, i));
                 }
             }
-            i += one.run;
+            i += step;
         }
         (best.1 != usize::MAX).then_some(best.1)
     }
 
-    /// Whether one more thread may do what is wanted sometime. If all of them did, a texture the player is about to see would wait until one is
-    /// through with it.
-    fn may(&self) -> bool {
-        self.most.is_none_or(|most| self.sometime < most || self.pressed.is_none_or(|at| at.elapsed() >= Self::PRESSED))
+    /// The reserved slot follows the work, not a particular thread. Any sleeper
+    /// can accept a single urgent read woken by notify_one.
+    fn may(&self, lane: usize) -> bool {
+        let Some(most) = self.most else { return true };
+        if self.reserve {
+            return lane == URGENT || self.active[SOON] + self.active[SOMETIME] < most;
+        }
+        lane != SOMETIME || self.active[SOMETIME] < most || self.pressed.is_none_or(|at| at.elapsed() >= Self::PRESSED)
     }
 
     /// A thread is through with what it took from this lane.
     fn over(&mut self, lane: usize) {
-        self.sometime = self.sometime.saturating_sub(usize::from(lane == SOMETIME));
+        self.active[lane] = self.active[lane].saturating_sub(1);
     }
 
     /// Somebody who sleeps could do something: he may have found only what he was not to begin.
     fn spare(&self) -> bool {
-        self.most.is_some() && !self.waiting[SOMETIME].is_empty() && self.may()
+        self.most.is_some()
+            && (!self.waiting[SOMETIME].is_empty() && self.may(SOMETIME)
+                || self.reserve && !self.waiting[SOON].is_empty() && self.may(SOON))
     }
 
     fn next(&mut self) -> Option<Underway> {
-        let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty() && (lane != SOMETIME || self.may())).min_by_key(|&lane| self.paid[lane])?;
+        // Never make the first urgent reader repay old debt. The other readers
+        // still use the weighted prices so a steady urgent stream cannot starve I/O.
+        let lane = if self.reserve && self.most.is_some() && self.active[URGENT] == 0 && !self.waiting[URGENT].is_empty() {
+            URGENT
+        } else {
+            (0..3).filter(|&lane| !self.waiting[lane].is_empty() && self.may(lane)).min_by_key(|&lane| self.paid[lane])?
+        };
         let first = if lane == URGENT { self.awaited() } else { None };
         if lane == URGENT {
             self.before = self.before.map(|n| if first.is_some() { n + 1 } else { 0 });
         }
-        let next = self.waiting[lane].remove(first.unwrap_or(0))?;
+        let next = self.waiting[lane].take(lane, first.unwrap_or(0))?;
         self.paid[lane] += next.cost() * Self::PRICE[lane];
-        self.sometime += usize::from(lane == SOMETIME);
+        self.active[lane] += 1;
         Some(next)
     }
 
     fn waiting(&self) -> usize {
-        self.waiting.iter().map(VecDeque::len).sum()
+        self.waiting.iter().map(Queue::len).sum()
+    }
+
+    /// Whether the helpers have something to do: much is waiting, or something urgent does and none of the `workers` is free for it.
+    fn want_help(&self, workers: usize, read_help: bool) -> bool {
+        if !read_help {
+            return self.waiting() >= workers * 4;
+        }
+        self.waiting() >= (workers * 2).max(4) || self.busy >= workers && [URGENT, SOON].iter().any(|&lane| !self.waiting[lane].is_empty())
     }
 
     /// Group consecutive pieces without crossing a completion boundary.
     fn group(&mut self, first: &Underway, cached: impl Fn(&Read) -> bool) -> Vec<Underway> {
         const MAX_SPAN: u64 = 256 << 10;
         const MAX_GAP: u64 = 4 << 10;
-        const MAX_PIECES: usize = 16;
+        const MAX_PIECES: usize = 8;
+        const MAX_UNPACKED: u64 = 512 << 10;
         let Some((file, from, mut end)) = first.piece().filter(|_| !cached(&first.read)) else {
             return Vec::new();
         };
         let queue = &mut self.waiting[first.lane];
         let mut group = Vec::new();
+        let mut unpacked = u64::from(first.read.bytes);
         while group.len() + 1 < MAX_PIECES {
-            let Some(next) = queue.front().filter(|next| Arc::ptr_eq(&first.left, &next.left)) else {
+            let Some((next, _)) = queue.head(0).filter(|(next, _)| Arc::ptr_eq(&first.left, &next.left)) else {
                 break;
             };
             let Some((other, at, next_end)) = next.piece() else {
@@ -294,7 +413,11 @@ impl Lanes {
             if !std::ptr::eq(file, other) || at < end || at - end > MAX_GAP || next_end - from > MAX_SPAN || cached(&next.read) {
                 break;
             }
-            let next = queue.pop_front().unwrap();
+            unpacked += u64::from(next.read.bytes);
+            if unpacked > MAX_UNPACKED {
+                break;
+            }
+            let next = queue.take(first.lane, 0).unwrap();
             self.paid[first.lane] += next.cost() * Self::PRICE[first.lane];
             group.push(next);
             end = next_end;
@@ -307,7 +430,7 @@ impl Lanes {
         if guard && self.waiting[..lane].iter().any(|q| !q.is_empty()) {
             return None;
         }
-        self.waiting[lane].front().map(|next| next.read)
+        self.waiting[lane].head(0).map(|(next, _)| next.read)
     }
 }
 
@@ -384,6 +507,8 @@ struct Reads {
     help: Condvar,
     workers: usize,
     helpers: usize,
+    opt: bool,
+    read_help: bool,
     group_reads: bool,
     read_retry: bool,
     group_runs: bool,
@@ -516,6 +641,16 @@ pub(super) fn enabled(name: &str) -> bool {
     shield::on(std::env::var(name).ok().as_deref(), true)
 }
 
+pub(super) fn dstorage_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled("LARP_PC_DSTORAGE_OPT"))
+}
+
+fn read_help_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled("PROSECCO_READ_HELP"))
+}
+
 pub(super) fn pool_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled("LARP_PC_STREAM_POOL_OPT"))
@@ -601,19 +736,23 @@ impl Reads {
             tracing::info!("files: mod or local proxy detected, grouping and unbuffered read retry skipped");
         }
         let tables = Tables::builtin().inspect_err(|why| tracing::error!("files: no packed texture can be read: {why:?}")).ok();
+        let opt = dstorage_opt();
+        let group_runs = enabled("LARP_PC_READ_BATCH");
         Reads {
             lanes: Mutex::new(Lanes {
                 before: ordered(std::env::var("LARP_DSTORAGE_BARRIER_PRIO").ok().as_deref()),
                 rebase: enabled("LARP_PC_READ_REBASE"),
-                ..Default::default()
+                ..Lanes::new(opt, group_runs)
             }),
             more: Condvar::new(),
             help: Condvar::new(),
             workers,
             helpers,
+            opt,
+            read_help: read_help_on(),
             group_reads: want_group && !modded,
             read_retry: want_retry && !modded,
-            group_runs: enabled("LARP_PC_READ_BATCH"),
+            group_runs,
             lazy_places: enabled("LARP_PC_READ_PLACES"),
             guard: enabled("LARP_PC_PREFETCH_GUARD"),
             unpin: shield::on(std::env::var("LARP_PC_READ_UNPIN").ok().as_deref(), false),
@@ -647,8 +786,8 @@ impl Reads {
         let n = reads.len();
         let wake_helpers = {
             let mut lanes = lock(&self.lanes);
-            lanes.add(lane, reads.into_iter());
-            self.helpers != 0 && lanes.waiting() >= self.help_from()
+            lanes.submit(lane, reads);
+            self.helpers != 0 && lanes.want_help(self.workers, self.read_help)
         };
         if n == 1 { self.more.notify_one() } else { self.more.notify_all() }
         if wake_helpers {
@@ -656,32 +795,78 @@ impl Reads {
         }
     }
 
-    fn help_from(&self) -> usize {
-        self.workers * 4
-    }
-
-    /// Helpers participate only while there is a backlog.
+    /// Helpers participate only while they are wanted ([`Lanes::want_help`]).
     fn work(&self, reader: usize) {
+        /// RAII guard so a panic while executing a read can never leak `active[lane]` or `busy`.
+        struct ActiveGuard<'a> {
+            lanes: &'a Mutex<Lanes>,
+            lane: Option<usize>,
+            regular_busy: bool,
+        }
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                if self.lane.is_some() || self.regular_busy {
+                    let mut lanes = lock(self.lanes);
+                    if let Some(lane) = self.lane.take() {
+                        lanes.over(lane);
+                    }
+                    if std::mem::take(&mut self.regular_busy) {
+                        lanes.busy = lanes.busy.saturating_sub(1);
+                    }
+                }
+            }
+        }
         let helper = reader >= self.workers;
         let mut room = Room { experiment_worker: self.helpers != 0, ..Room::default() };
         let mut together = Vec::new();
-        let mut done = None;
+        let mut active = ActiveGuard { lanes: &self.lanes, lane: None, regular_busy: false };
+        let mut raised = None;
         loop {
             let (next, group, behind, spare) = {
-                let mut lanes = lock(&self.lanes);
-                if let Some(lane) = done.take() {
+                // Carry a step only across an uncontended handoff. Never sleep
+                // or wait for a producer at elevated priority.
+                let mut lanes = if raised.is_some() {
+                    self.lanes.try_lock().unwrap_or_else(|_| {
+                        drop(raised.take());
+                        lock(&self.lanes)
+                    })
+                } else {
+                    lock(&self.lanes)
+                };
+                if let Some(lane) = active.lane.take() {
                     lanes.over(lane);
                 }
+                if std::mem::take(&mut active.regular_busy) {
+                    lanes.busy = lanes.busy.saturating_sub(1);
+                }
                 let next = loop {
-                    if (!helper || lanes.waiting() >= self.help_from())
+                    if (!helper || lanes.want_help(self.workers, self.read_help))
                         && let Some(next) = lanes.next()
                     {
                         break next;
                     }
+                    if raised.is_some() {
+                        // Demotion may deschedule us immediately. Release the lock
+                        // first, then recheck the predicate to avoid a lost wake.
+                        drop(lanes);
+                        drop(raised.take());
+                        lanes = lock(&self.lanes);
+                        continue;
+                    }
                     let wakes = if helper { &self.help } else { &self.more };
                     lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 };
-                let group = if self.group_reads && lanes.waiting() > self.workers + self.helpers {
+                active.lane = Some(next.lane);
+                if !helper {
+                    active.regular_busy = true;
+                    lanes.busy += 1;
+                    // (What came while one of us was free may have woken nobody else.)
+                    if self.helpers != 0 && self.read_help && lanes.busy == self.workers && lanes.want_help(self.workers, true) {
+                        self.help.notify_all();
+                    }
+                }
+                let group_threshold = if self.read_help { self.workers } else { self.workers + self.helpers };
+                let group = if self.group_reads && lanes.waiting() > group_threshold {
                     lanes.group(&next, |read| self.streamed(read).is_some_and(|key| self.warm.has(&key)))
                 } else {
                     Vec::new()
@@ -690,7 +875,6 @@ impl Reads {
                 let spare = lanes.spare();
                 (next, group, behind, spare)
             };
-            done = Some(next.lane);
             if spare {
                 self.more.notify_one();
             }
@@ -704,19 +888,25 @@ impl Reads {
             for one in std::iter::once(next).chain(group) {
                 let now = Instant::now();
                 let waited = now.saturating_duration_since(one.since);
+                let queued = now.saturating_duration_since(one.queued);
                 self.counts.started[one.lane].fetch_add(1, Relaxed);
-                self.counts.queue_us[one.lane].fetch_max(now.saturating_duration_since(one.queued).as_micros() as u64, Relaxed);
+                self.counts.queue_us[one.lane].fetch_max(queued.as_micros() as u64, Relaxed);
                 self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
                 self.counts.late.fetch_add(u64::from(waited >= LATE), Relaxed);
                 self.counts.helped.fetch_add(u64::from(helper), Relaxed);
                 let texture = matches!(one.landing, Landing::Texture(..));
                 let urgent = one.lane != SOMETIME;
                 let critical = one.left.asked.load(Relaxed) != 0 || shield::late(urgent, waited) || urgent && texture;
+                let carry = self.opt && one.lane == URGENT && !helper;
+                if !carry {
+                    drop(raised.take());
+                }
                 crate::engine::placement::behind(!(self.unpin && critical && reader < shield::READERS));
-                let raised = shield::raise(self.shield.lift(reader, urgent, texture, waited));
+                shield::adjust(&mut raised, self.shield.lift(reader, urgent, texture, waited));
                 let helper_rank = if helper { ReadRank::set(helper_unpack_rank(one.lane, waited)) } else { None };
                 super::quiet::next(urgent, texture);
-                if (!self.guard || !critical)
+                let delayed = carry && queued >= Duration::from_millis(1);
+                if (!self.guard || !(critical || delayed))
                     && let Some(read) = behind.take()
                 {
                     let began = Instant::now();
@@ -729,7 +919,9 @@ impl Reads {
                 });
                 self.finish(one, &mut room, packed);
                 drop(helper_rank);
-                drop(raised);
+                if !carry {
+                    drop(raised.take());
+                }
             }
         }
     }
@@ -1085,6 +1277,8 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
         frame_threads,
         scale,
         background = bg,
+        dstorage_opt = config.opt,
+        read_help = config.read_help,
         batch = config.group_runs,
         grouped = config.group_reads,
         retry = config.read_retry,
@@ -1249,7 +1443,7 @@ mod burst_tests {
             assert_eq!(lane(&mut lanes), Some(urgent));
         }
         lanes.over(URGENT);
-        assert_eq!((lane(&mut lanes), lanes.sometime), (None, 4));
+        assert_eq!((lane(&mut lanes), lanes.active[SOMETIME]), (None, 4));
         for _ in 0..3 {
             lanes.over(SOMETIME);
         }
@@ -1261,10 +1455,71 @@ mod burst_tests {
     }
 
     #[test]
+    fn lower_lanes_cannot_occupy_the_last_reader_or_delay_a_new_burst() {
+        let left = Arc::new(Left::default());
+        for group in [true, false] {
+            let mut lanes = Lanes { most: Some(2), ..Lanes::new(true, group) };
+            lanes.add(SOMETIME, (0..4).map(|i| piece(&left, i)));
+            lanes.add(SOON, (4..8).map(|i| piece(&left, i)));
+            lanes.pressed = Instant::now().checked_sub(Lanes::PRESSED);
+            assert_eq!(lanes.next().unwrap().lane, SOON);
+            assert_eq!(lanes.next().unwrap().lane, SOMETIME);
+            assert!(lanes.next().is_none() && !lanes.spare());
+            lanes.add(URGENT, std::iter::once(piece(&left, 8)));
+            assert_eq!(lanes.next().unwrap().number, 8);
+            lanes.over(URGENT);
+            lanes.over(SOON);
+            assert!(lanes.spare());
+            lanes.paid[URGENT] = 1 << 28;
+            lanes.add(URGENT, (9..11).map(|i| piece(&left, i)));
+            assert_eq!(lanes.next().unwrap().number, 9);
+            // The second free worker still pays down the other lanes' debt.
+            assert_eq!(lanes.next().unwrap().lane, SOON);
+            assert_eq!(lanes.next().unwrap().number, 10);
+            assert!(lanes.next().is_none());
+        }
+    }
+
+    #[test]
+    fn urgent_dispatch_keeps_the_original_buffer_and_counts_pieces() {
+        let mut lanes = Lanes::new(true, true);
+        let left = Arc::new(Left::default());
+        let mut batch: Vec<_> = (0..128).map(|i| piece(&left, i)).collect();
+        group_runs(&mut batch);
+        let original = batch.as_ptr();
+        lanes.submit(URGENT, batch);
+        let queue = &lanes.waiting[URGENT];
+        assert_eq!(queue.len(), 128);
+        assert!(std::ptr::eq(queue.head(0).unwrap().0, original));
+        assert!(queue.head(1).is_none());
+        let first = lanes.next().unwrap();
+        assert_eq!(lanes.waiting[URGENT].len(), 127);
+        for i in 1..128 {
+            let next = lanes.next().unwrap();
+            assert_eq!((next.queued, next.lane, next.number), (first.queued, URGENT, i));
+        }
+        assert!(lanes.next().is_none());
+    }
+
+    #[test]
+    fn want_help_wakes_helpers_when_workers_busy_and_urgent_waiting() {
+        let left = Arc::new(Left::default());
+        let mut lanes = Lanes::new(true, true);
+        lanes.busy = 4;
+        lanes.add(SOMETIME, std::iter::once(piece(&left, 1)));
+        assert!(!lanes.want_help(4, true), "background alone under threshold does not wake helpers");
+        lanes.add(URGENT, std::iter::once(piece(&left, 2)));
+        assert!(lanes.want_help(4, true), "busy workers + urgent read wakes helpers");
+        assert!(!lanes.want_help(4, false), "PROSECCO_READ_HELP=0 restores workers * 4 threshold");
+        lanes.busy = 3;
+        assert!(!lanes.want_help(4, true), "free worker takes urgent read itself");
+    }
+
+    #[test]
     fn batch_heads_preserve_barrier_order_and_fifo_relief() {
         let lefts: Vec<_> = (0..5).map(|_| Arc::new(Left::default())).collect();
         let mut reference = Lanes::default();
-        let mut grouped = Lanes::default();
+        let mut grouped = Lanes::new(true, true);
         let mut batch = Vec::new();
         for (i, which) in [0, 1, 2, 0, 3, 4, 2].into_iter().enumerate() {
             for n in 0..64 {
@@ -1274,7 +1529,7 @@ mod burst_tests {
         }
         reference.add(URGENT, batch.iter().map(|u| piece(&u.left, u.number)));
         group_runs(&mut batch);
-        grouped.add(URGENT, batch.into_iter());
+        grouped.submit(URGENT, batch);
         for i in [3, 1, 0, 4] {
             lefts[i].ask();
         }

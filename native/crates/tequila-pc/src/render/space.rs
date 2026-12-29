@@ -628,6 +628,7 @@ pub(crate) struct Space {
     /// Where the stretch of second addresses begins and ends (0: there is none).
     second_from: u64,
     second_end: u64,
+    opt: bool,
     frame: AtomicU64,
     arena: OnceLock<Arena>,
     pub(crate) counts: Counts,
@@ -847,6 +848,7 @@ impl Space {
         Ok(Space {
             second_from: second.as_ref().map_or(0, |s| s.from),
             second_end: second.as_ref().map_or(0, |s| s.from + u64::from(s.granules) * GRANULE),
+            opt: super::dlss_inputs::says("LARP_PC_SPACE_OPT"),
             device: device.clone(),
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
@@ -1080,7 +1082,10 @@ impl Space {
         if address >= SPAN {
             return None;
         }
-        if self.shown(address).is_none() && self.window_at(address).is_none() {
+        if self.opt && let Some(place) = self.place(address) {
+            return Some(place);
+        }
+        if self.opt || self.shown(address).is_none() && self.window_at(address).is_none() {
             let _one = self.lock();
             self.window(address / STEP).ok()?;
         }
@@ -1291,6 +1296,13 @@ impl Space {
         }
         if let Some(s) = self.shown(address) {
             return address + len <= s.to;
+        }
+        // Resolve a step once. Keep the per-tile alias checks across seams.
+        if self.opt && len <= STEP - address % STEP {
+            let Some(p) = self.part(address / STEP) else { return false };
+            let first = address % STEP / GRANULE;
+            let past = (address % STEP + len.max(1)).div_ceil(GRANULE);
+            return p.granules[first as usize..past as usize].iter().all(|a| a.load(Acquire) != 0);
         }
         Self::touched(address, len)
             .all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g)))
@@ -2112,21 +2124,25 @@ impl Space {
         let short = card::short();
         let spare = spare_heaps_for(dealt_heap_bytes(), short);
         let kept = if short { KEPT_SHORT } else { KEPT };
-        let (mut going, mut spared) = (Vec::new(), Vec::new());
+        let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
+        let (mut going, mut spared, mut empty) = (Vec::new(), Vec::new(), None);
         while let Some(&(since, n, at)) = b.empty.front()
             && (since + kept <= now || card::is_done_with(at))
         {
             b.empty.pop_front();
-            let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
             // (Used again since: if it ran empty again, that is written down behind this one.)
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= spare {
+            let count = empty.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
+            if *count <= spare {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
-            going.extend(self.nothing_leads_to(b, n));
+            if let Some(heap) = self.nothing_leads_to(b, n) {
+                *count -= 1;
+                going.push(heap);
+            }
         }
         b.empty.extend(spared);
         if !going.is_empty() {
@@ -2407,17 +2423,33 @@ impl Space {
         // (A call takes as many as there are of one window and one heap, and costs as much as for one.)
         let of = |r: &Run| (r.window, r.earlier, r.heap);
         runs.sort_by_key(of);
-        for some in runs.chunk_by(|a, b| of(a) == of(b)) {
-            let w = self.window_from(some[0].window, some[0].earlier)?;
-            if some.len() <= 8 {
-                let mut stack = [Row { to: 0, from: 0, tiles: 0 }; 8];
-                for (dst, r) in stack.iter_mut().zip(some.iter()) {
-                    *dst = Row { to: r.to, from: r.from, tiles: r.tiles };
+        let row = |r: &Run| Row { to: r.to, from: r.from, tiles: r.tiles };
+        let groups = || runs.chunk_by(|a, b| of(a) == of(b));
+        let several = of(&runs[0]) != of(&runs[runs.len() - 1]);
+        if self.opt && several {
+            // Resolve every window before enqueueing the first mapping so a failure never leaves a prefix queued.
+            self.mapper.map_groups(runs.len(), groups().map(|some| {
+                let w = self.window_from(some[0].window, some[0].earlier)?;
+                Ok((&w.resource, &b.heaps[some[0].heap as usize].there().heap, some.iter().map(row)))
+            }))?;
+        } else {
+            if several {
+                for some in groups() {
+                    self.window_from(some[0].window, some[0].earlier)?;
                 }
-                self.mapper.map(&w.resource, Some(&b.heaps[some[0].heap as usize].there().heap), &stack[..some.len()]);
-            } else {
-                let rows: Vec<Row> = some.iter().map(|r| Row { to: r.to, from: r.from, tiles: r.tiles }).collect();
-                self.mapper.map(&w.resource, Some(&b.heaps[some[0].heap as usize].there().heap), &rows);
+            }
+            for some in groups() {
+                let w = self.window_from(some[0].window, some[0].earlier)?;
+                if some.len() <= 8 {
+                    let mut stack = [Row { to: 0, from: 0, tiles: 0 }; 8];
+                    for (dst, r) in stack.iter_mut().zip(some.iter()) {
+                        *dst = row(r);
+                    }
+                    self.mapper.map(&w.resource, Some(&b.heaps[some[0].heap as usize].there().heap), &stack[..some.len()]);
+                } else {
+                    let rows: Vec<Row> = some.iter().map(row).collect();
+                    self.mapper.map(&w.resource, Some(&b.heaps[some[0].heap as usize].there().heap), &rows);
+                }
             }
         }
         for r in &runs {
@@ -2441,8 +2473,8 @@ impl Space {
     /// of the card. The rest it reads too (lists of things placed in the world, for one, some thousands a frame): that is ordinary memory for
     /// the processor and other memory for the card, which gets there what the engine is done with ([`Self::written_back`]).
     pub(crate) fn arena(&self, address: u64, len: u64, named: u64, read: u64) -> Result<usize, String> {
-        if address % GRANULE != 0 || !Self::holds(address, len) || address / STEP != (address + len - 1) / STEP {
-            return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule of one window"));
+        if address % GRANULE != 0 || !Self::holds(address, len) {
+            return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule"));
         }
         let tiles = len.div_ceil(GRANULE);
         let mut b = self.lock();
@@ -2477,7 +2509,7 @@ impl Space {
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
         for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: 0, tiles: count as u32 });
+            runs.extend(split_window_runs(address, tile, count, heap));
             for t in 0..count {
                 b.places.insert(from + tile + t, (heap, t as u32));
                 runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
@@ -2491,7 +2523,12 @@ impl Space {
         drop(b);
         let short = self.short(address, named).unwrap_or(0);
         let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, on_card, named, short, cached });
-        super::overlap::frames_data(self.va(address), len, named, read);
+        let first_len = (STEP - address % STEP).min(len);
+        if first_len < len {
+            super::overlap::frames_data_span(self.va(address), first_len, self.va(address + first_len), len - first_len, named, read);
+        } else {
+            super::overlap::frames_data(self.va(address), len, named, read);
+        }
         Ok(cpu)
     }
 
@@ -2535,7 +2572,7 @@ impl Space {
         }
         let b = self.arena.get()?;
         let offset = address.wrapping_sub(b.address);
-        if offset >= b.len || end.wrapping_sub(b.address) > b.len {
+        if offset >= b.len || end.wrapping_sub(b.address) > b.len || address / STEP != (end - 1) / STEP {
             return None;
         }
         let va = self.window_at(address)?.va + address % STEP;
@@ -2697,9 +2734,33 @@ impl Space {
         place(n)
     }
 
-    /// Memory of the card and ordinary memory behind it, in one piece for the processor. (Heaps made one after the other are mapped so unless
-    /// something else is mapped in between.) Else ordinary memory for all of it: slower for the card, and right.
+    /// Memory of the card and ordinary memory behind it, in one piece for the processor. Where the first lies the driver says. The card never sees the
+    /// other (it has a copy), so that needs no heap, and is asked for at the first one's end (`ordinary_at`, rollback `LARP_SPACE_ORDINARY_AT=0`).
+    /// If something lies there, both are heaps: made one after the other they are mapped in a row unless something else is mapped in between. Else
+    /// ordinary memory for all of it: slower for the card, and right. After Darner's 3a2ebe5c / ee2db096 (GPL-3.0-or-later).
     fn in_a_row(&self, card: u64, own: u64) -> Result<Vec<(u64, Heap)>, String> {
+        struct Others<'a> {
+            of: &'a AtomicU64,
+            off_card: &'a AtomicU64,
+            each: u64,
+            heaps: Vec<(Heap, Heap)>,
+        }
+        impl Drop for Others<'_> {
+            fn drop(&mut self) {
+                if self.heaps.is_empty() {
+                    return;
+                }
+                let off: u64 = self
+                    .heaps
+                    .iter()
+                    .map(|(a, b)| (if a.on_card { 0 } else { a.bytes }) + (if b.on_card { 0 } else { b.bytes }))
+                    .sum();
+                self.of.fetch_sub(self.each * self.heaps.len() as u64, Relaxed);
+                if off != 0 {
+                    self.off_card.fetch_sub(off, Relaxed);
+                }
+            }
+        }
         let ordinary = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
@@ -2710,25 +2771,34 @@ impl Space {
             return Ok(vec![(card, self.heap(card)?)]);
         }
         if card != 0 {
+            let try_ordinary = super::dlss_inputs::says("LARP_SPACE_ORDINARY_AT");
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
-            let mut others = Vec::new();
+            let mut others = Others { of: &self.counts.heaps, off_card: &self.counts.heaps_off_card, each: card + own, heaps: Vec::new() };
             let mut found = None;
-            while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
-                let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
+            while others.heaps.len() < 64 && (others.heaps.len() as u64 + 1) * (card + own) <= TRIED {
+                let a = self.heap(card)?;
+                if try_ordinary && a.on_card && ordinary_at(a.cpu + card as usize, own as usize) {
+                    // (It counts with the heaps and off-card RAM, as an ordinary L0 heap in its place does.)
+                    let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+                    self.counts.heaps_most.fetch_max(now, Relaxed);
+                    self.counts.heaps_off_card.fetch_add(own, Relaxed);
+                    found = Some(vec![(card, a)]);
+                    break;
+                }
+                let a_off_card = if a.on_card { 0 } else { a.bytes };
+                let b = self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE).inspect_err(|_| {
+                    self.counts.heaps.fetch_sub(card, Relaxed);
+                    if a_off_card != 0 {
+                        self.counts.heaps_off_card.fetch_sub(a_off_card, Relaxed);
+                    }
+                })?;
                 if b.cpu == a.cpu + card as usize {
                     found = Some(vec![(card, a), (own, b)]);
                     break;
                 }
-                others.push((a, b));
+                others.heaps.push((a, b));
             }
-            let off_card_others: u64 = others
-                .iter()
-                .map(|(a, b)| (if a.on_card { 0 } else { a.bytes }) + (if b.on_card { 0 } else { b.bytes }))
-                .sum();
-            self.counts.heaps.fetch_sub((card + own) * others.len() as u64, Relaxed);
-            if off_card_others != 0 {
-                self.counts.heaps_off_card.fetch_sub(off_card_others, Relaxed);
-            }
+            drop(others);
             if let Some(found) = found {
                 return Ok(found);
             }
@@ -3036,6 +3106,35 @@ impl Space {
             })
             + "; "
             + &self.mapper.line()
+    }
+}
+
+/// Splits a contiguous tile range starting at `address + tile * GRANULE` across `STEP` (2 GiB) window boundaries.
+fn split_window_runs(address: u64, tile: u64, mut count: u64, heap: u32) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut cur = address + tile * GRANULE;
+    let mut from = 0u64;
+    while count != 0 {
+        let to = cur % STEP / GRANULE;
+        let room = PER - to;
+        let take = count.min(room);
+        runs.push(Run { window: cur / STEP, earlier: 0, to: to as u32, heap, from: from as u32, tiles: take as u32 });
+        cur += take * GRANULE;
+        from += take;
+        count -= take;
+    }
+    runs
+}
+
+/// Ordinary memory of nought at this very address, for good. `false`: something lies there.
+fn ordinary_at(at: usize, bytes: usize) -> bool {
+    // SAFETY: new memory where there is none, or nothing happens. What came elsewhere (the address was rounded) goes back at once.
+    unsafe {
+        let got = VirtualAlloc(Some(at as *const _), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if !got.is_null() && got as usize != at {
+            let _ = VirtualFree(got, 0, MEM_RELEASE);
+        }
+        got as usize == at
     }
 }
 
@@ -4428,6 +4527,100 @@ mod tests {
             assert_eq!(space.counts.recycled_heaps.load(Relaxed), rec_before + 1, "ensure_tiles_for must recycle gone heap");
             assert_eq!(space.counts.at_once.load(Relaxed), at_once_before, "ensure_tiles_for must avoid at_once CreateHeap");
         }
+        space.mapper.settle();
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn split_window_runs_splits_at_step_boundary() {
+        let base = 0x20f0_0000_00u64; // inside window 0x41, near 0x2100_0000_00 (window 0x42)
+        let boundary = (base / STEP + 1) * STEP;
+        let start = boundary - 2 * GRANULE;
+
+        let single = split_window_runs(start, 0, 2, 7);
+        assert_eq!(single.len(), 1);
+        assert_eq!((single[0].window, single[0].to, single[0].from, single[0].tiles, single[0].heap), (start / STEP, (PER - 2) as u32, 0, 2, 7));
+
+        let split = split_window_runs(start, 0, 5, 9);
+        assert_eq!(split.len(), 2);
+        assert_eq!((split[0].window, split[0].to, split[0].from, split[0].tiles, split[0].heap), (start / STEP, (PER - 2) as u32, 0, 2, 9));
+        assert_eq!((split[1].window, split[1].to, split[1].from, split[1].tiles, split[1].heap), (boundary / STEP, 0, 2, 3, 9));
+
+        let shifted = split_window_runs(start, 2, 3, 11);
+        assert_eq!(shifted.len(), 1);
+        assert_eq!((shifted[0].window, shifted[0].to, shifted[0].from, shifted[0].tiles, shifted[0].heap), (boundary / STEP, 0, 0, 3, 11));
+    }
+
+    #[test]
+    fn ordinary_memory_comes_at_the_address_asked_or_not_at_all() {
+        const BYTES: usize = 1 << 20;
+        // SAFETY: a plain reservation, which goes again at once.
+        let at = unsafe { VirtualAlloc(None, BYTES, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        assert!(!ordinary_at(at, BYTES), "somebody has it");
+        // SAFETY: the reservation above, with nothing in it.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.expect("freed");
+        assert!(!ordinary_at(at + 4096, BYTES - 4096), "not on 64 KiB: Windows would round it");
+        if ordinary_at(at, BYTES) {
+            // SAFETY: memory that is this test's now.
+            unsafe {
+                assert_eq!(((at + BYTES - 8) as *const u64).read_volatile(), 0);
+                VirtualFree(at as *mut _, 0, MEM_RELEASE).expect("freed");
+            }
+        }
+    }
+
+    #[test]
+    fn space_opt_backed_place_of_any_and_map_groups_match_rollback_path() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut space = Space::new(&gpu.device).expect("the space");
+        let seam = 8 * STEP;
+        // Back tiles right across the step seam so both single-step and cross-seam ranges are tested,
+        // plus leave a hole two tiles before the seam.
+        space.hold(seam - 4 * GRANULE, GRANULE).unwrap();
+        space.hold(seam - 2 * GRANULE, 4 * GRANULE).unwrap();
+        let probes = [
+            (seam - 4 * GRANULE, 0),
+            (seam - 4 * GRANULE, 1),
+            (seam - 4 * GRANULE, GRANULE),
+            (seam - 4 * GRANULE, 2 * GRANULE),
+            (seam - 3 * GRANULE, GRANULE),
+            (seam - 2 * GRANULE, 2 * GRANULE),
+            (seam - 2 * GRANULE, 4 * GRANULE),
+            (seam - 1, 2),
+            (seam, 2 * GRANULE),
+            (seam + 2 * GRANULE, GRANULE),
+            (0, 1),
+            (SPAN - 1, 2),
+        ];
+        for (at, len) in probes {
+            space.opt = false;
+            let expected = space.backed(at, len);
+            space.opt = true;
+            assert_eq!(space.backed(at, len), expected, "backed({at:#x}, {len})");
+        }
+        // `place_of_any` matches on both existing and fresh windows.
+        for at in [seam - GRANULE + 16, seam + 32, 11 * STEP + 64] {
+            space.opt = true;
+            let (r1, o1) = space.place_of_any(at).unwrap();
+            let raw1 = (r1.as_raw(), o1);
+            space.opt = false;
+            let (r2, o2) = space.place_of_any(at).unwrap();
+            assert_eq!(raw1, (r2.as_raw(), o2));
+        }
+        // Multi-group mapping across two distinct windows via `map_groups` writes & reads cleanly.
+        let pat_a = [0x11u8, 0x22, 0x33, 0x44];
+        let pat_b = [0x55u8, 0x66, 0x77, 0x88];
+        space.opt = true;
+        // SAFETY: valid 4-byte slices.
+        unsafe {
+            space.write(seam - GRANULE, pat_a.as_ptr(), 4).unwrap();
+            space.write(seam, pat_b.as_ptr(), 4).unwrap();
+        }
+        let (w1, o1) = space.place(seam - GRANULE).unwrap();
+        let (w2, o2) = space.place(seam).unwrap();
+        assert_eq!(gpu.read_buffer(w1, o1, 4), pat_a);
+        assert_eq!(gpu.read_buffer(w2, o2, 4), pat_b);
         space.mapper.settle();
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

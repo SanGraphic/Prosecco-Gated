@@ -253,7 +253,23 @@ fn reflected_shadows() {
         assert!(status.success(), "opaque reflections {mode}");
     }
 }
+fn road_tiles() {
+    let source = "shaders/road_tiles.hlsl";
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-env-changed=DXC");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let dxc = std::env::var_os("DXC").unwrap_or_else(|| "dxc".into());
+    let status = std::process::Command::new(dxc)
+        .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"])
+        .arg(source)
+        .arg("-Fo")
+        .arg(out.join("road_tiles.dxil"))
+        .status()
+        .expect("DXC for projected decals");
+    assert!(status.success(), "projected decal classifier");
+}
 fn main() {
+    road_tiles();
     build_air::compile();
     reflected_shadows();
     println!("cargo:rerun-if-changed=build.rs");

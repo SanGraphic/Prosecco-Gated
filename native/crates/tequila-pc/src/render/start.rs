@@ -53,6 +53,48 @@ const WAIT: Duration = Duration::from_secs(60);
 /// A turn of the pipelines ([`Pipelines::turn`]).
 const TURN: Duration = Duration::from_secs(1);
 
+/// So often in a run the threads of a game that stands still are told of: each time is some hundred stacks.
+const STACKS: u32 = 3;
+
+/// What is told of a game that stands still, behind the first line about it. Nobody can say what it waits for but its threads, and the engine's own
+/// end ten seconds later shows only the one that looked at the clock.
+struct Standing {
+    /// How many times its threads are still told of. `LARP_STALL_STACKS=0`: never.
+    stacks: u32,
+}
+
+impl Standing {
+    fn asked(value: Option<&str>) -> Standing {
+        let off = value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        Standing { stacks: if off { 0 } else { STACKS } }
+    }
+
+    /// Whether they are told of now. (A frame that waits for pipelines is no riddle.)
+    fn stacks(&mut self, pipelines: u64) -> bool {
+        let now = pipelines == 0 && self.stacks > 0;
+        self.stacks -= u32::from(now);
+        now
+    }
+}
+
+/// The threads first and the driver last: asked about a card that hangs, it may never answer.
+fn tell_standing(stacks: bool, threads: impl FnOnce(), card: impl FnOnce() -> String, mut say: impl FnMut(&str)) {
+    if stacks {
+        say("the game stands still, and this is where its threads are (LARP_STALL_STACKS=0: not told):");
+        threads();
+    }
+    say(&format!("while the game stands still {}", card()));
+}
+
+/// How much of the pool of what is streamed is in use, and how large it is: the engine's own figures (`system/streamed.rs`, `place`), read without the
+/// pool's lock, which a thread that stands still may have.
+fn streamed(base: usize) -> [u64; 2] {
+    const USED: usize = 0x98D_26D8;
+    const BUDGET: usize = 0x9C3_E060;
+    // SAFETY: eight bytes each at addresses of eight's multiple, in the image of this build, which stays; the engine reads and writes them as words too.
+    [USED, BUDGET].map(|rva| unsafe { AtomicU64::from_ptr((base + rva) as *mut u64) }.load(Ordering::Relaxed))
+}
+
 /// Where this renderer finds its things.
 #[derive(Clone)]
 pub struct Places {
@@ -76,13 +118,17 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 
 /// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder, or if somebody else is at its files, the renderer
 /// does without: all is compiled at its first use.
-pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
+pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>, windows_cache: bool) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
     let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
     let compiled = compiled.and_then(|all| sampler_places::hold(device, queue, folder).map(|()| all)).map_err(say).ok();
     if compiled.is_some() {
-        let off = driver::without_its_own(device);
+        let off = if windows_cache {
+            driver::without_its_own(device)
+        } else {
+            "stays on (no healthy Windows cache)"
+        };
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
     }
     match Drawn::open(folder) {
@@ -103,10 +149,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     let began = Instant::now();
-    let came = prepare::before_play(&device, places);
+    let (came, windows_cache) = prepare::before_play(&device, places);
     let prepared = came == prepare::Came::Whole;
     let checked = Instant::now();
-    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
+    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref(), windows_cache);
     let opened = Instant::now();
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
     let mapped = Instant::now();
@@ -210,6 +256,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let mut tell = std::env::var("LARP_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
         let turns = move || {
             let (mut driver_last, mut driver_threads) = (None, Default::default());
+            let mut standing = Standing::asked(std::env::var("LARP_STALL_STACKS").ok().as_deref());
             let (mut stall, mut paging) = (slow::Stall::asked(Instant::now()), slow::Paging::new(Instant::now()));
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
@@ -221,12 +268,24 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                     tracing::warn!(why, "PC renderer: the driver goes on learning");
                     tell = None;
                 }
+                // (Asked only of a frame that stands still. Nothing here may wait: not for the driver, and for no lock of the pool's.)
+                let mut stands = None;
                 let more = || {
-                    let [used, room] = card::memory_used().unwrap_or_default().map(|bytes| bytes >> 20);
-                    format!("{} pipelines are waited for, the card has {used} of {room} MiB", r.programs.waiting())
+                    let waiting = r.programs.waiting();
+                    stands = Some(waiting);
+                    let [used, room] = streamed(base).map(|bytes| bytes >> 20);
+                    format!("{waiting} pipelines are waited for, the card has held somebody up for {:.0} s, {used} of {room} MiB of streamed memory are in use", slow::card_holds().as_secs_f64())
                 };
                 if let Some(line) = stall.look(super::frames::now(), Instant::now(), more) {
                     tracing::warn!("PC renderer: {line}");
+                }
+                if let Some(waiting) = stands {
+                    let stacks = standing.stacks(waiting);
+                    // (On a thread of its own: this one still has its turns to do if the driver does not answer.)
+                    let tell = move || tell_standing(stacks, larp_loader::dump_stacks, card::standing, |line| tracing::warn!("PC renderer: {line}"));
+                    if let Err(e) = std::thread::Builder::new().name("pc-stall".into()).spawn(tell) {
+                        tracing::warn!("PC renderer: no thread to look at the others: {e}");
+                    }
                 }
                 if paging.room(super::frames::now(), slow::card_holds()) {
                     super::files_card::empties();
@@ -318,6 +377,42 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_driver_is_asked_last_about_a_game_that_stands_still() {
+        let told = std::cell::RefCell::new(Vec::new());
+        let tell = |stacks| {
+            told.take();
+            let threads = || told.borrow_mut().push("threads".to_owned());
+            let card = || {
+                told.borrow_mut().push("driver".to_owned());
+                "it hangs".to_owned()
+            };
+            tell_standing(stacks, threads, card, |line| told.borrow_mut().push(line.to_owned()));
+            told.take()
+        };
+        let all = tell(true);
+        assert_eq!(all.len(), 4);
+        assert!(all[0].contains("where its threads are") && all[1..3] == ["threads", "driver"] && all[3].ends_with("it hangs"), "{all:?}");
+        assert_eq!(tell(false), ["driver", "while the game stands still it hangs"]);
+    }
+
+    #[test]
+    fn threads_are_told_of_a_few_times_and_not_while_pipelines_are_made() {
+        let mut standing = Standing::asked(None);
+        assert!(!standing.stacks(3));
+        assert_eq!((0..5).filter(|_| standing.stacks(0)).count(), STACKS as usize);
+        assert!(["0", " off ", "False", "no"].iter().all(|v| !Standing::asked(Some(v)).stacks(0)));
+        assert!(Standing::asked(Some("1")).stacks(0));
+    }
+
+    #[test]
+    fn the_pools_figures_are_read_where_the_engine_has_them() {
+        let source = include_str!("../system/streamed.rs");
+        for place in ["USED: usize = 0x98D_26D8;", "BUDGET: usize = 0x9C3_E060;"] {
+            assert!(source.contains(&format!("pub const {place}")), "{place}");
+        }
+    }
 
     #[test]
     fn the_engine_is_told_that_it_gets_on_only_while_pipelines_are_made() {

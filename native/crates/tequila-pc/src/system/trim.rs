@@ -126,6 +126,21 @@ fn runs(flags: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
     runs
 }
 
+/// How many of these bytes are in the PC's memory for this process.
+pub(super) fn there(at: usize, bytes: usize) -> u64 {
+    let (mut n, end) = (0, (at + bytes).div_ceil(PAGE));
+    for first in (at / PAGE..end).step_by(4096) {
+        let ask = |page: usize| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: (page * PAGE) as *mut _, ..Default::default() };
+        let mut said: Vec<_> = (first..end.min(first + 4096)).map(ask).collect();
+        // SAFETY: a question about this process, with room for the answers; it does not touch the pages.
+        if unsafe { K32QueryWorkingSetEx(HANDLE(GetCurrentProcess()), said.as_mut_ptr().cast(), size_of_val(&said[..]) as u32) }.as_bool() {
+            // SAFETY: a number throughout.
+            n += said.iter().filter(|page| unsafe { page.VirtualAttributes.Flags } & 1 == 1).count();
+        }
+    }
+    (n * PAGE) as u64
+}
+
 /// Takes the pages of these bytes out of the working set. How many bytes were there.
 fn take(at: usize, bytes: usize) -> u64 {
     let mut taken = 0;

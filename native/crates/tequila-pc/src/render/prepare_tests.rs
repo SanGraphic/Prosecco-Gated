@@ -10,6 +10,17 @@ use crate::render::testgpu::Gpu;
 const OTHER: &str = "TEQUILA_TEST_COMPILES";
 
 #[test]
+fn a_preparation_goes_by_our_own_programs_and_lists() {
+    let of = goes_by(b"a card", "0123:7");
+    let has = |part: &[u8]| part.is_empty() || of.windows(part.len()).any(|w| w == part);
+    assert!(of.starts_with(b"a card") && has(OFTEN) && has(b"0123:7"));
+    assert!(has(&super::super::pack::ours().to_le_bytes()), "a version with other programs of its own prepares again");
+    assert!(has(&super::super::renewed::named().to_le_bytes()), "and one with newer programs, or another choice of them");
+    assert!(has(super::super::pack::road_stamp()), "road tiles variant changes the preparation stamp");
+    assert_eq!(has(b"static aniso 16"), super::super::samplers::programs_finer(), "other samplers in programs are other pipelines");
+}
+
+#[test]
 fn as_many_compile_as_there_is_memory_for() {
     const GIB: u64 = 1 << 30;
     assert_eq!([None, Some(40 * GIB), Some(6 * GIB), Some(GIB)].map(|left| as_many_as(24, left)), [22, 22, 16, 4]);
@@ -54,7 +65,9 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     ready(b"a card").no_longer();
     assert!(!ready(b"a card").is());
     // Where Windows keeps its half there is nothing any more.
-    ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7 })).unwrap();
+    let place = Place { name: "0".into(), made: 5, bytes: 7 };
+    ready(b"a card").say(Some(&place)).unwrap();
+    assert_eq!(ready(b"a card").said(), Some((64 + 48, place)), "the marks of what Windows lost go by the same place");
     assert!(!ready(b"a card").is());
     // Cut short, or something else.
     let name = ready(b"a card").file.file_name().unwrap().to_string_lossy().into_owned();
@@ -63,6 +76,18 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
         assert!(!ready(b"a card").is(), "{bytes} bytes");
     }
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn windows_cache_ratio_keeps_driver_cache_when_truncated() {
+    const MIB: u64 = 1 << 20;
+    assert!(windows_cache_healthy(0, 0));
+    assert!(windows_cache_healthy(10 * MIB, 511 * MIB));
+    assert!(!windows_cache_healthy(298 * MIB, 3715 * MIB));
+    assert!(windows_cache_healthy(1500 * MIB, 3715 * MIB));
+    let code = 4000 * MIB;
+    assert!(windows_cache_healthy(code / 4, code));
+    assert!(!windows_cache_healthy(code / 4 - 1, code));
 }
 
 #[test]
@@ -321,7 +346,7 @@ fn another_process_compiles_what_is_missing() {
         let compiled = open(&kept).unwrap();
         let persisted = compiled.writer_check();
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(compiled)).unwrap();
-        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept)));
+        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept), false));
         let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed(), persisted);
         gone(if ended.is_ok() { 0 } else { 5 });
     }
@@ -478,12 +503,53 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
         all.sort();
         all
     };
-    for name in ["pipelines.bin", "pipelines.list", "ready-1.bin", "finished-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
+    for name in ["pipelines.bin", "pipelines.list", "ready-1.bin", "repaired-1.bin", "stale-1.bin", "finished-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
         std::fs::write(at.join(name), "x").unwrap();
     }
-    assert_eq!(gone_from(&at, false).unwrap(), 1);
-    assert_eq!(there().len(), 7);
-    assert_eq!(gone_from(&at, true).unwrap(), 3);
+    assert_eq!(gone_from(&at, false).unwrap(), 2);
+    assert!(at.join("stale-1.bin").exists() && at.join("finished-2.bin").exists());
+    assert_eq!(gone_from(&at, true).unwrap(), 4);
     assert_eq!(there(), ["created.bin", "drawn.bin", "places.bin", "ready-notes.txt"]);
     std::fs::remove_dir_all(&at).unwrap();
+}
+
+/// Everything is made, and the process that made it hangs at its end: the game begins all the same, and that everything is there is known. (It needs no
+/// card.)
+#[test]
+fn the_game_does_not_wait_for_a_process_that_is_through_and_stays() {
+    const HANGS: &str = "TEQUILA_TEST_HANGS";
+    if std::env::var_os(HANGS).is_some() {
+        let game = ByGame::handed().unwrap();
+        game.goes_on(Far { looked: 10, ..Far::default() });
+        game.sheet.whole.store(1, Release);
+        std::thread::sleep(Duration::from_secs(120));
+        gone(0);
+    }
+    let mut other = Command::new(std::env::current_exe().unwrap());
+    other.args(["--exact", "render::prepare::tests::the_game_does_not_wait_for_a_process_that_is_through_and_stays", "--test-threads=1"]);
+    other.env(HANGS, "1").stdout(std::process::Stdio::null());
+    let (began, mut last) = (Instant::now(), Far::default());
+    let came = by_another(other, &mut |far| (last = far, true).1).map(|(whole, _)| whole);
+    assert_eq!((came, last.looked), (Ok(true), 10));
+    let took = began.elapsed();
+    assert!(took >= LEAVES && took < LEAVES + Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn a_driver_that_does_not_come_back_is_noticed() {
+    use std::os::windows::process::ExitStatusExt;
+    let began = Instant::now();
+    let mut still = Still::new(began);
+    let mut at = |s: u64, made| still.look(made, began + Duration::from_secs(s)).as_secs();
+    assert_eq!([at(1, 0), at(2, 0), at(3, 1), at(4, 1), at(5, 1)], [1, 2, 0, 1, 2]);
+    // The PC slept for an hour: that says nothing of the driver.
+    assert_eq!((at(3605, 1), at(3606, 2)), (3, 0));
+    // Whoever started that process goes on as after a crash.
+    assert!(crashed(ExitStatus::from_raw(STOOD_STILL)));
+}
+
+#[test]
+fn the_other_process_has_a_log_of_its_own() {
+    assert_eq!(own_log(Path::new(r"C:\logs\tequila-native.log")), Some(PathBuf::from(r"C:\logs\tequila-native-prepare.log")));
+    assert_eq!(own_log(Path::new("")), None);
 }

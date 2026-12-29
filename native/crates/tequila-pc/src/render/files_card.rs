@@ -211,11 +211,17 @@ const CHUNKS_KEPT: usize = 2;
 const AT_ONCE: u64 = 64 << 20;
 const AT_ONCE_FAST: u64 = 128 << 20;
 const AT_ONCE_OVER: u64 = 24 << 20;
-/// Pipelined copy-list limits (`LARP_COPY_PIPELINE=0` disables): up to 3 in-flight 16 MiB / 96-job batches
-/// so urgent texture waiters promote immediately instead of stalling behind one giant 64–128 MiB list.
+/// Pipelined copy-list limits (`LARP_COPY_PIPELINE=0` disables): up to 3 in-flight 16 MiB / 64-job batches
+/// (`96` when `LARP_PC_STUTTER_GUARD=0`) so urgent texture waiters promote immediately instead of stalling behind one giant list.
 const PIPELINE_BYTES: u64 = 16 << 20;
 const PIPELINE_JOBS: usize = 96;
+const PIPELINE_JOBS_GUARDED: usize = 64;
 const PIPELINE_FLIGHTS: usize = 3;
+
+fn pipeline_jobs() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| if super::dlss_inputs::says("LARP_PC_STUTTER_GUARD") { PIPELINE_JOBS_GUARDED } else { PIPELINE_JOBS })
+}
 
 pub(super) fn copy_pipeline_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1430,7 +1436,7 @@ impl Card {
         let (mut bytes, mut count, mut before, mut gains) = (0, 0usize, 0, false);
         let mut goes = Vec::with_capacity(jobs.len());
         for j in &*jobs {
-            if bytes >= cap || (self.pipeline && count >= PIPELINE_JOBS) {
+            if bytes >= cap || (self.pipeline && count >= pipeline_jobs()) {
                 break;
             }
             let hit = j.cache_hit();
@@ -1473,6 +1479,16 @@ impl Card {
         jobs.rotate_right(left);
         self.counts.ahead.fetch_add(1, Relaxed);
         list
+    }
+
+    #[cfg(test)]
+    pub(super) fn invalidate_queued(&self, handle: u64) {
+        let jobs = lock(&self.jobs);
+        for job in jobs.first.iter().chain(&jobs.rest) {
+            if job.handle == handle {
+                job.into.invalidate();
+            }
+        }
     }
 
     /// Jobs for one list, those `pace` lets go.
@@ -1917,7 +1933,7 @@ impl Pace {
             // An oversized atomic upload travels alone. Stop at the first
             // job that would overflow so its dependants cannot pass it.
             full |= if pipeline {
-                count == PIPELINE_JOBS || count > 0 && (list >= PIPELINE_BYTES || list + bytes > PIPELINE_BYTES)
+                count == pipeline_jobs() || count > 0 && (list >= PIPELINE_BYTES || list + bytes > PIPELINE_BYTES)
             } else {
                 list >= at_once
             };
@@ -2047,8 +2063,8 @@ impl Worker {
                     jobs.into_iter().for_each(|j| done(Done::Rejected(j)));
                 }
             }
-            if card.options.stream && self.flights.len() >= 2 {
-                // Non-blocking check to recycle completed upload chunks/allocators/graves during heavy bursts.
+            if card.options.stream && !self.flights.is_empty() {
+                // Non-blocking check to recycle completed upload chunks/allocators/graves and publish finished views immediately between flights.
                 // SAFETY: plain fence query.
                 let reached = unsafe { card.fence.GetCompletedValue() };
                 if reached != u64::MAX {
@@ -2368,7 +2384,7 @@ mod tests {
         let mut pace = Pace::default();
         let jobs = (0..100).map(|handle| (handle, false, 0));
         let picks = pace.test_picks(jobs, true, false);
-        assert_eq!(picks.iter().filter(|&&go| go).count(), PIPELINE_JOBS);
+        assert_eq!(picks.iter().filter(|&&go| go).count(), pipeline_jobs());
 
         let jobs = [(1, false, 12 << 20), (2, false, 8 << 20), (3, false, 0)];
         assert_eq!(pace.test_picks(jobs.into_iter(), true, false), [true, false, false]);

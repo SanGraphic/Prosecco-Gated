@@ -16,9 +16,6 @@ use windows::core::Interface;
 
 use super::recorder::Open;
 
-/// So many names are told of a list that stopped, from the last one before the commands the card was at.
-const NAMES: usize = 40;
-
 /// The names of the markers of each list, by the list's address, from when it was recorded last.
 static LISTS: Mutex<BTreeMap<usize, Vec<String>>> = Mutex::new(BTreeMap::new());
 
@@ -221,41 +218,97 @@ fn faults_are_relative_to_the_heap_in_the_same_address_range() {
     assert!(beside(0, &heaps).is_none() && beside(base + (1 << 32), &heaps).is_none());
 }
 
-/// The work between the barriers around command `done`, which may all have been under way: nothing there waits for another.
+/// The breadcrumb counter gives the length of the completed prefix. The history
+/// after that prefix gives command order, without identifying what caused removal.
 fn at(history: &[D3D12_AUTO_BREADCRUMB_OP], names: &[String], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER;
-    let marker = |op: &&D3D12_AUTO_BREADCRUMB_OP| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..].iter().position(barrier).map_or(history.len(), |b| (done + b).max(done + 1));
-    // The marker in front of the first of them stands for it, wherever it is.
-    let first = history[..from].iter().filter(marker).count().saturating_sub(1);
-    let here = history[..=done].iter().filter(marker).count().saturating_sub(1);
-    let last = history[..to].iter().filter(marker).count();
-    let mut text = format!("commands {from} to {to} between barriers, it was at op {} of \"{}\"; there:", history[done].0, names.get(here).map_or("?", |n| n));
-    for (i, name) in names.iter().enumerate().take(last).skip(first.max(here.saturating_sub(NAMES / 2))).take(NAMES) {
-        let _ = write!(text, " [{i}{} {name}]", if i == here { " HERE" } else { "" });
+    let Some(&op) = history.get(done) else {
+        return "no first unconfirmed command in history".into();
+    };
+    let mut text = format!("first unconfirmed command [{done}] {}", opcode(op));
+    let prior = &history[..done];
+    let mut markers = prior.iter().enumerate().filter(|&(_, &op)| op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER);
+    if let Some((index, _)) = markers.next_back() {
+        let ordinal = markers.count();
+        let _ = write!(text, "; prior marker [{index}]");
+        if let Some(name) = names.get(ordinal) {
+            let _ = write!(text, " {name:?}");
+        }
+        text.push_str(" (context)");
+    } else {
+        text.push_str("; prior marker: none");
+    }
+    let group_start = prior
+        .iter()
+        .rposition(|&op| matches!(op, D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER | D3D12_AUTO_BREADCRUMB_OP_BARRIER))
+        .map_or(0, |index| index + 1);
+    if group_start < done {
+        let _ = write!(text, "; preceding group [{group_start}, {done})");
+    } else {
+        text.push_str("; preceding group: empty");
+    }
+    if let Some(&op) = prior.last() {
+        let _ = write!(text, "; last completed command [{}] {}", done - 1, opcode(op));
+    } else {
+        text.push_str("; last completed command: none");
+    }
+    if let Some(&op) = history.get(done + 1) {
+        let _ = write!(text, "; next command [{}] {}", done + 1, opcode(op));
+    }
+    // Keep other producers from this batch in the local diagnostic. The
+    // closest marker is already printed above and is only context.
+    let first = prior[..group_start].iter().filter(|&&op| op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+    let end = prior.iter().filter(|&&op| op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count().saturating_sub(1);
+    for (i, name) in names.iter().enumerate().take(end).skip(first.max(end.saturating_sub(9))) {
+        let _ = write!(text, "; earlier marker #{i} {name:?}");
     }
     text
+}
+
+fn opcode(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
+    let name = match op {
+        D3D12_AUTO_BREADCRUMB_OP_BARRIER => "enhanced BARRIER",
+        D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER => "RESOURCEBARRIER",
+        D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE => "BUILDRAYTRACINGACCELERATIONSTRUCTURE",
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER => "SETMARKER",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH => "DISPATCH",
+        _ => return format!("op {}", op.0),
+    };
+    format!("op {} ({name})", op.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const M: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    const D: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+    const B: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+    const R: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE;
+
     #[test]
-    fn the_name_of_the_command_the_card_was_at_is_found() {
-        const M: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
-        const D: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
-        const B: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
-        let names: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
-        let history = [M, D, B, M, D, M, D, D, B, M, D];
-        // At the second dispatch of "c", which "b" may still run beside; the markers' own places count as what they stand for.
-        for done in [6, 7] {
-            let says = at(&history, &names, done);
-            assert!(says.contains("commands 3 to 8") && says.contains("of \"c\"") && says.contains("[1 b] [2 HERE c]") && !says.contains(" d]"), "{says}");
-        }
-        assert!(at(&history, &names, 10).contains("[3 HERE d]"));
-        // A barrier between a marker and its command: the name is still told.
-        assert!(at(&[M, B, D, D], &names, 2).contains("[0 HERE a]"));
+    fn enhanced_barrier_and_prior_build_are_distinct() {
+        let names = ["earlier".into(), "build X".into(), "later".into()];
+        let says = at(&[M, D, B, M, R, B, M, D], &names, 5);
+        assert_eq!(
+            says,
+            "first unconfirmed command [5] op 45 (enhanced BARRIER); prior marker [3] \"build X\" (context); preceding group [3, 5); last completed command [4] op 31 (BUILDRAYTRACINGACCELERATIONSTRUCTURE); next command [6] op 0 (SETMARKER)"
+        );
+        assert!(at(&[M, R], &names, 1).starts_with("first unconfirmed command [1] op 31 (BUILDRAYTRACINGACCELERATIONSTRUCTURE)"));
+        let same_batch = at(&[M, R, M, R, B, M], &names, 4);
+        assert!(same_batch.contains("earlier marker #0 \"earlier\"") && !same_batch.contains("later"));
+    }
+
+    #[test]
+    fn breadcrumb_edges_do_not_invent_context() {
+        let names = ["marker".into()];
+        assert_eq!(at(&[], &names, 0), "no first unconfirmed command in history");
+        assert_eq!(at(&[B], &names, 1), "no first unconfirmed command in history");
+        assert_eq!(
+            at(&[B], &names, 0),
+            "first unconfirmed command [0] op 45 (enhanced BARRIER); prior marker: none; preceding group: empty; last completed command: none"
+        );
+        let says = at(&[M, D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, M], &[], 2);
+        assert!(says.contains("prior marker [0] (context); preceding group: empty"), "{says}");
+        assert!(says.contains("last completed command [1]"), "{says}");
     }
 }

@@ -104,13 +104,13 @@ const POOL_SMALL_MAX: u64 = 256 << 10;
 const POOL_MED_MAX: u64 = 16 << 20;
 const POOL_STEPS: [u64; 6] = [POOL_SMALL_STEP, POOL_STEP, POOL_STEP, POOL_SMALL_STEP, POOL_STEP, POOL_STEP];
 const POOL_HEAP_BYTES: [u64; 6] = [4 << 20, 4 << 20, 32 << 20, 4 << 20, 4 << 20, 32 << 20];
-/// Cold RT/DS residency demotion thresholds (Wave D2.6.3 / D2.7.0 / D2.7.4): standalone committed RT/DS textures
-/// >= 1 MiB untouched for >= 600 frames (20 s in `room..phys`) or >= 300 frames (10 s when `used > physical_vram`)
-/// demote `HIGH -> MINIMUM` strictly when over DXGI budget (`over_budget_bytes() > 0`) and atomically promote back
-/// to `HIGH` on first reuse (`Textures::touch`). Hysteresis (`COLD_RTDS_MAX_REPROMOTES = 2`) makes periodically-touched
-/// RTs permanently immune after 2 round-trips, preventing demote/promote ping-pong.
+/// Cold RT/DS residency demotion thresholds (Wave D2.6.3 / D2.7.0 / D2.7.4 / D2.8a): standalone committed RT/DS
+/// textures >= 1 MiB untouched for >= 600 frames (20 s) demote `HIGH -> MINIMUM` strictly when over DXGI budget
+/// (`over_budget_bytes() > 0`) and atomically promote back to `HIGH` on first reuse (`Textures::touch`).
+/// Wave D2.8a reverts `COLD_RTDS_FRAMES_OVER_PHYS` from `300` back to `600` (D2.7.4 68.5k-frame marathon proved
+/// `300 f` bumped repromotes `75% -> 82.9%` and shrunk cold RT/DS savings from `211 MiB -> 127 MiB`).
 const COLD_RTDS_FRAMES: u64 = 600;
-const COLD_RTDS_FRAMES_OVER_PHYS: u64 = 300;
+const COLD_RTDS_FRAMES_OVER_PHYS: u64 = 600;
 const COLD_RTDS_MIN_BYTES: u64 = 1 << 20;
 const COLD_RTDS_SWEEP_PERIOD: u64 = 60;
 const COLD_RTDS_MAX_REPROMOTES: u8 = 2;
@@ -2951,24 +2951,24 @@ mod tests {
     fn wave_d274_over_phys_cold_rtds_async_pool_drop_and_retained_watch() {
         assert_eq!(cold_rtds_idle_frames(0), COLD_RTDS_FRAMES);
         assert_eq!(cold_rtds_idle_frames(1 << 20), COLD_RTDS_FRAMES_OVER_PHYS);
-        assert_eq!(COLD_RTDS_FRAMES_OVER_PHYS, 300);
+        assert_eq!(COLD_RTDS_FRAMES_OVER_PHYS, 600);
 
         let Some(gpu) = Gpu::get() else { return };
         let all = Textures::with_async_drop(&gpu.device, true).unwrap();
-        // 1. Standalone 2 MiB RT target demotes after 300 idle frames when over physical, promotes on touch,
-        // and becomes permanently immune after 2 repromotes.
+        // 1. Standalone 2 MiB RT target demotes after 600 idle frames when over physical, promotes on touch,
+        // and becomes permanently immune after 2 repromotes (Wave D2.8a: reverted 300 -> 600 to prevent repromote churn).
         let rt_desc = words(3, 1024, 512, 1, 1, 28, 1, TARGET);
         let rt = all.of(0x9001, &rt_desc).expect("2 MiB RT");
         assert!(rt._placed.is_none() && rt.bytes >= COLD_RTDS_MIN_BYTES);
-        let now = 310u64;
-        assert_eq!(all.demote_cold_rtds(now, cold_rtds_idle_frames(0)), 0, "must not demote at 310 f below physical");
-        assert_eq!(all.demote_cold_rtds(now, cold_rtds_idle_frames(16 << 20)), 1, "must demote at 310 f over physical");
+        assert_eq!(all.demote_cold_rtds(310, cold_rtds_idle_frames(16 << 20)), 0, "must not demote prematurely at 310 f");
+        let now = 610u64;
+        assert_eq!(all.demote_cold_rtds(now, cold_rtds_idle_frames(16 << 20)), 1, "must demote at 610 f over physical");
         all.touch(&rt);
         assert_eq!(rt.repromote_count.load(Relaxed), 1);
-        assert_eq!(all.demote_cold_rtds(now + 400, cold_rtds_idle_frames(16 << 20)), 1);
+        assert_eq!(all.demote_cold_rtds(now + 700, cold_rtds_idle_frames(16 << 20)), 1);
         all.touch(&rt);
         assert_eq!(rt.repromote_count.load(Relaxed), 2);
-        assert_eq!(all.demote_cold_rtds(now + 800, cold_rtds_idle_frames(16 << 20)), 0, "2x repromote immunity must hold");
+        assert_eq!(all.demote_cold_rtds(now + 1400, cold_rtds_idle_frames(16 << 20)), 0, "2x repromote immunity must hold");
         drop(rt);
 
         // 2. Clean retirement (no external holder) leaves `retained_retired_epoch() == 0`.

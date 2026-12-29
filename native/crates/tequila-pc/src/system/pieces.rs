@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device13, ID3D12Heap, ID3D12Pageable};
 use windows::core::Interface;
+use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
 
 use super::memory::{PAGE, commit, range};
 use crate::d3d::err;
@@ -74,7 +75,31 @@ pub(crate) fn committed(mut from: usize, len: usize) -> bool {
 /// New memory in one piece, whole pages of 64 KiB. Its addresses begin on `align` (0: on such a page).
 pub(crate) fn new(bytes: usize, align: usize) -> Option<usize> {
     let bytes = bytes.next_multiple_of(PAGE);
-    range(bytes, align, false).filter(|&at| fill(at, bytes))
+    range(bytes, align, false).filter(|&at| {
+        let filled = fill(at, bytes);
+        if filled && bytes >= LARGE {
+            unused(at, bytes);
+        }
+        filled
+    })
+}
+
+/// From this size on a piece is a whole heap of the engine's, and much of it may stay unused.
+const LARGE: usize = 64 << 20;
+
+/// Opening a piece touched every page of it, and from then on each takes room in the PC's memory, whether anybody uses it or not. Nobody has the piece yet
+/// and there are only noughts in it: they go, and Windows brings new ones where the engine writes or the card is shown the piece. (A page Windows does
+/// not let go of keeps the noughts it has.) `PROSECCO_RAM_UNUSED_HEAPS=0`: they stay.
+fn unused(at: usize, bytes: usize) {
+    if std::env::var("PROSECCO_RAM_UNUSED_HEAPS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+        return;
+    }
+    let (before, began) = (super::trim::there(at, bytes), Instant::now());
+    // SAFETY: whole pages of ours with memory behind them that nobody else knows of yet, and what is in them does not count.
+    let said = unsafe { DiscardVirtualMemory(at as *mut c_void, bytes) };
+    let took = began.elapsed();
+    let after = super::trim::there(at, bytes);
+    tracing::info!("memory: RAM_HEAP a new heap of {} MiB took {} MiB of the PC's memory, now {} MiB ({took:?}, Windows says {said})", bytes >> 20, before >> 20, after >> 20);
 }
 
 /// Memory in one piece behind whole pages of a range that have none.
@@ -125,6 +150,50 @@ mod tests {
             let last = (at + 4 * PAGE - 1) as *mut u8;
             assert_eq!(last.read(), 0);
             last.write(5);
+        }
+    }
+
+    /// (Without the card: every page is touched here as opening it does.)
+    #[test]
+    fn a_new_heap_takes_no_room_until_somebody_uses_it() {
+        const BYTES: usize = 64 << 20;
+        let at = range(BYTES, 0, false).unwrap();
+        assert!(commit(at, BYTES));
+        // SAFETY: memory of this test's.
+        (0..BYTES).step_by(4096).for_each(|i| unsafe { ((at + i) as *mut u8).write_volatile(0) });
+        assert!(super::super::trim::there(at, BYTES) >= BYTES as u64 / 2);
+        unused(at, BYTES);
+        if !std::env::var("PROSECCO_RAM_UNUSED_HEAPS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+            assert!(super::super::trim::there(at, BYTES) <= BYTES as u64 / 8);
+        }
+        // SAFETY: as above: it is still there, and empty.
+        unsafe {
+            assert!((0..BYTES).step_by(4096).all(|i| ((at + i) as *const u8).read_volatile() == 0));
+            ((at + BYTES - 1) as *mut u8).write(5);
+        }
+    }
+
+    /// With the card, as in the game: what was let go of can still be shown to it.
+    #[test]
+    fn a_heap_let_go_of_can_still_be_shown() {
+        const BYTES: usize = 64 << 20;
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        open_with(&gpu.device).unwrap();
+        let at = new(BYTES, 0).unwrap();
+        let heap = around(at).unwrap().heap.expect("the card is shown it");
+        if !std::env::var("PROSECCO_RAM_UNUSED_HEAPS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+            assert!(super::super::trim::there(at, BYTES) <= BYTES as u64 / 8, "opening it and letting go leaves little");
+        }
+        // SAFETY: a heap of this test's, and its memory.
+        unsafe {
+            // (Another test may have been the first to say which device opens memory.)
+            let mut device: Option<ID3D12Device> = None;
+            heap.GetDevice(&mut device).unwrap();
+            let device = device.unwrap();
+            (at as *mut u8).write(7);
+            device.MakeResident(&[Some(heap.cast::<ID3D12Pageable>().unwrap())]).unwrap();
+            assert_eq!([(at as *const u8).read(), ((at + BYTES - 1) as *const u8).read()], [7, 0]);
+            device.Evict(&[Some(heap.cast::<ID3D12Pageable>().unwrap())]).unwrap();
         }
     }
 

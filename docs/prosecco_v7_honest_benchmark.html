@@ -3,25 +3,31 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Prosecco V7 — Wave D2.7.3 vs Stock V7 Honest Benchmark Report</title>
+<title>Prosecco V7 — Wave D2.8 vs D2.7.4 vs Stock V7 Honest Darkmode Benchmark</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Patrick+Hand&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #fdfcfa;
-    --ink: #242220;
-    --ink-soft: #4e4a45;
-    --muted: #8a847c;
-    --rule: #eae6df;
-    --green-ink: #43844c;
-    --green-deep: #2e6b38;
-    --green-bg: #e3f4e6;
-    --amber-ink: #a66c14;
-    --amber-bg: #fdf4e3;
-    --rose-ink: #b9484d;
-    --rose-bg: #fdecee;
-    --card-bg: rgba(255, 255, 255, 0.72);
+    --bg: #0c0e12;
+    --surface: #131720;
+    --surface-2: #191f2b;
+    --ink: #f2f5fa;
+    --ink-soft: #b9c2d3;
+    --muted: #7f8aa0;
+    --rule: rgba(255, 255, 255, 0.085);
+    --rule-strong: rgba(255, 255, 255, 0.15);
+    --green-ink: #5ee694;
+    --green-deep: #85f4b0;
+    --green-bg: rgba(46, 204, 113, 0.14);
+    --green-border: rgba(94, 230, 148, 0.30);
+    --amber-ink: #f7c566;
+    --amber-bg: rgba(247, 197, 102, 0.11);
+    --amber-border: rgba(247, 197, 102, 0.28);
+    --rose-ink: #ff7b89;
+    --rose-bg: rgba(255, 123, 137, 0.11);
+    --rose-border: rgba(255, 123, 137, 0.28);
+    --card-bg: rgba(20, 24, 34, 0.86);
     --hand: 'Fredoka', 'Comic Sans MS', 'Segoe Print', sans-serif;
     --hand-script: 'Patrick Hand', 'Comic Sans MS', 'Segoe Print', cursive;
     --sans: 'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -40,14 +46,14 @@
     -webkit-font-smoothing: antialiased;
   }
 
-  /* Soft watercolor ambient washes echoing the reference aesthetic */
+  /* Deep darkroom editorial canvas with subtle neon-pastel ambient glows */
   .page {
     position: relative;
-    padding: 46px 56px 40px 56px;
+    padding: 44px 54px 38px 54px;
     background:
-      radial-gradient(ellipse 520px 680px at -4% 12%, rgba(255, 206, 214, 0.42) 0%, rgba(255, 224, 214, 0.14) 48%, transparent 74%),
-      radial-gradient(ellipse 480px 520px at 102% 48%, rgba(212, 241, 217, 0.30) 0%, transparent 70%),
-      radial-gradient(ellipse 540px 420px at 10% 88%, rgba(255, 232, 206, 0.25) 0%, transparent 70%),
+      radial-gradient(ellipse 560px 640px at -3% 10%, rgba(255, 124, 152, 0.13) 0%, rgba(255, 160, 130, 0.04) 48%, transparent 74%),
+      radial-gradient(ellipse 540px 560px at 103% 44%, rgba(78, 224, 142, 0.12) 0%, transparent 70%),
+      radial-gradient(ellipse 560px 460px at 12% 88%, rgba(120, 152, 255, 0.10) 0%, transparent 72%),
       var(--bg);
   }
 
@@ -60,14 +66,12 @@
     margin-bottom: 18px;
   }
 
-  .title-block {
-    flex: 1;
-  }
+  .title-block { flex: 1; }
 
   .title-line {
     display: flex;
     align-items: baseline;
-    gap: 22px;
+    gap: 20px;
     flex-wrap: nowrap;
   }
 
@@ -79,45 +83,43 @@
     line-height: 1;
     display: inline-flex;
     user-select: none;
+    filter: drop-shadow(0 2px 12px rgba(94, 230, 148, 0.12));
   }
-  .brand-wordmark span:nth-child(1) { color: #f2a490; }
-  .brand-wordmark span:nth-child(2) { color: #f4b882; }
-  .brand-wordmark span:nth-child(3) { color: #e8c978; }
-  .brand-wordmark span:nth-child(4) { color: #a7d49c; }
-  .brand-wordmark span:nth-child(5) { color: #90cfb4; }
-  .brand-wordmark span:nth-child(6) { color: #96c5e5; }
-  .brand-wordmark span:nth-child(7) { color: #b5a7df; }
-  .brand-wordmark span:nth-child(8) { color: #e3a2bc; }
+  .brand-wordmark span:nth-child(1) { color: #ff9c8a; }
+  .brand-wordmark span:nth-child(2) { color: #ffbe7a; }
+  .brand-wordmark span:nth-child(3) { color: #f6dc7a; }
+  .brand-wordmark span:nth-child(4) { color: #9ae89e; }
+  .brand-wordmark span:nth-child(5) { color: #7ae5c4; }
+  .brand-wordmark span:nth-child(6) { color: #82c8ff; }
+  .brand-wordmark span:nth-child(7) { color: #bca6ff; }
+  .brand-wordmark span:nth-child(8) { color: #f49ac0; }
 
   .main-title {
     font-family: var(--hand);
     font-weight: 600;
-    font-size: 40px;
+    font-size: 38px;
     color: var(--ink);
-    letter-spacing: -0.5px;
+    letter-spacing: -0.4px;
     line-height: 1.05;
   }
 
   .subtitle {
-    margin-top: 12px;
-    font-size: 18.5px;
+    margin-top: 11px;
+    font-size: 17.5px;
     font-weight: 500;
     color: var(--ink-soft);
-    line-height: 1.4;
+    line-height: 1.42;
   }
-
-  .subtitle strong {
-    color: var(--ink);
-    font-weight: 700;
-  }
+  .subtitle strong { color: var(--ink); font-weight: 700; }
 
   code {
     font-family: 'Cascadia Mono', 'Consolas', monospace;
-    font-size: 0.88em;
-    background: rgba(36, 34, 32, 0.06);
+    font-size: 0.87em;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.07);
     padding: 1px 5px;
     border-radius: 5px;
-    color: var(--ink);
+    color: #e6eefc;
   }
 
   .hero-stat-corner {
@@ -142,41 +144,47 @@
     line-height: 0.98;
     color: var(--ink);
     letter-spacing: -1.5px;
+    text-shadow: 0 0 28px rgba(94, 230, 148, 0.18);
   }
   .corner-big .unit {
     font-size: 32px;
     font-weight: 600;
     margin-left: 3px;
+    color: var(--ink-soft);
   }
 
   .corner-sub {
-    margin-top: 8px;
+    margin-top: 7px;
     font-family: var(--hand);
-    font-size: 20px;
+    font-size: 19px;
     font-weight: 500;
     color: var(--ink-soft);
   }
 
   .corner-green {
-    margin-top: 4px;
+    margin-top: 3px;
     font-family: var(--hand);
-    font-size: 21px;
+    font-size: 20px;
     font-weight: 600;
     color: var(--green-ink);
   }
 
-  /* ==================== HERO SPLIT (EXACT REFERENCE LAYOUT) ==================== */
+  /* ==================== HERO SPLIT ==================== */
   .hero-grid {
     display: grid;
-    grid-template-columns: 1fr 380px;
-    gap: 34px;
+    grid-template-columns: 1fr 384px;
+    gap: 32px;
     align-items: start;
     margin-top: 10px;
-    margin-bottom: 34px;
+    margin-bottom: 32px;
   }
 
   .bench-table-wrap {
     position: relative;
+    background: rgba(19, 23, 32, 0.72);
+    border: 1.5px solid var(--rule);
+    border-radius: 18px;
+    padding: 12px 14px 10px 16px;
   }
 
   table.hero-table {
@@ -186,81 +194,57 @@
   }
 
   table.hero-table thead th {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 700;
     color: var(--ink);
-    padding: 10px 12px 12px 12px;
-    border-bottom: 1.5px solid #dfd9cf;
+    padding: 8px 11px 11px 11px;
+    border-bottom: 1.5px solid var(--rule-strong);
     text-align: right;
     vertical-align: bottom;
     line-height: 1.25;
   }
-
-  table.hero-table thead th:first-child {
-    text-align: left;
-    padding-left: 4px;
-  }
-
+  table.hero-table thead th:first-child { text-align: left; padding-left: 4px; }
   table.hero-table thead th .th-sub {
     display: block;
-    font-size: 11px;
+    font-size: 10.8px;
     font-weight: 500;
     color: var(--muted);
     margin-top: 2px;
   }
 
-  table.hero-table tbody tr {
-    border-bottom: 1px solid var(--rule);
-  }
-
-  table.hero-table tbody tr:last-child {
-    border-bottom: none;
-  }
+  table.hero-table tbody tr { border-bottom: 1px solid var(--rule); }
+  table.hero-table tbody tr:last-child { border-bottom: none; }
 
   table.hero-table tbody td {
-    padding: 10.5px 12px;
+    padding: 9.8px 11px;
     text-align: right;
     vertical-align: middle;
   }
-
-  table.hero-table tbody td:first-child {
-    text-align: left;
-    padding-left: 4px;
-  }
+  table.hero-table tbody td:first-child { text-align: left; padding-left: 4px; }
 
   .metric-name {
-    font-size: 15px;
+    font-size: 14.5px;
     font-weight: 700;
     color: var(--ink);
     line-height: 1.2;
   }
-
   .metric-sub {
-    font-size: 11.5px;
+    font-size: 11.2px;
     font-weight: 500;
     color: var(--muted);
     margin-top: 2px;
   }
 
-  .val-base {
-    font-size: 20px;
-    font-weight: 600;
-    color: #534f4a;
-  }
+  .val-base { font-size: 18.5px; font-weight: 600; color: #8c96aa; }
+  .val-prev { font-size: 18.5px; font-weight: 600; color: #c4cde0; }
 
-  .val-d24 {
-    font-size: 20px;
-    font-weight: 600;
-    color: #534f4a;
-  }
-
-  /* Iconic soft mint highlight band on our build + gain columns */
+  /* Glowing emerald darkmode highlight band on Wave D2.8 + gain columns */
   .col-win {
-    background: linear-gradient(90deg, rgba(214, 243, 218, 0.20) 0%, rgba(211, 242, 215, 0.78) 26%, rgba(211, 242, 215, 0.88) 100%);
+    background: linear-gradient(90deg, rgba(46, 204, 113, 0.06) 0%, rgba(46, 204, 113, 0.16) 28%, rgba(46, 204, 113, 0.20) 100%);
   }
   .col-gain {
-    background: rgba(211, 242, 215, 0.88);
-    padding-right: 16px !important;
+    background: rgba(46, 204, 113, 0.20);
+    padding-right: 14px !important;
   }
   table.hero-table tbody tr:first-child td.col-win { border-top-left-radius: 10px; }
   table.hero-table tbody tr:first-child td.col-gain { border-top-right-radius: 10px; }
@@ -268,43 +252,38 @@
   table.hero-table tbody tr:last-child td.col-gain { border-bottom-right-radius: 10px; }
 
   .val-ours {
-    font-size: 22px;
+    font-size: 20.5px;
     font-weight: 800;
-    color: var(--ink);
+    color: #ffffff;
   }
-
   .val-gain {
-    font-size: 19px;
+    font-size: 18px;
     font-weight: 700;
     color: var(--green-ink);
     white-space: nowrap;
   }
-
-  .val-gain.note {
-    font-size: 14.5px;
-    font-weight: 700;
-  }
-
+  .val-gain.amber { color: var(--amber-ink); }
   .val-sub-mini {
     display: block;
-    font-size: 10.5px;
+    font-size: 10.3px;
     font-weight: 600;
-    color: #56795b;
+    color: #9be8ba;
     margin-top: 1px;
   }
+  .val-gain.amber .val-sub-mini { color: #edd095; }
 
   /* Right mascot + quick proof card */
   .mascot-pane {
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding-top: 6px;
+    padding-top: 2px;
   }
 
   .mascot-svg {
-    width: 310px;
+    width: 304px;
     height: auto;
-    filter: drop-shadow(0 6px 14px rgba(36, 34, 32, 0.05));
+    filter: drop-shadow(0 8px 24px rgba(94, 230, 148, 0.14));
   }
 
   .mascot-url {
@@ -312,12 +291,12 @@
     font-size: 23px;
     font-weight: 600;
     color: var(--ink);
-    margin-top: 6px;
+    margin-top: 4px;
     letter-spacing: -0.2px;
   }
 
   .mascot-caption {
-    font-size: 12.5px;
+    font-size: 12.2px;
     color: var(--muted);
     margin-top: 2px;
     font-weight: 600;
@@ -328,33 +307,32 @@
     grid-template-columns: 1fr 1fr;
     gap: 10px;
     width: 100%;
-    margin-top: 18px;
+    margin-top: 14px;
   }
 
   .pill {
     background: var(--card-bg);
     border: 1.5px solid var(--rule);
     border-radius: 14px;
-    padding: 11px 13px;
+    padding: 10px 12px;
     text-align: left;
   }
-
   .pill.green {
-    background: rgba(227, 244, 230, 0.65);
-    border-color: #c5e5ca;
+    background: rgba(46, 204, 113, 0.12);
+    border-color: var(--green-border);
   }
 
   .pill-num {
     font-family: var(--hand);
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 700;
     color: var(--ink);
     line-height: 1.1;
   }
-  .pill.green .pill-num { color: var(--green-deep); }
+  .pill.green .pill-num { color: var(--green-ink); }
 
   .pill-lbl {
-    font-size: 11.5px;
+    font-size: 11.2px;
     font-weight: 600;
     color: var(--ink-soft);
     margin-top: 3px;
@@ -362,23 +340,23 @@
   }
 
   .honesty-box {
-    margin-top: 14px;
+    margin-top: 12px;
     width: 100%;
-    background: rgba(253, 244, 227, 0.72);
-    border: 1.5px solid #efd8ad;
+    background: rgba(247, 197, 102, 0.09);
+    border: 1.5px solid var(--amber-border);
     border-radius: 14px;
-    padding: 12px 14px;
-    font-size: 12px;
-    line-height: 1.45;
-    color: #5b4520;
+    padding: 11px 13px;
+    font-size: 11.6px;
+    line-height: 1.44;
+    color: #e6d2a8;
   }
-  .honesty-box strong { color: #3f2d0d; }
+  .honesty-box strong { color: #ffe5aa; }
 
   /* ==================== SECTION HEADERS ==================== */
   .section {
-    margin-top: 28px;
-    padding-top: 24px;
-    border-top: 1.5px dashed #e2dcd2;
+    margin-top: 26px;
+    padding-top: 22px;
+    border-top: 1.5px dashed rgba(255, 255, 255, 0.12);
   }
 
   .section-head {
@@ -390,21 +368,21 @@
 
   .section-title {
     font-family: var(--hand);
-    font-size: 26px;
+    font-size: 25.5px;
     font-weight: 600;
     color: var(--ink);
     letter-spacing: -0.3px;
   }
 
   .section-note {
-    font-size: 13px;
+    font-size: 12.8px;
     font-weight: 600;
     color: var(--muted);
   }
 
   /* ==================== PHASE CHART + LEDGER ==================== */
   .chart-card {
-    background: rgba(255, 255, 255, 0.78);
+    background: var(--card-bg);
     border: 1.5px solid var(--rule);
     border-radius: 18px;
     padding: 16px 20px 12px 20px;
@@ -413,7 +391,7 @@
 
   .chart-legend {
     display: flex;
-    gap: 20px;
+    gap: 18px;
     align-items: center;
     flex-wrap: wrap;
     font-size: 12px;
@@ -424,43 +402,43 @@
 
   .leg-item { display: inline-flex; align-items: center; gap: 7px; }
   .leg-line { width: 20px; height: 3px; border-radius: 2px; display: inline-block; }
-  .leg-swatch { width: 14px; height: 11px; border-radius: 3px; display: inline-block; border: 1px solid rgba(0,0,0,0.08); }
+  .leg-swatch { width: 14px; height: 11px; border-radius: 3px; display: inline-block; border: 1px solid rgba(255,255,255,0.12); }
 
   table.phase-table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 12.2px;
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
-    background: rgba(255, 255, 255, 0.72);
+    background: var(--card-bg);
     border: 1.5px solid var(--rule);
     border-radius: 16px;
     overflow: hidden;
   }
 
   table.phase-table thead th {
-    background: #f6f3ed;
+    background: #171c26;
     color: var(--ink-soft);
     font-weight: 700;
-    font-size: 11.2px;
+    font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 0.4px;
     padding: 9px 9px;
     text-align: right;
-    border-bottom: 1.5px solid #e5dfd5;
+    border-bottom: 1.5px solid var(--rule-strong);
   }
   table.phase-table thead th:nth-child(1),
   table.phase-table thead th:nth-child(2),
   table.phase-table thead th:last-child { text-align: left; }
 
   table.phase-table tbody td {
-    padding: 7.5px 9px;
-    border-bottom: 1px solid #efebe4;
+    padding: 7.2px 9px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.055);
     text-align: right;
     color: var(--ink-soft);
     vertical-align: middle;
   }
   table.phase-table tbody td:nth-child(1) { text-align: left; font-weight: 700; color: var(--ink); white-space: nowrap; }
-  table.phase-table tbody td:nth-child(2) { text-align: left; font-size: 11.2px; color: var(--muted); white-space: nowrap; }
+  table.phase-table tbody td:nth-child(2) { text-align: left; font-size: 11px; color: var(--muted); white-space: nowrap; }
   table.phase-table tbody td:nth-child(3),
   table.phase-table tbody td:nth-child(4),
   table.phase-table tbody td:nth-child(5),
@@ -468,29 +446,29 @@
   table.phase-table tbody td:nth-child(7),
   table.phase-table tbody td:nth-child(8),
   table.phase-table tbody td:nth-child(9) { white-space: nowrap; }
-  table.phase-table tbody td:last-child { text-align: left; font-size: 11.4px; }
+  table.phase-table tbody td:last-child { text-align: left; font-size: 11.2px; }
 
   table.phase-table tbody tr:last-child td { border-bottom: none; }
   table.phase-table tbody tr.row-latest {
-    background: linear-gradient(90deg, rgba(227, 244, 230, 0.42) 0%, rgba(211, 242, 215, 0.85) 100%);
+    background: linear-gradient(90deg, rgba(46, 204, 113, 0.14) 0%, rgba(46, 204, 113, 0.24) 100%);
   }
-  table.phase-table tbody tr.row-latest td { color: var(--ink); font-weight: 700; }
-  table.phase-table tbody tr.row-reg { background: rgba(253, 236, 238, 0.50); }
-  table.phase-table tbody tr.row-era { background: rgba(246, 243, 237, 0.45); }
+  table.phase-table tbody tr.row-latest td { color: #ffffff; font-weight: 700; }
+  table.phase-table tbody tr.row-reg { background: rgba(255, 107, 122, 0.085); }
+  table.phase-table tbody tr.row-era { background: rgba(255, 255, 255, 0.025); }
 
   .tag {
     display: inline-block;
     padding: 2px 7px;
     border-radius: 999px;
-    font-size: 10.5px;
+    font-size: 10.2px;
     font-weight: 700;
     margin-right: 5px;
     vertical-align: middle;
   }
-  .tag-win { background: var(--green-bg); color: var(--green-deep); }
-  .tag-mix { background: var(--amber-bg); color: var(--amber-ink); }
-  .tag-reg { background: var(--rose-bg); color: var(--rose-ink); }
-  .tag-base { background: #efece6; color: #5b564f; }
+  .tag-win  { background: var(--green-bg); color: var(--green-ink); border: 1px solid rgba(94,230,148,0.22); }
+  .tag-mix  { background: var(--amber-bg); color: var(--amber-ink); border: 1px solid rgba(247,197,102,0.22); }
+  .tag-reg  { background: var(--rose-bg);  color: var(--rose-ink);  border: 1px solid rgba(255,123,137,0.22); }
+  .tag-base { background: rgba(255,255,255,0.07); color: #b9c2d3; }
 
   /* ==================== SYSTEM VERDICT CARDS ==================== */
   .verdict-grid {
@@ -504,9 +482,9 @@
     padding: 18px 20px;
     border: 1.5px solid var(--rule);
   }
-  .v-card.worked { background: linear-gradient(180deg, rgba(227, 244, 230, 0.58) 0%, rgba(243, 251, 244, 0.72) 100%); border-color: #c5e5ca; }
-  .v-card.mixed  { background: linear-gradient(180deg, rgba(253, 244, 227, 0.65) 0%, rgba(255, 251, 243, 0.78) 100%); border-color: #efd8ad; }
-  .v-card.failed { background: linear-gradient(180deg, rgba(253, 236, 238, 0.60) 0%, rgba(255, 247, 248, 0.76) 100%); border-color: #f0c6ca; }
+  .v-card.worked { background: linear-gradient(180deg, rgba(46, 204, 113, 0.11) 0%, rgba(19, 25, 34, 0.92) 100%); border-color: var(--green-border); }
+  .v-card.mixed  { background: linear-gradient(180deg, rgba(247, 197, 102, 0.10) 0%, rgba(22, 24, 32, 0.92) 100%); border-color: var(--amber-border); }
+  .v-card.failed { background: linear-gradient(180deg, rgba(255, 123, 137, 0.10) 0%, rgba(23, 21, 30, 0.92) 100%); border-color: var(--rose-border); }
 
   .v-card-head {
     display: flex;
@@ -514,18 +492,13 @@
     gap: 9px;
     margin-bottom: 12px;
     padding-bottom: 9px;
-    border-bottom: 1.5px solid rgba(36, 34, 32, 0.08);
+    border-bottom: 1.5px solid rgba(255, 255, 255, 0.08);
   }
 
-  .v-dot {
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-  .worked .v-dot { background: #43844c; }
-  .mixed  .v-dot { background: #c9861f; }
-  .failed .v-dot { background: #c54b50; }
+  .v-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
+  .worked .v-dot { background: #5ee694; box-shadow: 0 0 10px rgba(94, 230, 148, 0.5); }
+  .mixed  .v-dot { background: #f7c566; box-shadow: 0 0 10px rgba(247, 197, 102, 0.45); }
+  .failed .v-dot { background: #ff7b89; box-shadow: 0 0 10px rgba(255, 123, 137, 0.45); }
 
   .v-card-title {
     font-family: var(--hand);
@@ -534,51 +507,35 @@
     color: var(--ink);
   }
 
-  .v-list {
-    list-style: none;
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-  }
-
+  .v-list { list-style: none; display: flex; flex-direction: column; gap: 9px; }
   .v-list li {
-    font-size: 12.3px;
+    font-size: 12.1px;
     line-height: 1.42;
     color: var(--ink-soft);
     padding-left: 14px;
     position: relative;
   }
-
-  .v-list li::before {
-    content: '•';
-    position: absolute;
-    left: 0;
-    top: 0;
-    font-weight: 800;
-  }
-  .worked .v-list li::before { color: var(--green-deep); }
+  .v-list li::before { content: '•'; position: absolute; left: 0; top: 0; font-weight: 800; }
+  .worked .v-list li::before { color: var(--green-ink); }
   .mixed  .v-list li::before { color: var(--amber-ink); }
   .failed .v-list li::before { color: var(--rose-ink); }
 
   .v-list li strong { color: var(--ink); font-weight: 700; }
-  .v-metric {
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-  }
-  .worked .v-metric { color: var(--green-deep); }
+  .v-metric { font-weight: 700; font-variant-numeric: tabular-nums; }
+  .worked .v-metric { color: var(--green-ink); }
   .mixed  .v-metric { color: var(--amber-ink); }
   .failed .v-metric { color: var(--rose-ink); }
 
-  /* ==================== BOTTOM STRIP: DRAW-STANDARDIZED MATRIX ==================== */
+  /* ==================== BOTTOM STRIP ==================== */
   .bottom-strip {
     display: grid;
-    grid-template-columns: 1.25fr 1fr;
+    grid-template-columns: 1.24fr 1fr;
     gap: 18px;
     margin-top: 20px;
   }
 
   .mini-card {
-    background: rgba(255, 255, 255, 0.78);
+    background: var(--card-bg);
     border: 1.5px solid var(--rule);
     border-radius: 16px;
     padding: 15px 18px;
@@ -595,31 +552,33 @@
   table.mini-table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 12px;
+    font-size: 11.8px;
     font-variant-numeric: tabular-nums;
   }
   table.mini-table th {
     text-align: right;
-    font-size: 11px;
+    font-size: 10.8px;
     font-weight: 700;
     color: var(--muted);
-    padding: 5px 7px;
-    border-bottom: 1.5px solid var(--rule);
+    padding: 5px 6px;
+    border-bottom: 1.5px solid var(--rule-strong);
   }
   table.mini-table th:first-child { text-align: left; padding-left: 2px; }
   table.mini-table td {
     text-align: right;
-    padding: 6px 7px;
-    border-bottom: 1px solid #f1ede6;
+    padding: 5.8px 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
     color: var(--ink-soft);
+    white-space: nowrap;
   }
   table.mini-table td:first-child { text-align: left; font-weight: 700; color: var(--ink); padding-left: 2px; }
   table.mini-table tr:last-child td { border-bottom: none; }
   table.mini-table tr.hi td {
-    background: rgba(211, 242, 215, 0.65);
+    background: rgba(46, 204, 113, 0.18);
     font-weight: 700;
-    color: var(--ink);
+    color: #ffffff;
   }
+  table.mini-table tr.hi td:first-child { color: var(--green-ink); }
 
   .next-list {
     list-style: none;
@@ -629,13 +588,13 @@
     margin-top: 6px;
   }
   .next-list li {
-    font-size: 12.2px;
+    font-size: 12px;
     line-height: 1.4;
     color: var(--ink-soft);
-    background: #f9f7f2;
-    border: 1px solid #ece7de;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid var(--rule);
     border-radius: 10px;
-    padding: 7px 11px;
+    padding: 7.5px 11px;
   }
   .next-list li strong { color: var(--ink); }
 
@@ -644,8 +603,8 @@
     margin-top: 20px;
     padding-top: 12px;
     border-top: 1px solid var(--rule);
-    font-size: 11.2px;
-    line-height: 1.45;
+    font-size: 11.1px;
+    line-height: 1.46;
     color: var(--muted);
   }
   .footnote strong { color: var(--ink-soft); }
@@ -661,18 +620,18 @@
         <div class="brand-wordmark" aria-label="prosecco">
           <span>p</span><span>r</span><span>o</span><span>s</span><span>e</span><span>c</span><span>c</span><span>o</span>
         </div>
-        <h1 class="main-title">Wave D2.7.3 vs Stock Prosecco V7</h1>
+        <h1 class="main-title">Wave D2.8 vs D2.7.4 &amp; Stock V7</h1>
       </div>
       <p class="subtitle">
-        <strong>100% Series S+ native fidelity</strong> (720p DLSS Quality K, High RT + NRD REBLUR, 16&times; AF, FG OFF) on a 6 GB RTX 4050 Laptop &mdash; beating stock&rsquo;s downgraded <code>tex -2 / lod 0.5</code> preset with zero crashes.
+        <strong>100% Series S+ native fidelity</strong> (720p DLSS Quality K, High RT + NRD REBLUR, 16&times; AF all_visual + 291 static samplers, ROAD_TILES, FG OFF) on a 6 GB RTX 4050 Laptop &mdash; <strong>all-time 720p FPS, p99 &amp; locked-% records</strong> with 33/33 upstream ports.
       </p>
     </div>
 
     <div class="hero-stat-corner">
-      <div class="corner-kicker">DRAW-STD 720P RECORD</div>
-      <div class="corner-big">28.4<span class="unit">fps</span></div>
-      <div class="corner-sub">28.36 draw-std &middot; 27.45 &gt;5.85G</div>
-      <div class="corner-green">61% less driver churn*</div>
+      <div class="corner-kicker">ALL-TIME 720P RECORD &middot; D2.8</div>
+      <div class="corner-big">28.7<span class="unit">fps</span></div>
+      <div class="corner-sub">28.62 draw-std &middot; 36.7 ms p99</div>
+      <div class="corner-green">54.5% locked &middot; +0.82 paired &le;5.85G*</div>
     </div>
   </div>
 
@@ -683,122 +642,122 @@
         <thead>
           <tr>
             <th style="width: 34%;">Metric<span class="th-sub">Parsed verbatim from launcher.log</span></th>
-            <th style="width: 16%;">Stock V7 #1<span class="th-sub">tex -2 &middot; lod 0.5 &middot; No REBLUR</span></th>
-            <th style="width: 16%;">Wave D2.4<span class="th-sub">1st pure 720p Full</span></th>
-            <th style="width: 18%;">Wave D2.7.3<span class="th-sub">30 FPS segs &middot; 7.0k draws</span></th>
-            <th style="width: 16%;">Gain / Kept<span class="th-sub">vs D2.4 (or Stock)</span></th>
+            <th style="width: 14%;">Stock V7 #1<span class="th-sub">tex &minus;2 &middot; lod 0.5</span></th>
+            <th style="width: 16%;">Wave D2.7.4<span class="th-sub">38.1m &middot; 68.5k f</span></th>
+            <th style="width: 18%;">Wave D2.8<span class="th-sub">7.9m &middot; 13.5k f</span></th>
+            <th style="width: 18%;">Delta / Status<span class="th-sub">Apples-to-apples</span></th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <td>
-              <div class="metric-name">Draw-Standardized 720p FPS</div>
-              <div class="metric-sub">Equalized Light/Normal/Heavy/Extreme weights</div>
-            </td>
-            <td class="val-base" style="font-size:15px; color:#9a948b;">n/a (4.9k d)</td>
-            <td class="val-d24">25.39</td>
-            <td class="col-win val-ours">28.36</td>
-            <td class="col-gain val-gain">+2.97 fps<span class="val-sub-mini">+0.41 vs D2.7.2 best</span></td>
-          </tr>
-          <tr>
-            <td>
               <div class="metric-name">Base Gameplay FPS (Avg / Med)</div>
-              <div class="metric-sub">All &ge;2k draws &middot; D2.7.3 ran 7.0k draws (+23% vs D2.7.2)</div>
+              <div class="metric-sub">All &ge;2k draws &middot; 6.3k avg draws vs 5.8k in D2.7.4</div>
             </td>
             <td class="val-base">27.7 / 28.5</td>
-            <td class="val-d24">25.0 / 24.9</td>
-            <td class="col-win val-ours">28.0 / 28.6</td>
-            <td class="col-gain val-gain">+12.0%<span class="val-sub-mini">D2.7.2: 28.4/29.3 @5.7k</span></td>
+            <td class="val-prev">28.4 / 29.0</td>
+            <td class="col-win val-ours">28.7 / 29.9</td>
+            <td class="col-gain val-gain">+0.31 / +0.85<span class="val-sub-mini">54.5% &ge;29.5 &middot; 71.6% &ge;28</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">Heavy (7&ndash;8.5k) &amp; Extreme (8.5k+)</div>
-              <div class="metric-sub">Avg FPS in densest downtown &amp; traffic scenes</div>
+              <div class="metric-name">Draw-Standardized 720p FPS</div>
+              <div class="metric-sub">Equalized Light / Normal / Heavy / Extreme bands</div>
             </td>
-            <td class="val-base" style="font-size:15px; color:#9a948b;">n/a (lod 0.5)</td>
-            <td class="val-d24">24.3 &middot; 24.4</td>
-            <td class="col-win val-ours">28.1 &middot; 26.3</td>
-            <td class="col-gain val-gain">+3.9 / +1.9<span class="val-sub-mini">+1.5/+1.2 vs D2.7.2</span></td>
+            <td class="val-base" style="font-size:14px;">n/a (4.9k d)</td>
+            <td class="val-prev">28.16</td>
+            <td class="col-win val-ours">28.62</td>
+            <td class="col-gain val-gain">+0.46 fps<span class="val-sub-mini">All-time 720p record (+3.23 vs D2.4)</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">Over-VRAM (&gt;5.85 GiB) Survival</div>
-              <div class="metric-sub">Avg FPS above physical 5,920 MiB (n=171 windows)</div>
+              <div class="metric-name">Paired <code>&le;5.85G</code> (66/66 Matches)</div>
+              <div class="metric-sub">Matched exact (draws, VRAM): 6.1k d &middot; 5,305M</div>
             </td>
-            <td class="val-base">20.64</td>
-            <td class="val-d24">22.04</td>
-            <td class="col-win val-ours">27.45</td>
-            <td class="col-gain val-gain">+33.0%<span class="val-sub-mini">+6.81 vs Stock (record)</span></td>
+            <td class="val-base" style="font-size:14px;">&mdash;</td>
+            <td class="val-prev">28.54</td>
+            <td class="col-win val-ours">29.36</td>
+            <td class="col-gain val-gain">+0.82 fps<span class="val-sub-mini">38W/19T/9L &middot; p99 34.0 vs 41.5ms</span></td>
           </tr>
           <tr>
             <td>
               <div class="metric-name">Present p99 Frame Pacing</div>
-              <div class="metric-sub">Median 99th-pct frame interval (5.95G med VRAM)</div>
+              <div class="metric-sub">Median 99th-pct present interval (33.8ms Norm &le;5.5G)</div>
             </td>
             <td class="val-base">46.0 ms</td>
-            <td class="val-d24">52.7 ms</td>
-            <td class="col-win val-ours">45.7 ms</td>
-            <td class="col-gain val-gain">&minus;7.0 ms<span class="val-sub-mini">33.9ms Light &middot; 42.0 D2.7.2</span></td>
+            <td class="val-prev">42.1 ms</td>
+            <td class="col-win val-ours">36.7 ms</td>
+            <td class="col-gain val-gain">&minus;5.4 ms<span class="val-sub-mini">All-time low (&minus;16.5ms vs D2.4)</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">CPU Command Recording</div>
-              <div class="metric-sub">Median all-jobs done per frame (7.0k draws/f)</div>
+              <div class="metric-name">Over-VRAM (&gt;5.85G) &amp; Min Floor</div>
+              <div class="metric-sub">Vice City heavy zone (n=22, peak 6,254M &middot; 9.5k d)</div>
             </td>
-            <td class="val-base">17.0 ms</td>
-            <td class="val-d24">18.7 ms</td>
-            <td class="col-win val-ours">16.2 ms</td>
-            <td class="col-gain val-gain">&minus;13.4%<span class="val-sub-mini">13.7ms @5.7k (D2.7.2)</span></td>
+            <td class="val-base">20.64</td>
+            <td class="val-prev">27.19</td>
+            <td class="col-win val-ours">26.64</td>
+            <td class="col-gain val-gain amber">&minus;0.19 paired*<span class="val-sub-mini">22.9 min floor (best) &middot; +6.0 vs Stock</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">NVIDIA Driver Thread Churn</div>
-              <div class="metric-sub">Median driver CPU ms/s on long frames (WDDM load)</div>
+              <div class="metric-name">Worst Mid-Play Hitch &amp; &ge;100ms</div>
+              <div class="metric-sub">After spawn (F&ge;900) &middot; 1 spawn hitch (110ms @ F898)</div>
             </td>
-            <td class="val-base">988 ms/s</td>
-            <td class="val-d24">660 ms/s</td>
-            <td class="col-win val-ours">384 ms/s</td>
-            <td class="col-gain val-gain">&minus;61.1%<span class="val-sub-mini">all-time 720p low</span></td>
+            <td class="val-base" style="font-size:14px;">n/a</td>
+            <td class="val-prev">351.8ms &middot; 10</td>
+            <td class="col-win val-ours">88.8ms &middot; 0</td>
+            <td class="col-gain val-gain">&minus;74.8% peak<span class="val-sub-mini">0 asleep&ge;100ms &middot; 2.96 &ge;80ms/10k</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">Total Long Frames &amp; &ge;80ms Hitches</div>
-              <div class="metric-sub">Per 10k frames (30 FPS seg) &middot; worst surge halved</div>
+              <div class="metric-name"><code>making textures</code> Longs &amp; Peak</div>
+              <div class="metric-sub">Per 10k frames &amp; worst stall (D2.7.3: 15.3 / 68ms)</div>
             </td>
-            <td class="val-base">61.7 &middot; 14.6</td>
-            <td class="val-d24">79.6 &middot; 30.2</td>
-            <td class="col-win val-ours">53.3 &middot; 6.6</td>
-            <td class="col-gain val-gain">&minus;78.1%<span class="val-sub-mini">&ge;80ms hitches vs D2.4</span></td>
+            <td class="val-base" style="font-size:14px;">n/a</td>
+            <td class="val-prev">4.1 &middot; 21.6ms</td>
+            <td class="col-win val-ours">3.0 &middot; 21.0ms</td>
+            <td class="col-gain val-gain">&minus;27% / &minus;80%<span class="val-sub-mini">All-time low (D1 static schedules)</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">PSO Draw-Wait Stalls</div>
-              <div class="metric-sub">Total draw-blocking ms per 10k frames</div>
+              <div class="metric-name">Runtime <code>space</code> <code>at_once</code> Stalls</div>
+              <div class="metric-sub">Sync CreateHeap after boot (47 boot &rarr; 47 end)</div>
+            </td>
+            <td class="val-base" style="font-size:14px;">n/a</td>
+            <td class="val-prev">6.7 / 10k</td>
+            <td class="col-win val-ours">0 runtime</td>
+            <td class="col-gain val-gain">&minus;100%<span class="val-sub-mini">5 recycled &middot; 96.4% space / 91.9% files</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">Cold RT/DS Repromote (<code>W0</code>)</div>
+              <div class="metric-sub">Reverted 300f &rarr; 600f over-phys retention (178M cold)</div>
+            </td>
+            <td class="val-base" style="font-size:14px;">n/a</td>
+            <td class="val-prev">82.9%</td>
+            <td class="col-win val-ours">61.7%</td>
+            <td class="col-gain val-gain">&minus;21.2 pp<span class="val-sub-mini">All-time low (81 dem / 50 prom)</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">PSO Draw-Wait Stalls (/10k)</div>
+              <div class="metric-sub">8-shard PSO + 4-set MRU &middot; 0 refused / 0 damaged</div>
             </td>
             <td class="val-base">4,871 ms</td>
-            <td class="val-d24">326 ms</td>
-            <td class="col-win val-ours">460 ms</td>
-            <td class="col-gain val-gain">&minus;90.6%<span class="val-sub-mini">vs Stock V7 #1</span></td>
+            <td class="val-prev">237 ms</td>
+            <td class="col-win val-ours">152 ms</td>
+            <td class="col-gain val-gain">&minus;96.9%<span class="val-sub-mini">&minus;36% vs D2.7.4 (206ms total)</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">Peak Texture-Wait Hitch</div>
-              <div class="metric-sub">Longest render stall awaiting streamed texture</div>
+              <div class="metric-name">DirectStorage Max Wait &amp; RAM</div>
+              <div class="metric-sub"><code>D3+C5</code> O(1) overtake + <code>C7</code> DiscardVirtualMemory</div>
             </td>
-            <td class="val-base">46.0 ms</td>
-            <td class="val-d24">49.5 ms</td>
-            <td class="col-win val-ours">25.1 ms</td>
-            <td class="col-gain val-gain">&minus;45.4%<span class="val-sub-mini">10.9ms in D2.7.2</span></td>
-          </tr>
-          <tr>
-            <td>
-              <div class="metric-name">Space / Files Density &amp; Fallbacks</div>
-              <div class="metric-sub">VRAM packing &middot; short-VA constant fallbacks &middot; warns</div>
-            </td>
-            <td class="val-base">74.2% &middot; 639w</td>
-            <td class="val-d24">98.7% &middot; 0w</td>
-            <td class="col-win val-ours">97.9% / 90.9%</td>
-            <td class="col-gain val-gain">+23.7 pp<span class="val-sub-mini">6.66M &rarr; 0 fallbacks</span></td>
+            <td class="val-base" style="font-size:14px;">n/a</td>
+            <td class="val-prev">59 ms &middot; 0M</td>
+            <td class="col-win val-ours">29 ms &middot; &minus;2.4G</td>
+            <td class="col-gain val-gain">&minus;51% / &minus;2.4G<span class="val-sub-mini">11.5k helper reads &middot; 0 late</span></td>
           </tr>
         </tbody>
       </table>
@@ -806,88 +765,88 @@
 
     <!-- Right Mascot + Summary Proof Pane -->
     <div class="mascot-pane">
-      <!-- Hand-drawn editorial ink mascot (cheerful fluffy RTX-winged pup with champagne sparkles) -->
-      <svg class="mascot-svg" viewBox="0 0 320 230" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <!-- Soft pastel halo behind mascot -->
-        <ellipse cx="165" cy="130" rx="115" ry="72" fill="#e6f5e8" opacity="0.55"/>
-        <circle cx="88" cy="70" r="34" fill="#ffe1e6" opacity="0.45"/>
+      <!-- Darkmode-adapted hand-drawn editorial mascot with glowing mint twin-fan RTX 4050 backpack -->
+      <svg class="mascot-svg" viewBox="0 0 320 226" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <!-- Soft dark-neon ambient halo behind mascot -->
+        <ellipse cx="165" cy="128" rx="116" ry="70" fill="#5ee694" opacity="0.13"/>
+        <circle cx="88" cy="68" r="36" fill="#ff7b89" opacity="0.13"/>
 
-        <!-- Sparkle & speed lines (hand-drawn ink) -->
-        <path d="M52 78 L66 90" stroke="#242220" stroke-width="4" stroke-linecap="round"/>
-        <path d="M44 102 L61 105" stroke="#242220" stroke-width="4" stroke-linecap="round"/>
-        <path d="M258 52 C261 42 267 42 270 52 C280 55 280 61 270 64 C267 74 261 74 258 64 C248 61 248 55 258 52 Z" fill="#f7d782" stroke="#242220" stroke-width="2.6" stroke-linejoin="round"/>
-        <circle cx="238" cy="40" r="5" fill="#9cd7a8" stroke="#242220" stroke-width="2.2"/>
-        <circle cx="282" cy="84" r="4" fill="#f6b4be" stroke="#242220" stroke-width="2.2"/>
+        <!-- Sparkle & speed lines -->
+        <path d="M50 76 L64 88" stroke="#9aa6bd" stroke-width="3.8" stroke-linecap="round"/>
+        <path d="M42 100 L59 103" stroke="#9aa6bd" stroke-width="3.8" stroke-linecap="round"/>
+        <path d="M258 50 C261 40 267 40 270 50 C280 53 280 59 270 62 C267 72 261 72 258 62 C248 59 248 53 258 50 Z" fill="#f7d782" stroke="#0c0e12" stroke-width="2.4" stroke-linejoin="round"/>
+        <circle cx="238" cy="38" r="5" fill="#5ee694" stroke="#0c0e12" stroke-width="2"/>
+        <circle cx="282" cy="82" r="4" fill="#ff8ca0" stroke="#0c0e12" stroke-width="2"/>
 
-        <!-- Little mini GPU chip / RTX 4050 badge backpack -->
-        <g transform="translate(178, 76) rotate(12)">
-          <rect x="0" y="0" width="76" height="44" rx="10" fill="#fffdf9" stroke="#242220" stroke-width="3.6"/>
-          <circle cx="23" cy="22" r="13" fill="#e6f5e8" stroke="#242220" stroke-width="2.8"/>
-          <path d="M23 12 L23 32 M13 22 L33 22 M16 15 L30 29 M30 15 L16 29" stroke="#43844c" stroke-width="2.2" stroke-linecap="round"/>
-          <circle cx="53" cy="22" r="13" fill="#e6f5e8" stroke="#242220" stroke-width="2.8"/>
-          <path d="M53 12 L53 32 M43 22 L63 22 M46 15 L60 29 M60 15 L46 29" stroke="#43844c" stroke-width="2.2" stroke-linecap="round"/>
+        <!-- Dark-metal RTX 4050 twin-fan backpack -->
+        <g transform="translate(178, 74) rotate(12)">
+          <rect x="0" y="0" width="78" height="44" rx="10" fill="#1b2232" stroke="#5ee694" stroke-width="2.6"/>
+          <circle cx="24" cy="22" r="13" fill="#111622" stroke="#5ee694" stroke-width="2.2"/>
+          <path d="M24 12 L24 32 M14 22 L34 22 M17 15 L31 29 M31 15 L17 29" stroke="#5ee694" stroke-width="2.1" stroke-linecap="round"/>
+          <circle cx="54" cy="22" r="13" fill="#111622" stroke="#5ee694" stroke-width="2.2"/>
+          <path d="M54 12 L54 32 M44 22 L64 22 M47 15 L61 29 M61 15 L47 29" stroke="#5ee694" stroke-width="2.1" stroke-linecap="round"/>
         </g>
 
         <!-- Fluffy tail -->
-        <path d="M225 142 C256 128 278 96 266 76 C257 62 241 72 238 86 C230 70 212 76 210 96" fill="#fffdf9" stroke="#242220" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M225 140 C256 126 278 94 266 74 C257 60 241 70 238 84 C230 68 212 74 210 94" fill="#edf1f7" stroke="#0c0e12" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
 
         <!-- Fluffy crouching body -->
-        <path d="M116 146 C128 112 192 104 226 130 C246 146 244 176 220 184 L122 184 Z" fill="#fffdf9" stroke="#242220" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M116 144 C128 110 192 102 226 128 C246 144 244 174 220 182 L122 182 Z" fill="#edf1f7" stroke="#0c0e12" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
 
-        <!-- Fluffy head & mop curls (referencing playful doodle style) -->
-        <path d="M72 134 C60 112 74 88 98 92 C106 72 134 72 146 86 C168 78 190 96 184 118 C198 128 194 152 174 156 C170 174 144 178 128 170 C110 178 82 170 76 152 C64 148 64 138 72 134 Z" fill="#fffdf9" stroke="#242220" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <!-- Fluffy head & mop curls -->
+        <path d="M72 132 C60 110 74 86 98 90 C106 70 134 70 146 84 C168 76 190 94 184 116 C198 126 194 150 174 154 C170 172 144 176 128 168 C110 176 82 168 76 150 C64 146 64 136 72 132 Z" fill="#f5f8fc" stroke="#0c0e12" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
 
         <!-- Top hair curl strokes -->
-        <path d="M104 95 C112 106 128 106 136 96" stroke="#242220" stroke-width="3" stroke-linecap="round"/>
-        <path d="M142 94 C150 104 164 108 172 104" stroke="#242220" stroke-width="3" stroke-linecap="round"/>
+        <path d="M104 93 C112 104 128 104 136 94" stroke="#222836" stroke-width="2.8" stroke-linecap="round"/>
+        <path d="M142 92 C150 102 164 106 172 102" stroke="#222836" stroke-width="2.8" stroke-linecap="round"/>
 
-        <!-- Cute face: eyes, nose, happy smile, rosy cheeks -->
-        <circle cx="108" cy="134" r="4.5" fill="#242220"/>
-        <circle cx="144" cy="134" r="4.5" fill="#242220"/>
-        <circle cx="109.5" cy="132.5" r="1.4" fill="#ffffff"/>
-        <circle cx="145.5" cy="132.5" r="1.4" fill="#ffffff"/>
-        <ellipse cx="95" cy="145" rx="9" ry="5.5" fill="#ffb8c2" opacity="0.72"/>
-        <ellipse cx="157" cy="145" rx="9" ry="5.5" fill="#ffb8c2" opacity="0.72"/>
-        <ellipse cx="126" cy="141" rx="5.5" ry="3.8" fill="#242220"/>
-        <path d="M117 149 Q126 156 135 149" stroke="#242220" stroke-width="3" stroke-linecap="round" fill="none"/>
+        <!-- Cute face -->
+        <circle cx="108" cy="132" r="4.5" fill="#141821"/>
+        <circle cx="144" cy="132" r="4.5" fill="#141821"/>
+        <circle cx="109.5" cy="130.5" r="1.4" fill="#ffffff"/>
+        <circle cx="145.5" cy="130.5" r="1.4" fill="#ffffff"/>
+        <ellipse cx="95" cy="143" rx="9" ry="5.5" fill="#ff94aa" opacity="0.72"/>
+        <ellipse cx="157" cy="143" rx="9" ry="5.5" fill="#ff94aa" opacity="0.72"/>
+        <ellipse cx="126" cy="139" rx="5.5" ry="3.8" fill="#141821"/>
+        <path d="M117 147 Q126 154 135 147" stroke="#141821" stroke-width="3" stroke-linecap="round" fill="none"/>
 
-        <!-- Little front paws & back paws -->
-        <ellipse cx="98" cy="184" rx="18" ry="10" fill="#fffdf9" stroke="#242220" stroke-width="3.6"/>
-        <ellipse cx="150" cy="184" rx="18" ry="10" fill="#fffdf9" stroke="#242220" stroke-width="3.6"/>
-        <ellipse cx="218" cy="182" rx="16" ry="10" fill="#fffdf9" stroke="#242220" stroke-width="3.6"/>
+        <!-- Little paws -->
+        <ellipse cx="98" cy="182" rx="18" ry="10" fill="#edf1f7" stroke="#0c0e12" stroke-width="3.6"/>
+        <ellipse cx="150" cy="182" rx="18" ry="10" fill="#edf1f7" stroke="#0c0e12" stroke-width="3.6"/>
+        <ellipse cx="218" cy="180" rx="16" ry="10" fill="#edf1f7" stroke="#0c0e12" stroke-width="3.6"/>
 
-        <!-- Ground shadow -->
-        <ellipse cx="158" cy="198" rx="96" ry="7" fill="#242220" opacity="0.07"/>
+        <!-- Subtle neon floor shadow -->
+        <ellipse cx="158" cy="196" rx="96" ry="7" fill="#5ee694" opacity="0.10"/>
 
-        <!-- Tiny "6 GB" collar tag -->
-        <rect x="114" y="164" width="26" height="14" rx="7" fill="#e3f4e6" stroke="#242220" stroke-width="2.2"/>
-        <text x="127" y="174" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="8.5" font-weight="800" fill="#2e6b38">6GB</text>
+        <!-- Glowing 6GB collar tag -->
+        <rect x="113" y="162" width="28" height="15" rx="7.5" fill="#123123" stroke="#5ee694" stroke-width="1.8"/>
+        <text x="127" y="172.5" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="8.5" font-weight="800" fill="#5ee694">6GB</text>
       </svg>
 
-      <div class="mascot-url">prosecco-v7 / wave-d2.7.3</div>
-      <div class="mascot-caption">Build 803365513251-20261228122651 &middot; Fat-LTO v3</div>
+      <div class="mascot-url">prosecco-v7 / wave-d2.8</div>
+      <div class="mascot-caption">Build v7.0.19-gated-d2.8 &middot; x86-64-v3 Fat-LTO</div>
 
       <div class="proof-pills">
         <div class="pill green">
-          <div class="pill-num">661,702</div>
-          <div class="pill-lbl">Real frames audited across 19 runs &middot; <strong>0 crashes</strong></div>
+          <div class="pill-num">750,842</div>
+          <div class="pill-lbl">Real frames audited across 22 runs &middot; <strong>0 crashes</strong></div>
         </div>
         <div class="pill green">
-          <div class="pill-num">6.66M &rarr; 0</div>
-          <div class="pill-lbl">Short-VA constant fallbacks (<code>1,904M SECOND</code>)</div>
+          <div class="pill-num">54.5% / 71.6%</div>
+          <div class="pill-lbl">Locked &ge;29.5 &amp; &ge;28 FPS (all-time 720p highs)</div>
         </div>
         <div class="pill green">
-          <div class="pill-num">83.3 &rarr; 90.9%</div>
-          <div class="pill-lbl"><code>files</code> packing restored (<code>KEPT_OVER=2s</code>)</div>
+          <div class="pill-num">36.7 ms</div>
+          <div class="pill-lbl">Present p99 (<strong>34.0 ms</strong> under 5.85 GiB!)</div>
         </div>
         <div class="pill">
-          <div class="pill-num">71 / 71</div>
-          <div class="pill-lbl">V716_REBLUR traced + toksvig active &middot; 0 skips</div>
+          <div class="pill-num">33 / 33</div>
+          <div class="pill-lbl">Tequila v0.8.2 + Prosecco v7.5.0 ports active</div>
         </div>
       </div>
 
       <div class="honesty-box">
-        <strong>Honest 30 FPS filtering &amp; scene-weight note:</strong> Isolated only the <code>desired_fps=30</code> paced spans (<strong>39,205</strong> of 44,128 frames; the uncapped 60 FPS test averaged <strong>33.8 / 37.5 peak</strong> at 7.1k draws). D2.7.3&rsquo;s 30 FPS spans averaged <strong>6,991 draws/f</strong> (+23% vs D2.7.2&rsquo;s 5,689) and spent <strong>65% of play &gt;5.85 GiB</strong> (vs 20% in D2.7.2) &mdash; yet set new all-time records in Draw-Std (<strong>28.36</strong>), Heavy (<strong>28.14</strong>), Extreme (<strong>26.28</strong>), &gt;5.85G (<strong>27.45</strong>), and driver churn (<strong>384 ms/s</strong>), while halving worst surge hitch (1,048 &rarr; 509 ms).
+        <strong>Brutal Apples-to-Apples Reality:</strong> Under 5.85 GiB (75% of play, <code>n=66</code>), D2.8 crushed D2.7.4 by <strong>+0.82 paired FPS</strong> (<strong>29.36</strong> vs 28.54) and <strong>&minus;7.5 ms p99</strong> (34.0 vs 41.5 ms), with <strong>0 runtime <code>at_once</code></strong>, <strong>&minus;2.4 GiB</strong> boot RAM, <strong>61.7%</strong> RT/DS repromotes &amp; <strong>88.8 ms</strong> worst mid-play hitch. <strong>Caveat:</strong> entering dense Vice City (<code>&gt;5.85 GiB</code>, <code>n=22</code>, peak <code>9.5k</code> draws / <code>6,254M</code>) dipped to <code>22.9&ndash;24.9 FPS</code> (<strong>26.64</strong> avg vs 26.83 paired D2.7.4 / 28.43 paired D2.7.3) &mdash; 100% GPU-bound (<code>108.6 ms</code> worked / <code>0 ms</code> idle) from 6 GB PCIe overflow + <code>V72_HF29</code> (<code>301,794</code> full BLAS rebuilds) + <code>16&times; AF</code> on 291 static samplers. Shorter sample (7.9m vs 38.1m).
       </div>
     </div>
   </div>
@@ -895,151 +854,96 @@
   <!-- ==================== SECTION 2: PHASE-BY-PHASE PROGRESSION ==================== -->
   <div class="section">
     <div class="section-head">
-      <h2 class="section-title">Phase-by-Phase Progression (Very First Build &rarr; Wave D2.7.3)</h2>
-      <div class="section-note">18 live milestone sessions plotted &middot; Shaded by fidelity regime so comparisons stay apples-to-apples</div>
+      <h2 class="section-title">Phase-by-Phase Progression (Very First Build &rarr; Wave D2.8)</h2>
+      <div class="section-note">20 live milestone sessions plotted &middot; Shaded by fidelity regime so comparisons stay strictly apples-to-apples</div>
     </div>
 
     <div class="chart-card">
       <div class="chart-legend">
-        <span class="leg-item"><span class="leg-line" style="background:#242220;"></span> Avg Base FPS (all &ge;2k draws)</span>
-        <span class="leg-item"><span class="leg-line" style="background:#43844c; border-top: 2px dashed #43844c; height:0;"></span> Over-VRAM (&gt;5.85 GiB) Survival FPS</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#f2efe9;"></span> Stock 6 GB Preset (tex &minus;2/&minus;1, lod 0.5, No REBLUR)</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#fff2e5;"></span> 624p Full Fidelity (100% + REBLUR)</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:#e7f6ea;"></span> Pure 720p DLSS Quality (K) &middot; FG OFF &middot; 100% Series S+</span>
+        <span class="leg-item"><span class="leg-line" style="background:#eef2f8;"></span> Avg Base FPS (all &ge;2k draws)</span>
+        <span class="leg-item"><span class="leg-line" style="background:#5ee694; border-top: 2px dashed #5ee694; height:0;"></span> Over-VRAM (&gt;5.85 GiB) Survival FPS</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:rgba(160,170,190,0.12);"></span> Stock 6 GB Preset (tex &minus;2/&minus;1, lod 0.5, No REBLUR)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:rgba(247,197,102,0.10);"></span> 624p Full Fidelity (100% + REBLUR)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:rgba(94,230,148,0.11);"></span> Pure 720p DLSS Quality (K) &middot; FG OFF &middot; 100% Series S+</span>
       </div>
 
-      <!-- Exact coordinate-plotted SVG chart across 18 milestones (step = 72.7px from x=66 to x=1301.9) -->
-      <!-- Plot y(fps) = 248 - (fps - 14) * 11.25 -->
-      <svg viewBox="0 0 1340 294" width="100%" height="294" xmlns="http://www.w3.org/2000/svg" style="display:block;">
-        <!-- Regime background bands -->
-        <rect x="44" y="14" width="276" height="240" rx="8" fill="#f2efe9" opacity="0.85"/>
-        <rect x="324" y="14" width="508" height="240" rx="8" fill="#fff2e5" opacity="0.72"/>
-        <rect x="836" y="14" width="492" height="240" rx="8" fill="#e7f6ea" opacity="0.82"/>
+      <!-- Exact coordinate-plotted SVG chart across 20 milestones (step = 66.0px from x=62 to x=1316) -->
+      <svg viewBox="0 0 1356 294" width="100%" height="294" xmlns="http://www.w3.org/2000/svg" style="display:block;">
+        <!-- Regime dark tinted bands -->
+        <rect x="42" y="14" width="250" height="240" rx="8" fill="rgba(160,170,190,0.08)"/>
+        <rect x="296" y="14" width="458" height="240" rx="8" fill="rgba(247,197,102,0.075)"/>
+        <rect x="758" y="14" width="584" height="240" rx="8" fill="rgba(94,230,148,0.085)"/>
 
-        <!-- Regime tiny titles cleanly above 30 FPS line -->
-        <text x="54" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.0" font-weight="800" fill="#7a746c">STOCK 6GB PRESET (LOD 0.5 / NO REBLUR)</text>
-        <text x="334" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.0" font-weight="800" fill="#a86d31">624P FULL FIDELITY + NRD REBLUR (MIXED FG &rarr; FG OFF)</text>
-        <text x="846" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="10.0" font-weight="800" fill="#2e6b38">PURE 720P DLSS QUALITY (K) &middot; FG OFF &middot; 100% FULL</text>
+        <!-- Regime titles -->
+        <text x="52" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="9.6" font-weight="800" fill="#8f9bb0">STOCK 6GB PRESET (LOD 0.5 / NO REBLUR)</text>
+        <text x="306" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="9.6" font-weight="800" fill="#e6b65e">624P FULL FIDELITY + NRD REBLUR (MIXED FG &rarr; FG OFF)</text>
+        <text x="768" y="31" font-family="Plus Jakarta Sans, sans-serif" font-size="9.6" font-weight="800" fill="#5ee694">PURE 720P DLSS QUALITY (K) &middot; FG OFF &middot; 100% SERIES S+ FULL</text>
 
         <!-- Horizontal grid lines -->
-        <g stroke="#ded8ce" stroke-width="1" stroke-dasharray="3,4">
-          <line x1="44" y1="68" x2="1328" y2="68" stroke="#43844c" stroke-opacity="0.50" stroke-dasharray="5,4"/>
-          <line x1="44" y1="90.5" x2="1328" y2="90.5"/>
-          <line x1="44" y1="113" x2="1328" y2="113"/>
-          <line x1="44" y1="135.5" x2="1328" y2="135.5"/>
-          <line x1="44" y1="158" x2="1328" y2="158"/>
-          <line x1="44" y1="180.5" x2="1328" y2="180.5"/>
-          <line x1="44" y1="225.5" x2="1328" y2="225.5"/>
+        <g stroke="rgba(255,255,255,0.09)" stroke-width="1" stroke-dasharray="3,4">
+          <line x1="42" y1="68" x2="1342" y2="68" stroke="#5ee694" stroke-opacity="0.45" stroke-dasharray="5,4"/>
+          <line x1="42" y1="90.5" x2="1342" y2="90.5"/>
+          <line x1="42" y1="113" x2="1342" y2="113"/>
+          <line x1="42" y1="135.5" x2="1342" y2="135.5"/>
+          <line x1="42" y1="158" x2="1342" y2="158"/>
+          <line x1="42" y1="180.5" x2="1342" y2="180.5"/>
+          <line x1="42" y1="225.5" x2="1342" y2="225.5"/>
         </g>
 
         <!-- Y-axis labels -->
-        <g font-family="Plus Jakarta Sans, sans-serif" font-size="11" font-weight="700" fill="#8a847c" text-anchor="end">
-          <text x="38" y="71.5" fill="#43844c">30</text>
-          <text x="38" y="94">28</text>
-          <text x="38" y="116.5">26</text>
-          <text x="38" y="139">24</text>
-          <text x="38" y="161.5">22</text>
-          <text x="38" y="184">20</text>
-          <text x="38" y="229">16</text>
+        <g font-family="Plus Jakarta Sans, sans-serif" font-size="11" font-weight="700" fill="#7f8aa0" text-anchor="end">
+          <text x="36" y="71.5" fill="#5ee694">30</text>
+          <text x="36" y="94">28</text>
+          <text x="36" y="116.5">26</text>
+          <text x="36" y="139">24</text>
+          <text x="36" y="161.5">22</text>
+          <text x="36" y="184">20</text>
+          <text x="36" y="229">16</text>
         </g>
 
-        <!-- Over-VRAM >5.85G Survival Line (dashed green) -->
-        <polyline fill="none" stroke="#43844c" stroke-width="2.4" stroke-dasharray="6,4" stroke-linejoin="round"
-          points="66,173.3 284.1,111.7 356.8,148.3 429.5,112.0 502.2,120.7 574.9,148.4 647.6,86.9 720.3,110.6 793,141.8 865.7,157.6 938.4,103.3 1011.1,101.8 1083.8,243.2 1156.5,104.7 1229.2,106.5 1301.9,96.7"/>
+        <!-- Over-VRAM >5.85G Survival Line -->
+        <polyline fill="none" stroke="#5ee694" stroke-width="2.4" stroke-dasharray="6,4" stroke-linejoin="round" points="62,173.3 260,111.6 326,148.3 392,112.0 458,120.6 524,148.4 590,86.9 656,110.6 722,141.8 788,157.6 854,103.3 920,101.8 986,243.2 1052,104.7 1118,106.5 1184,96.7 1250,99.6 1316,105.8"/>
 
-        <!-- Avg Base FPS Line (bold charcoal) -->
-        <polyline fill="none" stroke="#242220" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"
-          points="66,93.7 138.7,78.5 211.4,82.0 284.1,94.8 356.8,123.1 429.5,106.5 502.2,102.0 574.9,126.7 647.6,76.6 720.3,87.9 793,114.8 865.7,124.0 938.4,93.9 1011.1,91.2 1083.8,113.6 1156.5,99.6 1229.2,85.6 1301.9,90.3"/>
+        <!-- Avg Base FPS Line -->
+        <polyline fill="none" stroke="#eef2f8" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" points="62,93.7 128,78.5 194,81.9 260,94.8 326,123.1 392,106.5 458,102.0 524,126.7 590,76.6 656,87.9 722,114.8 788,124.0 854,93.9 920,91.2 986,113.6 1052,99.6 1118,85.5 1184,90.3 1250,86.3 1316,82.8"/>
 
-        <!-- Over-VRAM dots -->
-        <g fill="#43844c" stroke="#fdfcfa" stroke-width="1.6">
-          <circle cx="66" cy="173.3" r="4"/>
-          <circle cx="284.1" cy="111.7" r="3.6"/>
-          <circle cx="356.8" cy="148.3" r="3.6"/>
-          <circle cx="429.5" cy="112.0" r="3.6"/>
-          <circle cx="502.2" cy="120.7" r="3.6"/>
-          <circle cx="574.9" cy="148.4" r="3.6"/>
-          <circle cx="647.6" cy="86.9" r="3.6"/>
-          <circle cx="720.3" cy="110.6" r="3.6"/>
-          <circle cx="793" cy="141.8" r="3.6"/>
-          <circle cx="865.7" cy="157.6" r="4.2"/>
-          <circle cx="938.4" cy="103.3" r="4.2"/>
-          <circle cx="1011.1" cy="101.8" r="4.2"/>
-          <circle cx="1083.8" cy="243.2" r="4.8" fill="#c54b50"/>
-          <circle cx="1156.5" cy="104.7" r="4.2"/>
-          <circle cx="1229.2" cy="106.5" r="4.2"/>
-          <circle cx="1301.9" cy="96.7" r="5.4" fill="#2e6b38" stroke="#ffffff" stroke-width="2"/>
-        </g>
-
-        <!-- Avg FPS dots -->
-        <g fill="#242220" stroke="#fdfcfa" stroke-width="1.8">
-          <circle cx="66" cy="93.7" r="4.5"/>
-          <circle cx="138.7" cy="78.5" r="4"/>
-          <circle cx="211.4" cy="82.0" r="4"/>
-          <circle cx="284.1" cy="94.8" r="4"/>
-          <circle cx="356.8" cy="123.1" r="4.5"/>
-          <circle cx="429.5" cy="106.5" r="4"/>
-          <circle cx="502.2" cy="102.0" r="4"/>
-          <circle cx="574.9" cy="126.7" r="4.5" fill="#c54b50"/>
-          <circle cx="647.6" cy="76.6" r="4.5"/>
-          <circle cx="720.3" cy="87.9" r="4"/>
-          <circle cx="793" cy="114.8" r="4.5" fill="#c54b50"/>
-          <circle cx="865.7" cy="124.0" r="4.5"/>
-          <circle cx="938.4" cy="93.9" r="4.5"/>
-          <circle cx="1011.1" cy="91.2" r="4.5"/>
-          <circle cx="1083.8" cy="113.6" r="4.5" fill="#c54b50"/>
-          <circle cx="1156.5" cy="99.6" r="4.5" fill="#c9861f"/>
-          <circle cx="1229.2" cy="85.6" r="4.8" fill="#242220"/>
-          <circle cx="1301.9" cy="90.3" r="6.2" fill="#2e6b38" stroke="#ffffff" stroke-width="2.4"/>
-        </g>
+        <!-- Dots -->
+        <g><circle cx="62" cy="173.3" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="260" cy="111.6" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="326" cy="148.3" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="392" cy="112.0" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="458" cy="120.6" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="524" cy="148.4" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="590" cy="86.9" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="656" cy="110.6" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="722" cy="141.8" r="3.5" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="788" cy="157.6" r="4.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="854" cy="103.3" r="4.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="920" cy="101.8" r="4.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="986" cy="243.2" r="4.8" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.8"/><circle cx="1052" cy="104.7" r="4.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="1118" cy="106.5" r="4.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="1184" cy="96.7" r="4.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="1250" cy="99.6" r="4.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.5"/><circle cx="1316" cy="105.8" r="5.0" fill="#5ee694" stroke="#0c0e12" stroke-width="2"/></g>
+        <g><circle cx="62" cy="93.7" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="128" cy="78.5" r="3.9" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="194" cy="81.9" r="3.9" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="260" cy="94.8" r="3.9" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="326" cy="123.1" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="392" cy="106.5" r="3.9" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="458" cy="102.0" r="3.9" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="524" cy="126.7" r="4.6" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.8"/><circle cx="590" cy="76.6" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="656" cy="87.9" r="3.9" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="722" cy="114.8" r="4.6" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.8"/><circle cx="788" cy="124.0" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="854" cy="93.9" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="920" cy="91.2" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="986" cy="113.6" r="4.6" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.8"/><circle cx="1052" cy="99.6" r="4.5" fill="#f7c566" stroke="#0c0e12" stroke-width="1.8"/><circle cx="1118" cy="85.5" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="1184" cy="90.3" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="1250" cy="86.3" r="4.5" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.8"/><circle cx="1316" cy="82.8" r="6.4" fill="#5ee694" stroke="#ffffff" stroke-width="2.4"/></g>
 
         <!-- Clean non-overlapping callout annotations -->
-        <g font-family="Plus Jakarta Sans, sans-serif" font-size="10.2" font-weight="700">
-          <text x="66" y="191" text-anchor="middle" fill="#43844c">20.6</text>
-          <text x="66" y="83" text-anchor="middle" fill="#242220">27.7</text>
+        <g font-family="Plus Jakarta Sans, sans-serif" font-size="9.9" font-weight="700">
+          <text x="62" y="191" text-anchor="middle" fill="#5ee694">20.6</text>
+          <text x="62" y="83" text-anchor="middle" fill="#eef2f8">27.7</text>
 
-          <text x="356.8" y="139" text-anchor="middle" fill="#242220">25.1</text>
+          <text x="326" y="140" text-anchor="middle" fill="#eef2f8">25.1</text>
 
-          <text x="574.9" y="166" text-anchor="middle" fill="#b9484d">cliff_guard bug</text>
-          <text x="647.6" y="60" text-anchor="middle" fill="#242220">29.2 (624p FG0)</text>
+          <text x="524" y="167" text-anchor="middle" fill="#ff7b89">cliff_guard bug</text>
+          <text x="590" y="60" text-anchor="middle" fill="#eef2f8">29.2 (624p FG0)</text>
 
-          <text x="793" y="160" text-anchor="middle" fill="#b9484d">deadlock (+1G)</text>
+          <text x="722" y="160" text-anchor="middle" fill="#ff7b89">deadlock (+1G)</text>
 
-          <text x="865.7" y="174" text-anchor="middle" fill="#43844c">22.0</text>
-          <text x="865.7" y="113" text-anchor="middle" fill="#242220">25.0</text>
+          <text x="788" y="175" text-anchor="middle" fill="#5ee694">22.0</text>
+          <text x="788" y="112" text-anchor="middle" fill="#eef2f8">25.0</text>
 
-          <text x="938.4" y="79" text-anchor="middle" fill="#2e6b38">27.7 (+4.8 &gt;5.85G)</text>
-          <text x="1011.1" y="80" text-anchor="middle" fill="#242220">27.9</text>
+          <text x="854" y="78" text-anchor="middle" fill="#5ee694">27.7 (+4.8 &gt;5.85G)</text>
+          <text x="920" y="80" text-anchor="middle" fill="#eef2f8">27.9</text>
 
-          <text x="1072" y="246" text-anchor="end" fill="#b9484d">4.5 FPS lockup (14.4 avg) &rarr;</text>
-          <text x="1156.5" y="124" text-anchor="middle" fill="#a66c14">blind SpillGuard</text>
+          <text x="974" y="246" text-anchor="end" fill="#ff7b89">4.5 FPS lockup (14.4 avg) &rarr;</text>
+          <text x="1052" y="124" text-anchor="middle" fill="#f7c566">blind SpillGuard</text>
 
-          <text x="1224" y="74" text-anchor="middle" fill="#242220">28.4</text>
-          <text x="1320" y="57" text-anchor="end" font-size="11.6" fill="#2e6b38">28.36 draw-std (7k d)</text>
-          <line x1="1301.9" y1="62" x2="1301.9" y2="81" stroke="#2e6b38" stroke-width="1.5"/>
-          <text x="1301.9" y="122" text-anchor="middle" fill="#2e6b38">27.45*</text>
+          <text x="1118" y="74" text-anchor="middle" fill="#eef2f8">28.4</text>
+          <text x="1184" y="78" text-anchor="middle" fill="#b9c2d3">28.0</text>
+          <text x="1250" y="74" text-anchor="middle" fill="#b9c2d3">28.4</text>
+
+          <text x="1336" y="54" text-anchor="end" font-size="11.2" fill="#5ee694">28.68 avg / 36.7ms p99!</text>
+          <line x1="1316" y1="59" x2="1316" y2="75" stroke="#5ee694" stroke-width="1.6"/>
+          <text x="1316" y="124" text-anchor="middle" fill="#5ee694">26.6</text>
         </g>
 
         <!-- X-axis labels -->
-        <g font-family="Plus Jakarta Sans, sans-serif" font-size="10.0" font-weight="700" fill="#5e5952" text-anchor="middle">
-          <text x="66" y="274">Stock F1</text>
-          <text x="138.7" y="274">Stock F2</text>
-          <text x="211.4" y="274">Phase 0</text>
-          <text x="284.1" y="274">Pre-7.0</text>
-          <text x="356.8" y="274">P7.0</text>
-          <text x="429.5" y="274">Wave A</text>
-          <text x="502.2" y="274">Wave B</text>
-          <text x="574.9" y="274">Wave C</text>
-          <text x="647.6" y="274">Pre-D</text>
-          <text x="720.3" y="274">Wave D1</text>
-          <text x="793" y="274">Wave D2</text>
-          <text x="865.7" y="274">D2.4</text>
-          <text x="938.4" y="274">D2.5</text>
-          <text x="1011.1" y="274">D2.6</text>
-          <text x="1083.8" y="274">D2.7</text>
-          <text x="1156.5" y="274">D2.7.1</text>
-          <text x="1229.2" y="274">D2.7.2</text>
-          <text x="1301.9" y="274" fill="#2e6b38" font-size="10.8">D2.7.3</text>
+        <g font-family="Plus Jakarta Sans, sans-serif" font-size="9.5" font-weight="700" fill="#8c96aa" text-anchor="middle">
+          <text x="62" y="274">Stock F1</text><text x="128" y="274">Stock F2</text><text x="194" y="274">Phase 0</text><text x="260" y="274">Pre-7.0</text><text x="326" y="274">P7.0</text><text x="392" y="274">Wave A</text><text x="458" y="274">Wave B</text><text x="524" y="274">Wave C</text><text x="590" y="274">Pre-D</text><text x="656" y="274">Wave D1</text><text x="722" y="274">Wave D2</text><text x="788" y="274">D2.4</text><text x="854" y="274">D2.5</text><text x="920" y="274">D2.6</text><text x="986" y="274">D2.7</text><text x="1052" y="274">D2.7.1</text><text x="1118" y="274">D2.7.2</text><text x="1184" y="274">D2.7.3</text><text x="1250" y="274">D2.7.4</text><text x="1316" y="274" fill="#5ee694" font-size="10.8" font-weight="800">D2.8</text>
         </g>
       </svg>
     </div>
@@ -1056,7 +960,7 @@
           <th>p99</th>
           <th>CPU Rec</th>
           <th>Longs/10k</th>
-          <th>Driver ms/s</th>
+          <th>Drv Avg</th>
           <th>Honest Engineering Outcome</th>
         </tr>
       </thead>
@@ -1070,7 +974,7 @@
           <td>46.0</td>
           <td>17.0</td>
           <td>61.7</td>
-          <td>988</td>
+          <td>988*</td>
           <td><span class="tag tag-base">BASELINE</span> Downgraded 6 GB preset (half draw dist, no REBLUR); 639 SL warns, 4.87s PSO wait.</td>
         </tr>
         <tr class="row-era">
@@ -1082,7 +986,7 @@
           <td>34.0</td>
           <td>16.0</td>
           <td>16.3</td>
-          <td>156</td>
+          <td>156*</td>
           <td><span class="tag tag-base">STOCK FG0</span> Stayed &lt;5.15G only via lod 0.5 + tex &minus;1 + no REBLUR; 60.8% space density.</td>
         </tr>
         <tr>
@@ -1094,7 +998,7 @@
           <td>38.6</td>
           <td>22.9</td>
           <td>17.8</td>
-          <td>223</td>
+          <td>223*</td>
           <td><span class="tag tag-win">ZERO-CODE</span> XeSS FG eliminated all 639 Streamline VRAM warns; still tex &minus;2 / no REBLUR.</td>
         </tr>
         <tr>
@@ -1106,7 +1010,7 @@
           <td>46.7</td>
           <td>24.6</td>
           <td>31.2</td>
-          <td>443</td>
+          <td>443*</td>
           <td><span class="tag tag-base">FULL ANCHOR</span> 1st 100% Series S+ run (4&star; stress, 7.9k d): 0 0x80070057, 16&times; AF, 32/32 REBLUR.</td>
         </tr>
         <tr>
@@ -1118,7 +1022,7 @@
           <td>45.7</td>
           <td>23.6</td>
           <td>68.8</td>
-          <td>205</td>
+          <td>205*</td>
           <td><span class="tag tag-win">+1.9 FPS</span> Stripped stock lod 0.5 bug; space 97.8% dense; cut depth twins &minus;76% &amp; PSO wait &minus;57%.</td>
         </tr>
         <tr class="row-reg">
@@ -1130,7 +1034,7 @@
           <td>49.3</td>
           <td>22.4</td>
           <td>56.8</td>
-          <td>540</td>
+          <td>540*</td>
           <td><span class="tag tag-reg">REGRESSED</span> View cache &amp; NT-WC hit 28.4 early, then <code>cliff_guard</code> trapped 372 MiB in L0.</td>
         </tr>
         <tr>
@@ -1142,7 +1046,7 @@
           <td>34.3</td>
           <td>18.1</td>
           <td>53.1</td>
-          <td>160</td>
+          <td>160*</td>
           <td><span class="tag tag-win">BREAKTHROUGH</span> Fixed L0 cliff (&minus;750M); 70.8% locked at 624p; 9.6M tex-global prunes, 1.56M fence skips.</td>
         </tr>
         <tr>
@@ -1154,7 +1058,7 @@
           <td>42.2</td>
           <td>18.8</td>
           <td>69.3</td>
-          <td>357</td>
+          <td>357*</td>
           <td><span class="tag tag-mix">MIXED</span> &minus;85% PSO wait, &minus;193M boot, 6k UAFs saved; exposed 500ms space locks &amp; 2&times; files defrag.</td>
         </tr>
         <tr class="row-reg">
@@ -1166,43 +1070,43 @@
           <td>52.6</td>
           <td>19.7</td>
           <td>66.2</td>
-          <td>707</td>
+          <td>707*</td>
           <td><span class="tag tag-reg">DEADLOCK</span> Killed 500ms locks &amp; unlocked traced+toksvig REBLUR; <code>PAUSE_OVER</code> trapped +1 GiB!</td>
         </tr>
         <tr class="row-era">
           <td>Wave D2.4</td>
           <td><strong>100% 720p Quality K &middot; FG OFF</strong></td>
-          <td>32,400</td>
+          <td>32,550</td>
           <td>25.02 / 24.90</td>
-          <td>22.04</td>
-          <td>52.7</td>
+          <td>22.15</td>
+          <td>53.2</td>
           <td>18.7</td>
-          <td>79.6</td>
-          <td>660</td>
+          <td>79.3</td>
+          <td>274</td>
           <td><span class="tag tag-mix">720P BASE</span> Closed deadlock (&minus;332M early), &minus;91% PSO evict; broke ring cache (0) &amp; hit 5.9G wall.</td>
         </tr>
         <tr>
           <td>Wave D2.5</td>
           <td>100% 720p Quality K &middot; FG OFF</td>
-          <td>49,800</td>
+          <td>49,843</td>
           <td>27.70 / 28.60</td>
-          <td>26.86</td>
-          <td>45.0</td>
+          <td>26.87</td>
+          <td>45.5</td>
           <td>16.4</td>
           <td>58.0</td>
-          <td>410</td>
-          <td><span class="tag tag-win">+2.7/+4.8</span> Restored ring cache (128M), WDDM residency (+4.8 &gt;5.85G); <code>KEPT=4352</code> 9.6&times; PSO evict.</td>
+          <td>201</td>
+          <td><span class="tag tag-win">+2.7/+4.7</span> Restored ring cache (128M), WDDM residency (+4.7 &gt;5.85G); <code>KEPT=4352</code> 9.6&times; PSO evict.</td>
         </tr>
         <tr>
           <td>Wave D2.6</td>
           <td>100% 720p Quality K &middot; FG OFF</td>
-          <td>76,200</td>
+          <td>76,177</td>
           <td>27.94 / 28.70</td>
-          <td>27.00</td>
-          <td>44.4</td>
+          <td>26.98</td>
+          <td>45.2</td>
           <td>17.0</td>
           <td>42.9</td>
-          <td>349</td>
+          <td>149</td>
           <td><span class="tag tag-win">45m SOLID</span> Reverted KEPT=5120, <code>pin_range</code> (23&rarr;0 0x80070057); cold RT/DS ping-ponged 97.5%.</td>
         </tr>
         <tr class="row-reg">
@@ -1214,44 +1118,68 @@
           <td>42.7</td>
           <td>16.1</td>
           <td>147.8</td>
-          <td>1,583</td>
+          <td>1,583*</td>
           <td><span class="tag tag-reg">LOCKUP BUG</span> 98 native DXILs + trim_34fb crushed &lt;5.85G, but <code>space=NORMAL</code> caused 4.5 FPS lockup!</td>
         </tr>
         <tr>
           <td>Wave D2.7.1</td>
           <td>100% 720p Quality K &middot; FG OFF</td>
-          <td>28,228</td>
+          <td>28,413</td>
           <td>27.19 / 27.10</td>
           <td>26.74</td>
           <td>49.5</td>
           <td>16.4</td>
-          <td>47.1</td>
-          <td>522</td>
+          <td>46.8</td>
+          <td>261</td>
           <td><span class="tag tag-mix">FIXED LOCKUP</span> 0 asleep&ge;100ms stalls &amp; 22.3 min FPS; blind <code>used&gt;room</code> SpillGuard churned 650+ trims.</td>
         </tr>
         <tr>
           <td>Wave D2.7.2</td>
           <td>100% 720p Quality K &middot; FG OFF</td>
-          <td>47,428</td>
+          <td>47,598</td>
           <td>28.44 / 29.30</td>
           <td>26.58</td>
           <td>42.0</td>
           <td>13.7</td>
-          <td>38.4</td>
-          <td>394</td>
-          <td><span class="tag tag-win">CLOSED-LOOP</span> SpillGuard (7 trims), &minus;25% drv, 38.4 longs/10k, 27.95 draw-std (5.7k avg draws).</td>
+          <td>38.2</td>
+          <td>168</td>
+          <td><span class="tag tag-win">CLOSED-LOOP</span> SpillGuard (7 trims), &minus;36% drv, 38.2 longs/10k, 27.95 draw-std (5.7k avg draws).</td>
         </tr>
-        <tr class="row-latest">
+        <tr>
           <td>Wave D2.7.3</td>
-          <td><strong>720p Quality K &middot; 30 FPS Segs</strong></td>
+          <td>720p Quality K &middot; 30 FPS Segs</td>
           <td>39,205</td>
           <td>28.02 / 28.55</td>
           <td>27.45</td>
           <td>45.7</td>
           <td>16.2</td>
           <td>53.3</td>
-          <td>384</td>
-          <td><span class="tag tag-win">RECORD 28.36</span> 4/4 tweaks verified: 28.36 draw-std, +1.5 Heavy, 27.45 &gt;5.85G, 0 short fallbacks, 90.9% files!</td>
+          <td>168</td>
+          <td><span class="tag tag-win">28.36 STD</span> 4/4 tweaks verified at 7.0k draws: 28.36 draw-std, 27.45 &gt;5.85G, 0 short fallbacks, 90.9% files.</td>
+        </tr>
+        <tr>
+          <td>Wave D2.7.4</td>
+          <td>100% 720p Quality K &middot; 38.1m</td>
+          <td>68,500</td>
+          <td>28.37 / 29.00</td>
+          <td>27.19</td>
+          <td>42.1</td>
+          <td>13.6</td>
+          <td>26.1</td>
+          <td>108</td>
+          <td><span class="tag tag-win">38M MARATHON</span> All-time lowest longs (26.1/10k), 13.6ms CPU rec, 108ms/s true drv avg; 300f cold RT/DS bumped repromotes 82.9%.</td>
+        </tr>
+        <tr class="row-latest">
+          <td>Wave D2.8</td>
+          <td><strong>100% 720p Qual K &middot; v7.0.19</strong></td>
+          <td>13,506</td>
+          <td>28.68 / 29.85</td>
+          <td>26.64</td>
+          <td>36.7</td>
+          <td>15.0</td>
+          <td>38.5*</td>
+          <td>142</td>
+          <td><span class="tag tag-win">NEW RECORD</span> 28.62 draw-std, 36.7ms p99, 54.5% locked, 0 runtime <code>at_once</code>, 3.0 making-tex, 61.7% RT/DS, &minus;2.4G RAM, 88.8ms max mid-play!</td>
         </tr>
       </tbody>
     </table>
@@ -1261,7 +1189,7 @@
   <div class="section">
     <div class="section-head">
       <h2 class="section-title">All Major Systems &amp; Changes &mdash; Honest Engineering Scorecard</h2>
-      <div class="section-note">Zero hype &middot; Every system graded strictly by live log telemetry across 19 sessions</div>
+      <div class="section-note">Zero hype &middot; Every system graded strictly by live log telemetry across 22 sessions (750,842 frames)</div>
     </div>
 
     <div class="verdict-grid">
@@ -1272,13 +1200,12 @@
           <div class="v-card-title">Verified Wins (Worked &amp; Kept)</div>
         </div>
         <ul class="v-list">
-          <li><strong>5-Tier WDDM Residency + MAX Every-Draw Pins (D2.5.3 / D2.7.1):</strong> Pinned 242M frame arena, BVH, <code>views.tables</code>, <code>kept</code>, <code>Mapped</code> at MAX; <code>space</code> HIGH; <code>files</code> LOW; cold RT/DS MIN. <span class="v-metric">+6.81 FPS &gt;5.85G vs Stock, 0 permanent lockups up to 7.29 GiB</span>.</li>
-          <li><strong>98/122 Native DXIL Overrides + <code>trim_34fb</code> + Async Compute Lending (D2.7):</strong> BLAKE3-verified overrides without pack rebuild; halved GI resolve waste. <span class="v-metric">&minus;2.8 to &minus;5.5 ms draw-matched CPU rec, &minus;36% PSO load</span>.</li>
-          <li><strong>Ring View Cache + Tex-Global &amp; RAR Barrier Pruning (C2 / D2.5.1):</strong> <span class="v-metric">26.5M/10k ring hits, &minus;59% transient one-draw views</span>, 4.5M+ redundant barriers stripped.</li>
-          <li><strong><code>KEPT=5120</code> + <code>direct_idle</code> + 5-Worker Streaming + <code>FINER SPEED</code> (D1 / D2.4):</strong> <span class="v-metric">&minus;91&ndash;94% PSO draw wait, &minus;45&ndash;76% peak tex wait, &minus;193 MiB boot</span>.</li>
-          <li><strong>Upgraded NRD REBLUR + 16&times; AF + Soft MipBias + <code>6 GB Series S 1:1</code> Preset (P7.0 / D2.7.3):</strong> Full native draw distance + <span class="v-metric">71/71 traced+toksvig REBLUR + auto Play env defaults</span>.</li>
-          <li><strong>Closed-Loop <code>SpillGuard</code> + Calm Reset + Multi-Pool Trim + <code>KEPT=2s</code> (D2.7.2&ndash;D2.7.3):</strong> <span class="v-metric">Backoff relaxed 384&rarr;128M, multi-pool freed 4&ndash;24M (files=0), files 83.3&rarr;90.9%, 384 ms/s drv</span>.</li>
-          <li><strong><code>space::SECOND=1,904 MiB</code> + <code>pin_range()</code> + Off-Lock Alloc + NT-WC (D2.6 / D2.7.3):</strong> <span class="v-metric">6.66M &rarr; 0 short-VA fallbacks, 97.9% space dense, 0 0x80070057</span>.</li>
+          <li><strong>Wave D2.8 Full 33-Item Upstream Port (Tequila v0.8.2 + Prosecco v7.5.0):</strong> Lock-free <code>space</code> bitmaps + <code>map_groups</code>, static <code>files</code> mip schedules, <code>NtGetNextThread</code> (~500&times; faster), 8-shard PSO + 4-set MRU, <code>D3+C5</code> O(1) read overtake + helpers, <code>C7</code> DiscardVirtualMemory, <code>W0</code> 600f RT/DS, <code>ROAD_TILES</code>, 16&times; static AF &amp; 10m tree crossfade. <span class="v-metric">28.62 draw-std, 36.7ms p99, +0.82 paired &le;5.85G, 0 runtime at_once, &minus;2.4 GiB boot RAM, 29ms max read, 61.7% RT/DS</span>.</li>
+          <li><strong>5-Tier WDDM Residency + MAX Every-Draw Pins (D2.5.3 / D2.7.1):</strong> Pinned 242M frame arena, BVH, <code>views.tables</code>, <code>kept</code>, <code>Mapped</code> at MAX; <code>space</code> HIGH; <code>files</code> LOW; cold RT/DS MIN. <span class="v-metric">+6.0&ndash;6.8 FPS &gt;5.85G vs Stock, 0 permanent lockups</span>.</li>
+          <li><strong>Streaming &amp; Heap Recycling Suite (D2.7.4 + D2.8 <code>D1/D4</code>):</strong> Grave recycle-before-fill, no-grow defrag, 16M over-budget heaps, <code>pc-files-drop</code>, <code>space</code> gone-heap recycling. <span class="v-metric">making-tex 15.3 &rarr; 3.0/10k (record), 91.9% files &middot; 96.4% space</span>.</li>
+          <li><strong>Zero-Margin <code>multi_pool</code> <code>SpillGuard</code> (D2.7.2&ndash;D2.7.4):</strong> 0 trims &le;5,920M, clean multi-pool surge cascades; worst mid-play hitch <span class="v-metric">1,048 &rarr; 509 &rarr; 351.8 &rarr; 88.8 ms</span>.</li>
+          <li><strong>98+8 Native DXIL Overrides + <code>ROAD_TILES</code> + <code>trim_34fb</code> + 16&times; Static AF:</strong> <span class="v-metric">152ms/10k PSO wait (&minus;96.9% vs Stock)</span>, crisp road gradients, 21/21 <code>traced+toksvig</code> REBLUR.</li>
+          <li><strong>Ring View Cache + Barrier Bloom &amp; Tex-Global Pruning (C2 / D2.5 / D2.8 <code>A13</code>):</strong> <span class="v-metric">27.1M/10k ring hits, 3.3M/10k tex-global prunes</span>, zero leaks.</li>
         </ul>
       </div>
 
@@ -1286,14 +1213,13 @@
       <div class="v-card mixed">
         <div class="v-card-head">
           <span class="v-dot"></span>
-          <div class="v-card-title">Remaining Headroom / Minor Caveats</div>
+          <div class="v-card-title">Honest Caveats &amp; Heavy Vice City Floor</div>
         </div>
         <ul class="v-list">
-          <li><strong><code>multi_pool</code> Trigger Margin (<code>phys + 128 MiB</code>):</strong> Trims #1&ndash;4 at 5,924&ndash;6,026 MiB still saw <code>files_mib=0</code> until crossing 6,048 MiB (where multi-pool immediately freed 4&ndash;24 MiB of <code>space</code>/<code>tex</code> empties).</li>
-          <li><strong>7.0+ GiB Zone-Load Spikes (<code>F39,362</code>, 7,033 MiB):</strong> Worst hitch was <span class="v-metric">halved from 1,048 ms &rarr; 509 ms</span> (429.9 ms asleep) with instant recovery, but massive multi-GB world loads on 6 GB still briefly touch PCIe.</li>
-          <li><strong>Heavy-City Texture Creation (<code>making textures</code>):</strong> At 7.0k draws &amp; 65% &gt;5.85G, <code>making textures</code> longs rose to <span class="v-metric">15.3/10k (max 68.2 ms)</span> vs 5.5/10k in lighter D2.7.2 &mdash; pure 7k-draw streaming pressure.</li>
-          <li><strong>Extreme Scene Floor (8.5k&ndash;12.6k draws):</strong> Lifted to <span class="v-metric">26.28 avg / 26.05 med</span> (+1.21 vs D2.7.2), with <code>Heavy &le;5.5G</code> locked <strong>29.94/30.00</strong>; only 8.5k+ draws &gt;6.2G dip to ~25.0 FPS.</li>
-          <li><strong>Views Zombie Reaper (D2.6.2):</strong> <span class="v-metric">0 reaped</span> across 196k frames; GTA VI retires slots itself (0-cost safety net only).</li>
+          <li><strong>Dense Vice City <code>&gt;5.85 GiB</code> Dip (22.9&ndash;24.9 FPS):</strong> Entering heavy Vice City (<code>8.5k&ndash;9.5k</code> draws, peak <code>6,254M</code> VRAM) hit <span class="v-metric">26.64 avg &gt;5.85G</span> (&minus;0.19 vs paired D2.7.4, &minus;1.79 vs paired D2.7.3). <code>A19</code> <code>hitch:</code> proved 100% pure GPU work (<code>108.6 ms</code> worked, <code>0.0 ms</code> idle) &mdash; 6 GB GDDR6 overflow + heavier RT/AF shading. Still best 720p min floor (<span class="v-metric">22.90 FPS</span>).</li>
+          <li><strong><code>C6</code> <code>V72_HF29</code> NVIDIA BLAS Rebuild Guard Trade-off:</strong> Intercepted all <span class="v-metric">301,794</span> refits into full BLAS rebuilds (<code>refit=0</code>) &mdash; prevented NVIDIA <code>0xb</code> RT crashes &amp; cut BVH RAM <span class="v-metric">210 &rarr; 156 MiB (&minus;54M)</span> + 466k packed index reuses, but 8&times; more full BVH builds likely explains part of the &gt;5.85G delta (testable via <code>PROSECCO_HF29_RT_GUARD=0</code>).</li>
+          <li><strong><code>A4</code> 16&times; Static AF + <code>ROAD_TILES</code> Bandwidth Cost:</strong> Higher fidelity across 291 static shader samplers is free below 5.85G (29.36 FPS!), but amplifies PCIe traffic once VRAM spills past 5,920 MiB.</li>
+          <li><strong><code>A10</code> <code>ReadSet</code> Counter &amp; 7.9-Min Sample Length:</strong> Logged <code>0 buffer SRVs reused</code> (audit fast-path counter next); 13.5k-frame run amortizes fixed boot longs (3 boot &ge;80ms) over fewer frames (38.5 total / 32.6 gameplay longs/10k).</li>
         </ul>
       </div>
 
@@ -1304,13 +1230,13 @@
           <div class="v-card-title">Backfired &amp; Reverted / Fixed</div>
         </div>
         <ul class="v-list">
-          <li><strong><code>LARP_SPACE_DEALT_NORMAL</code> Default-ON (D2.7.0):</strong> Demoted 1.68G active <code>space</code> heaps + <code>near()</code> to NORMAL &rarr; WDDM evicted even-frame buffers to System RAM, causing <span class="v-metric">permanent 4.5 FPS lockup</span>. Reverted to opt-in in D2.7.1.</li>
-          <li><strong>Blind <code>used &gt; room</code> <code>SpillGuard</code> (D2.7.1):</strong> Fired <span class="v-metric">&gt;650 trims in 17 min</span> (every 1.15s in normal 5.4&ndash;5.9G play), spiking driver threads to 1,398 ms/s and costing &minus;1.3 FPS. Replaced in D2.7.2.</li>
-          <li><strong><code>PAUSE_OVER=256M</code> Compactor Pause (D2):</strong> Positive-feedback VRAM deadlock shut both compactors off above 5.4G, trapping <span class="v-metric">+850&ndash;1,050 MiB dead slack</span>. Removed in D2.4.</li>
-          <li><strong><code>KEPT_SMALL_VRAM=4,352</code> (D2.5):</strong> Cut only &minus;19 MiB <code>OTHER</code> VRAM while exploding PSO evictions <span class="v-metric">9.6&times; (21 &rarr; 202/10k)</span> and PSO wait 3.9&times;. Reverted to 5,120 in D2.6.</li>
-          <li><strong>Over-Strict <code>transient_cached</code> (D2.4):</strong> Collapsed ring view cache <span class="v-metric">29.3M &rarr; 0</span> and nearly doubled one-draw views (+91%). Fixed in D2.5.1.</li>
-          <li><strong>180f / <code>short</code> Cold RT/DS &amp; Burst Compaction (D2.6):</strong> Caused <span class="v-metric">97.5% demote/promote ping-pong</span> (2,262/2,205) and 1,422 ms/s driver spikes under 5.15G. Fixed to 600f / <code>over</code>-only in D2.7.</li>
-          <li><strong><code>cliff_guard</code> L0 Eviction Trap (Wave C):</strong> Trapped <span class="v-metric">372 MiB</span> in System RAM after min 8 (23.4 FPS). Fixed in Pre-D.</li>
+          <li><strong><code>300 f</code> Over-Phys Cold RT/DS (D2.7.4 &rarr; Fixed D2.8 <code>W0</code>):</strong> Tightening 600 &rarr; 300f bumped repromotes <span class="v-metric">75% &rarr; 82.9%</span>. Reverted to 600f in D2.8 &rarr; dropped straight to record-low <span class="v-metric">61.7%</span>!</li>
+          <li><strong><code>LARP_SPACE_DEALT_NORMAL</code> Default-ON (D2.7.0):</strong> Demoted 1.68G active <code>space</code> heaps to NORMAL &rarr; WDDM evicted even-frame buffers to System RAM, causing <span class="v-metric">4.5 FPS lockup</span>. Reverted to opt-in in D2.7.1.</li>
+          <li><strong>Blind <code>used &gt; room</code> <code>SpillGuard</code> (D2.7.1):</strong> Fired <span class="v-metric">&gt;650 trims in 17 min</span>, spiking driver churn to 1,398 ms/s (&minus;1.3 FPS). Replaced with physical-VRAM closed-loop guard in D2.7.2.</li>
+          <li><strong><code>PAUSE_OVER=256M</code> Compactor Deadlock (D2):</strong> Positive-feedback trap shut both compactors off above 5.4G, holding <span class="v-metric">+1 GiB dead slack</span>. Removed in D2.4.</li>
+          <li><strong><code>KEPT_SMALL_VRAM=4,352</code> (D2.5):</strong> Saved only 19 MiB while exploding PSO evictions <span class="v-metric">9.6&times;</span>. Reverted to 5,120 in D2.6.</li>
+          <li><strong>Over-Strict <code>transient_cached</code> (D2.4) &amp; <code>2ee026ab</code> Mesh Flicker:</strong> Ring cache broke (29.3M &rarr; 0, fixed D2.5.1); flickering mesh override disabled by default in D2.8 (<code>A1</code>).</li>
+          <li><strong><code>cliff_guard</code> L0 Eviction Trap (Wave C):</strong> Trapped <span class="v-metric">372 MiB</span> in System RAM after min 8. Fixed in Pre-D.</li>
         </ul>
       </div>
     </div>
@@ -1318,7 +1244,7 @@
     <!-- ==================== BOTTOM STRIP: DRAW-BAND APPLES-TO-APPLES + NEXT TUNING ==================== -->
     <div class="bottom-strip">
       <div class="mini-card">
-        <div class="mini-title">Pure 720p DLSS Quality (K) FG-OFF &mdash; Draw-Standardized Comparison</div>
+        <div class="mini-title">Pure 720p DLSS Quality (K) FG-OFF &mdash; Draw-Standardized Matrix</div>
         <table class="mini-table">
           <thead>
             <tr>
@@ -1327,8 +1253,8 @@
               <th>Normal (5&ndash;7k)</th>
               <th>Heavy (7&ndash;8.5k)</th>
               <th>Extreme (8.5k+)</th>
-              <th>Draw-Std FPS</th>
-              <th>&ge;80ms / 10k</th>
+              <th>Draw-Std</th>
+              <th>p99 ms</th>
             </tr>
           </thead>
           <tbody>
@@ -1339,7 +1265,7 @@
               <td>24.26 / 23.70</td>
               <td>24.39 / 24.25</td>
               <td>25.39</td>
-              <td>30.2</td>
+              <td>53.2</td>
             </tr>
             <tr>
               <td>D2.5</td>
@@ -1348,7 +1274,7 @@
               <td>26.41 / 27.20</td>
               <td>26.20 / 25.50</td>
               <td>27.44</td>
-              <td>10.6</td>
+              <td>45.5</td>
             </tr>
             <tr>
               <td>D2.6</td>
@@ -1357,7 +1283,7 @@
               <td>26.51 / 26.60</td>
               <td>25.15 / 25.00</td>
               <td>27.92</td>
-              <td>7.3</td>
+              <td>45.2</td>
             </tr>
             <tr>
               <td>D2.7.1</td>
@@ -1366,7 +1292,7 @@
               <td>26.76 / 26.20</td>
               <td>25.55 / 25.20</td>
               <td>27.70</td>
-              <td>4.3</td>
+              <td>49.5</td>
             </tr>
             <tr>
               <td>D2.7.2</td>
@@ -1375,28 +1301,46 @@
               <td>26.63 / 26.20</td>
               <td>25.07 / 25.05</td>
               <td>27.95</td>
-              <td>5.1</td>
+              <td>42.0</td>
             </tr>
-            <tr class="hi">
+            <tr>
               <td>D2.7.3 (30p)</td>
               <td>29.30 / 30.00</td>
               <td>28.44 / 28.80</td>
               <td>28.14 / 28.40</td>
               <td>26.28 / 26.05</td>
-              <td>28.36 (Best)</td>
-              <td>6.6</td>
+              <td>28.36</td>
+              <td>45.7</td>
+            </tr>
+            <tr>
+              <td>D2.7.4 (38m)</td>
+              <td>29.67 / 30.00</td>
+              <td>28.49 / 28.90</td>
+              <td>27.14 / 27.30</td>
+              <td>25.77 / 26.00</td>
+              <td>28.16</td>
+              <td>42.1</td>
+            </tr>
+            <tr class="hi">
+              <td>D2.8 (v7.0.19)</td>
+              <td>29.87 / 30.00</td>
+              <td>29.13 / 30.00</td>
+              <td>27.63 / 28.15</td>
+              <td>26.02 / 24.80</td>
+              <td>28.62 (Best)</td>
+              <td>36.7 (Best)</td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <div class="mini-card">
-        <div class="mini-title">Wave D2.7.3 Live Verification &mdash; 4 / 4 Tunings Confirmed</div>
+        <div class="mini-title">Wave D2.8 Live Telemetry Receipts (33/33 Upstream Ports)</div>
         <ul class="next-list">
-          <li><strong>1. Calm Backoff Reset (&le;5,920M) &mdash; VERIFIED:</strong> Backoff stepped down live from <code>384M / 480p</code> (trim #7 @ 6,373M) back to <code>128M / 120p</code> (trim #8 @ 5,971M) within 60s of dropping under physical VRAM.</li>
-          <li><strong>2. Multi-Pool Surge Trim (&ge;6,048M) &mdash; VERIFIED:</strong> Freed <code>extra_mib=4, 16, 24, 12 MiB</code> across <code>textures</code> + <code>space</code> where <code>files_mib=0</code>; lifted <code>&gt;5.85G</code> to record <strong>27.45 FPS</strong> &amp; halved worst hitch (1,048 &rarr; 509 ms).</li>
-          <li><strong>3. <code>KEPT_OVER_STEADY</code> 3s &rarr; 2s &mdash; VERIFIED:</strong> Recovered <code>files</code> packing <strong>83.3% &rarr; 90.9%</strong> (157M &rarr; 94M free), lifting <code>Heavy 5.5&ndash;5.85G</code> <strong>+0.97 FPS</strong> (27.06 &rarr; 28.03) and <code>Heavy</code> overall <strong>+1.51 FPS</strong>.</li>
-          <li><strong>4. <code>space::SECOND</code> 1,792 &rarr; 1,904 MiB &mdash; VERIFIED:</strong> Confirmed <code>second_reserved_mib=1904</code> live; erased short-VA constant fallbacks <strong>6.66M &rarr; 0</strong> and raised <code>space</code> density <strong>95.1% &rarr; 97.9%</strong>.</li>
+          <li><strong>Paired <code>&le;5.85G</code> Breakout (<code>n=66</code>):</strong> Normal &le;5.5G locked <strong>29.87 / 30.00 (p99 33.8ms)</strong>; Heavy &le;5.5G jumped <strong>27.38 &rarr; 29.85 (+2.47 FPS)</strong>; Heavy 5.5&ndash;5.85G <strong>27.70 &rarr; 28.65 (+0.95 FPS)</strong>.</li>
+          <li><strong><code>W0</code> + <code>C7</code> + <code>D3/C5</code> Memory &amp; Streaming:</strong> Cold RT/DS repromote dropped <strong>82.9% &rarr; 61.7%</strong>; <code>C7</code> reclaimed <strong>2,413 MiB</strong> boot RAM to 0M WS; DirectStorage max wait halved <strong>59 &rarr; 29 ms</strong> (11,454 helper reads, 0 late).</li>
+          <li><strong><code>D4</code> + <code>D1</code> + <code>A11</code> Zero-Stall Residency:</strong> <strong>0</strong> runtime <code>space</code> <code>at_once</code> stalls (47 boot &rarr; 47 end), record-low <strong>3.0/10k</strong> <code>making textures</code>, <strong>152 ms/10k</strong> PSO wait (<strong>&minus;96.9%</strong> vs Stock), <strong>91.9%</strong> files packing.</li>
+          <li><strong>Visuals + <code>A19</code> Attribution:</strong> <code>V722_ROAD_TILES matched=true</code>, 16&times; AF on 291 static samplers + <code>all_visual</code>, 10m tree crossfade, 21/21 REBLUR; <code>hitch:</code> isolated Vice City 22.9 FPS dip as 100% GPU work (<code>108.6ms</code> busy, <code>0ms</code> idle).</li>
         </ul>
       </div>
     </div>
@@ -1404,7 +1348,7 @@
 
   <!-- ==================== FOOTNOTE ==================== -->
   <div class="footnote">
-    * Hardware anchor: NVIDIA GeForce RTX 4050 Laptop GPU 6 GB (AD107, 5,920 MiB physical / 5,152 MiB DXGI budget, Driver 610.91, native ReBAR), AMD Ryzen 5 8645HS (6C/12T Zen 4), 16 GB DDR5-5600, Windows 11 26200. Every figure above is parsed verbatim from live <code>Prosecco-V7-Windows-x64/logs/session-*/launcher.log</code> across 19 sessions (661,702 total frames, 0 crashes). Wave D2.7.3 (<code>session-1798462437970</code>) filters strictly to the <code>desired_fps=30</code> paced spans (39,205 frames; excluding the mid-run 60 FPS test span which ran 33.76 avg / 37.50 peak FPS at 7,083 draws/f). Stock V7 #1 ran downgraded <code>texture_detail=-2</code>, <code>lod_scale=0.5</code>, <code>grass_lod=0.25</code>, Low RT, no NRD REBLUR, 2&times; DLSS FG, avg 4,934 draws/f. Wave D2.4&ndash;D2.7.3 ran 100% Series S+ native fidelity (<code>1280&times;720 DLSS Quality K</code>, <code>FG OFF</code>, <code>texture_detail=full</code>, <code>lod_scale=1.0</code>, <code>100%</code> draws/crowds/traffic, High RT + <code>traced+toksvig</code> REBLUR, <code>16&times; AF</code>). Draw-standardized FPS weights Light (23.6%), Normal (41.4%), Heavy (25.0%), and Extreme (10.0%) equally across all 720p runs.
+    * Hardware anchor: NVIDIA GeForce RTX 4050 Laptop GPU 6 GB (AD107, 5,920 MiB physical / 5,152 MiB DXGI budget, Driver 610.91, native ReBAR), AMD Ryzen 5 8645HS (6C/12T Zen 4), 16 GB DDR5-5600, Windows 11 26200. Every figure above is parsed verbatim from live <code>Prosecco-V7-Windows-x64/logs/session-*/launcher.log</code> across 22 sessions (750,842 total frames, 0 crashes). Wave D2.8 figures come from <code>session-1798565654450</code> (13,506 frames / 7.9 min, 88 gameplay windows @ 6,289 avg draws, 100% 30 FPS); Wave D2.7.4 from <code>session-1798488852496</code> (68,500 frames / 38.1 min, 457 windows @ 5,828 avg draws). Paired matching pairs every D2.8 window to its closest (draws, VRAM) window in D2.7.4 (88/88 matched: +0.57 FPS overall, +0.82 &le;5.85G, &minus;0.19 &gt;5.85G). *Drv Avg in the 720p era (D2.4&ndash;D2.8) reports true mean ms/s across all gameplay windows including 0-churn quiet windows (older pre-720p rows marked * used non-zero median). D2.8 Longs/10k = 38.5 total (32.6 gameplay-only after spawn; 0 mid-play &ge;100 ms). Stock V7 #1 ran downgraded <code>texture_detail=&minus;2</code>, <code>lod_scale=0.5</code>, no REBLUR, 2&times; FG. Wave D2.4&ndash;D2.8 ran 100% Series S+ native fidelity (<code>1280&times;720 DLSS Quality K</code>, <code>FG OFF</code>, <code>texture_detail=full</code>, <code>lod_scale=1.0</code>, <code>100%</code> draws/crowds/traffic, High RT + <code>traced+toksvig</code> REBLUR, <code>16&times; AF</code>). Draw-standardized FPS weights Light (23.6%), Normal (41.4%), Heavy (25.0%), and Extreme (10.0%) equally.
   </div>
 
 </div>

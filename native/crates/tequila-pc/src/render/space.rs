@@ -142,13 +142,13 @@ const COMPACT_MIN_UNDER_HALF: usize = 6;
 const COMPACT_MIN_SLACK_TILES: usize = (96 << 20) / GRANULE as usize;
 const COMPACT_CADENCE_PRESSURE: u64 = 6;
 const COMPACT_CADENCE_NORMAL: u64 = 15;
-/// Burst-adaptive compaction thresholds (Wave D2.6.4 / D2.7.0): strictly gated on `over_budget_bytes() > 0`
-/// (NEVER `card::short()` under budget!) so severe surges (`>= 80 MiB` of `<50%` heaps or `>= 160 MiB` dead slack)
-/// drain fast (`3`-frame cadence, `32`-tile batch) without provoking WDDM driver spikes when `VRAM <= 5,152 MiB`.
+/// Burst-adaptive compaction thresholds (Wave D2.6.4 / D2.7.0 / D2.9.2): strictly gated on `over_budget_bytes() > 0`
+/// (NEVER `card::short()` under budget!) so severe surges (`>= 80 MiB` of `<50%` heaps or `>= 128 MiB` dead slack)
+/// drain fast (`3`-frame cadence, `48`-tile = `3 MiB` batch) without provoking WDDM driver spikes when `VRAM <= 5,152 MiB`.
 const COMPACT_BURST_UNDER_HALF: usize = 20;
-const COMPACT_BURST_SLACK_TILES: usize = (160 << 20) / GRANULE as usize;
+const COMPACT_BURST_SLACK_TILES: usize = (128 << 20) / GRANULE as usize;
 const COMPACT_BURST_CADENCE: u64 = 3;
-const COMPACT_BURST_BATCH: usize = 32;
+const COMPACT_BURST_BATCH: usize = 48;
 /// Cooldown in frames for a sparse heap that contains permanently pinned granules.
 const COMPACT_REST: u64 = 600;
 

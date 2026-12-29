@@ -1490,6 +1490,13 @@ impl Rays {
         text
     }
 
+    /// Non-blocking empty 2 MiB block trim across both BVH (`structures`) and triangle (`pool`) fields for `SpillGuard`.
+    pub(super) fn trim_empties(&self, min_age: std::time::Duration) -> (u32, u64) {
+        let (sh, sb) = self.structures.trim_empties(min_age);
+        let (ph, pb) = self.pool.trim_empties(min_age);
+        (sh.saturating_add(ph), sb.saturating_add(pb))
+    }
+
     /// Bytes of memory the structures have, and the triangles kept beside them.
     pub(super) fn bytes_there(&self) -> u64 {
         self.structures.bytes().1 + self.pool.bytes().1

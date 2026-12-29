@@ -184,6 +184,9 @@ const KEPT_OVER: Duration = Duration::from_millis(1500);
 /// Wave D2.7.3: tightened from `3.0 s` to `2.0 s` in steady `room..physical` (`5.15–5.92 GiB`) to recover ~50–80 MiB
 /// `files_card` packing density (`83% -> ~89%`) for Heavy `5.5–5.85 GiB` scenes while preserving 1 warm spare per kind.
 const KEPT_OVER_STEADY: Duration = Duration::from_secs(2);
+/// Wave D2.9.2: tighter 1.0 s empty-heap TTL when proactive pre-cliff clamping (`used > headroom_target`) is active,
+/// reclaiming ~80–120 MiB of idle `files_card` slab slack BEFORE crossing 5.85 GiB with zero staging stalls.
+const KEPT_PROACTIVE_CLAMP: Duration = Duration::from_secs(1);
 /// Defrag move budgets per batch: gentle under healthy/tight VRAM, throttled over DXGI budget (`16 / 2 MiB`),
 /// and further eased to `(8, 1 MiB)` when FPS is actively strained below target (while within physical emergency
 /// margin) so background defrag never competes with live texture uploads or spikes driver threads.
@@ -238,11 +241,11 @@ pub(super) fn copy_pipeline_on() -> bool {
 const FINER_A_FRAME: u64 = 48 << 20;
 const FINER_A_FRAME_FAST: u64 = 96 << 20;
 const FINER_A_FRAME_OVER: u64 = 12 << 20;
-/// Gentle non-zero finer mip-upgrade cap when proactive local-VRAM clamping is active (`4 MiB/f` = 120 MiB/s):
-/// throttles speculative upgrades 3x below `FINER_A_FRAME_OVER` while guaranteeing the 16 staging `Chunk` buffers
-/// ALWAYS drain forward (preventing circular `reads` worker deadlock) and nearby walk-over textures stay sharp.
-const FINER_A_FRAME_CLAMPED: u64 = 4 << 20;
-const FINER_PAUSE_HYSTERESIS: u64 = 70 << 20;
+/// Non-starving finer mip-upgrade cap when local VRAM exceeds physical capacity (`8 MiB/f` = 240 MiB/s):
+/// Wave D2.9.2 raised from `4 MiB/f` -> `8 MiB/f` and moved trigger from `headroom_target` (5,570 MiB) to
+/// `physical` (5,920 MiB) so steady streaming never saturates all 16 staging `Chunk` buffers (`0` waits for room).
+const FINER_A_FRAME_CLAMPED: u64 = 8 << 20;
+const FINER_PAUSE_HYSTERESIS: u64 = 128 << 20;
 const SMALL_VRAM_THRESHOLD: u64 = 12 << 30;
 
 fn finer_asked_mb() -> Option<u64> {
@@ -282,12 +285,14 @@ fn pace_budgets(short: bool, over_budget: bool, finer_mb: Option<u64>, at_once_m
 }
 
 fn update_finer_pause(was_paused: bool, clamp_enabled: bool, local: card::LocalVram) -> bool {
-    if !clamp_enabled || local.physical == 0 || local.physical >= SMALL_VRAM_THRESHOLD || local.headroom_target == 0 {
+    if !clamp_enabled || local.physical == 0 || local.physical >= SMALL_VRAM_THRESHOLD {
         return false;
     }
-    if local.used > local.headroom_target {
+    // Wave D2.9.2: only throttle finer mip upgrades to `8 MiB/f` once local VRAM crosses physical capacity (`5,920 MiB`),
+    // resuming full `12/48/96 MiB/f` once `128 MiB` below physical (`5,792 MiB`) so steady gameplay has 0 staging stalls.
+    if local.used > local.physical {
         true
-    } else if was_paused && local.used > local.headroom_target.saturating_sub(FINER_PAUSE_HYSTERESIS) {
+    } else if was_paused && local.used > local.physical.saturating_sub(FINER_PAUSE_HYSTERESIS) {
         true
     } else {
         false
@@ -912,7 +917,11 @@ impl Card {
     /// When `allow_grow` is `false` (defrag), searches only existing non-closing heaps and never calls `CreateHeap`.
     fn take_with(&self, kind: usize, bytes: u64, of: &Weak<Tex>, allow_grow: bool) -> Result<Option<(ID3D12Heap, Place)>, String> {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
-        let over_budget = self.over_budget.load(Relaxed) || card::over_budget_bytes() > 0;
+        let local = card::local_vram_snapshot();
+        let proactive_clamp = crate::system::pool_size::stream_clamp_enabled()
+            && local.headroom_target > 0
+            && local.used > local.headroom_target;
+        let over_budget = self.over_budget.load(Relaxed) || card::over_budget_bytes() > 0 || proactive_clamp;
         let size = heap_cap_for(kind, over_budget, adaptive_pace_on()).max(bytes);
         let mut growing = None;
         let (mut held, full) = loop {
@@ -2280,17 +2289,25 @@ impl Worker {
     fn tidy(card: &Card) {
         let mut gone = Vec::new();
         let short = card.short.load(Relaxed);
+        let local = card::local_vram_snapshot();
+        let proactive_clamp = crate::system::pool_size::stream_clamp_enabled()
+            && local.headroom_target > 0
+            && local.used > local.headroom_target;
         let over_budget = card.over_budget.load(Relaxed) || card::over_budget_bytes() > 0;
         let physical_overflow = card::physical_overflow_bytes() > 0;
-        let empty_ttl = adaptive_empty_ttl(short, over_budget, physical_overflow, adaptive_pace_on());
-        for kind_heaps in lock(&card.heaps).all.iter_mut() {
+        let base_ttl = adaptive_empty_ttl(short, over_budget, physical_overflow, adaptive_pace_on());
+        let empty_ttl = if proactive_clamp { base_ttl.min(KEPT_PROACTIVE_CLAMP) } else { base_ttl };
+        for (kind, kind_heaps) in lock(&card.heaps).all.iter_mut().enumerate() {
             let mut empty_spares = 0usize;
             for h in kind_heaps.iter_mut() {
                 if let Some(inner) = h.as_ref()
                     && let Some(e) = inner.empty
                 {
                     let excess_spare = (over_budget || short) && empty_spares >= 1;
-                    if inner.closing.is_some() || e.elapsed() >= empty_ttl || excess_spare {
+                    // Under proactive pre-cliff clamping (`> headroom_target`), also yield the last aged empty
+                    // large (`16/32 MiB`) heap after `1.0 s` while preserving 1 warm `4 MiB` small-texture spare.
+                    let reclaim_big_spare = proactive_clamp && kind == 1 && e.elapsed() >= KEPT_PROACTIVE_CLAMP;
+                    if inner.closing.is_some() || e.elapsed() >= empty_ttl || excess_spare || reclaim_big_spare {
                         card.counts.emptied.fetch_add(u64::from(inner.closing.is_some()), Relaxed);
                         gone.extend(h.take());
                     } else {
@@ -2857,37 +2874,39 @@ mod tests {
         let snap = |used: u64| card::LocalVram { used, dxgi_budget, physical, headroom_target };
 
         // 1. Disabled on >= 12 GiB or when PROSECCO_STREAM_CLAMP=0.
-        assert!(!update_finer_pause(false, false, snap(5600 << 20)));
+        assert!(!update_finer_pause(false, false, snap(6000 << 20)));
         assert!(!update_finer_pause(
             false,
             true,
             card::LocalVram { used: 15 << 30, dxgi_budget: 14 << 30, physical: 16 << 30, headroom_target: 14 << 30 }
         ));
 
-        // 2. Pauses speculative finer upgrades above headroom_target, keeps 70 MiB resume hysteresis.
-        let mut paused = update_finer_pause(false, true, snap(5570 << 20));
+        // 2. Wave D2.9.2: stays UNTHROTTLED in steady `headroom..physical` (5,570..5,920 MiB) to keep 0 staging stalls;
+        //    only throttles above physical VRAM (`> 5,920 MiB`), with 128 MiB resume hysteresis (`<= 5,792 MiB`).
+        let mut paused = update_finer_pause(false, true, snap(5700 << 20));
         assert!(!paused);
-        paused = update_finer_pause(paused, true, snap(5571 << 20));
+        paused = update_finer_pause(paused, true, snap(physical));
+        assert!(!paused);
+        paused = update_finer_pause(paused, true, snap(physical + (1 << 20)));
         assert!(paused);
-        // Dropping 50 MiB below headroom stays paused (still > headroom - 70 MiB).
-        paused = update_finer_pause(paused, true, snap(headroom_target - (50 << 20)));
+        // Dropping 64 MiB below physical stays throttled (still > physical - 128 MiB).
+        paused = update_finer_pause(paused, true, snap(physical - (64 << 20)));
         assert!(paused);
-        // Dropping by >= 70 MiB resumes finer upgrades cleanly.
-        paused = update_finer_pause(paused, true, snap(headroom_target - (70 << 20)));
+        // Dropping >= 128 MiB below physical resumes full `12/48/96 MiB/f` streaming cleanly.
+        paused = update_finer_pause(paused, true, snap(physical - FINER_PAUSE_HYSTERESIS));
         assert!(!paused);
 
-        // 3. While throttled (`FINER_A_FRAME_CLAMPED = 4 MiB/f`, NEVER 0 so 16 staging Chunks can never deadlock!),
-        //    the first finer upgrade still drains forward to guarantee progress, subsequent finer upgrades pace to
-        //    the next frame, and mandatory base loads ALWAYS run immediately!
+        // 3. While throttled (`FINER_A_FRAME_CLAMPED = 8 MiB/f`, 240 MiB/s), finer upgrades still drain cleanly
+        //    without starving the 16 staging chunks, and mandatory base loads ALWAYS run immediately!
         let (finer_budget, at_once) = pace_budgets_with_pause(true, true, true, None, None);
         assert_eq!((finer_budget, at_once), (FINER_A_FRAME_CLAMPED, AT_ONCE_OVER));
         let mut pace = Pace::default();
         pace.turn(1, Instant::now());
-        // Job 1: first finer upgrade (4 MiB -> drains forward so staging chunks never stall!)
+        // Job 1: first finer upgrade (8 MiB -> drains forward)
         // Job 2: mandatory base load (must run!)
-        // Job 3: second finer upgrade (exceeds 4 MiB/f -> paced to next frame!)
+        // Job 3: second finer upgrade (exceeds 8 MiB/f -> paced to next frame!)
         // Job 4: mandatory base load (must run!)
-        let jobs = [(1, true, 4 << 20), (2, false, 4 << 20), (3, true, 8 << 20), (4, false, 4 << 20)];
+        let jobs = [(1, true, 8 << 20), (2, false, 4 << 20), (3, true, 8 << 20), (4, false, 4 << 20)];
         assert_eq!(pace.picks_with(jobs.into_iter(), finer_budget, at_once), vec![true, true, false, true]);
     }
 }

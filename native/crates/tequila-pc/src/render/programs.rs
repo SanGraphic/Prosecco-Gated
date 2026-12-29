@@ -944,30 +944,32 @@ mod tests {
         drop(d2);
         let _ = std::fs::remove_dir_all(&at2);
 
-        // 3. Post-relief adaptive PSO cap (`450 MiB` lift / `300 MiB` drop hysteresis) & kill-switch.
+        // 3. Wave D2.9.2 post-relief adaptive PSO cap (`used >= 1,500 MiB`, `900 MiB` lift / `550 MiB` drop hysteresis) & kill-switch.
         let phys = 6_144u64 << 20;
-        let used_399_free = phys - (399 << 20);
-        let used_450_free = phys - (450 << 20);
-        let used_320_free = phys - (320 << 20);
-        let used_299_free = phys - (299 << 20);
+        let used_boot = 250u64 << 20;
+        let used_850_free = phys - (850 << 20);
+        let used_900_free = phys - (900 << 20);
+        let used_600_free = phys - (600 << 20);
+        let used_549_free = phys - (549 << 20);
 
-        // Unknown / <450 MiB stays at KEPT_SMALL_VRAM (5_120).
+        // Unknown, early boot (<1,500 MiB), or <900 MiB free stays at KEPT_SMALL_VRAM (5_120).
         assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, 0, 0, true), (KEPT_SMALL_VRAM, false));
-        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_399_free, true);
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_boot, true), (KEPT_SMALL_VRAM, false));
+        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_850_free, true);
         assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (5_120, false, 5_056, 4_800));
 
-        // >= 450 MiB free lifts to 6_208 (warm_ceiling = 6_144, ahead_ceiling = 5_888).
-        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_450_free, true);
-        assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (KEPT_SMALL_VRAM_LIFTED, true, 6_144, 5_888));
+        // World loaded (>=1,500 MiB) + >= 900 MiB free lifts to 5_632 (warm_ceiling = 5_568, ahead_ceiling = 5_312).
+        let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_900_free, true);
+        assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (KEPT_SMALL_VRAM_LIFTED, true, 5_568, 5_312));
 
-        // Hysteresis: 320 MiB free (>= 300 MiB) stays lifted.
-        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys, used_320_free, true), (KEPT_SMALL_VRAM_LIFTED, true));
+        // Hysteresis: 600 MiB free (>= 550 MiB) stays lifted.
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys, used_600_free, true), (KEPT_SMALL_VRAM_LIFTED, true));
 
-        // Drop below 300 MiB reverts smoothly to 5_120.
-        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys, used_299_free, true), (KEPT_SMALL_VRAM, false));
+        // Drop below 550 MiB reverts smoothly to 5_120.
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys, used_549_free, true), (KEPT_SMALL_VRAM, false));
 
         // Kill-switch (`LARP_PC_PSO_ADAPTIVE_CAP=0`) keeps 5_120 even with abundant headroom.
-        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_450_free, false), (KEPT_SMALL_VRAM, false));
+        assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys, used_900_free, false), (KEPT_SMALL_VRAM, false));
 
         // 4. Bounded 1.5 s splash spawn-sync: capped at 400, bounded timeout never hangs, one-shot only.
         let sync = SpawnCriticalSync::new(900);

@@ -4,7 +4,7 @@
 //! before anything is made: a card that is not enough is named together with all it lacks.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -394,6 +394,13 @@ impl SpillGuard {
 }
 
 static SPILL_GUARD: Mutex<SpillGuard> = Mutex::new(SpillGuard::new());
+/// Wave D2.9.2 pre-cliff proactive multi-pool trim cadence (`40` fresh 50 ms polls ≈ `2.0 s`) while
+/// `headroom_target < used <= physical` so idle `files` / `space` / `TexPool` / `RtdsPool` / `rays` heaps
+/// return to Windows BEFORE crossing the 5.85 GiB PCIe cliff without touching warm spares.
+static PRE_CLIFF_POLLS: AtomicU32 = AtomicU32::new(0);
+static PRE_CLIFF_TRIMS: AtomicU64 = AtomicU64::new(0);
+const PRE_CLIFF_CADENCE_POLLS: u32 = 40;
+const PRE_CLIFF_MIN_AGE: Duration = Duration::from_millis(1500);
 
 pub(super) fn spill_trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -460,6 +467,39 @@ pub(super) fn look() {
                         backoff_mib = next_backoff_mib,
                         "PC renderer: adaptive spill guard evaluated over-physical VRAM"
                     );
+                }
+            } else if crate::system::pool_size::stream_clamp_enabled()
+                && physical > 0
+                && physical < SMALL_VRAM_THRESHOLD
+            {
+                let headroom = compute_headroom_target(room, physical);
+                if used > headroom && used <= physical {
+                    let polls = PRE_CLIFF_POLLS.fetch_add(1, Relaxed) + 1;
+                    if polls >= PRE_CLIFF_CADENCE_POLLS {
+                        PRE_CLIFF_POLLS.store(0, Relaxed);
+                        let (files_heaps, files_bytes) = super::files_card::trim_empties(PRE_CLIFF_MIN_AGE, 1);
+                        let (extra_heaps, extra_bytes) = super::hooks::trim_renderer_empties(PRE_CLIFF_MIN_AGE, 1, 2);
+                        let freed_bytes = files_bytes.saturating_add(extra_bytes);
+                        if freed_bytes > 0 {
+                            invalidate_look_cache();
+                            let n = PRE_CLIFF_TRIMS.fetch_add(1, Relaxed) + 1;
+                            if n <= 8 || n.is_power_of_two() {
+                                tracing::info!(
+                                    trims = n,
+                                    used_mib = used >> 20,
+                                    headroom_mib = headroom >> 20,
+                                    phys_mib = physical >> 20,
+                                    freed_heaps = files_heaps.saturating_add(extra_heaps),
+                                    freed_mib = freed_bytes >> 20,
+                                    files_mib = files_bytes >> 20,
+                                    extra_mib = extra_bytes >> 20,
+                                    "PC renderer: proactive pre-cliff empty-heap trim reclaimed VRAM"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    PRE_CLIFF_POLLS.store(0, Relaxed);
                 }
             }
         }
@@ -558,6 +598,17 @@ pub(super) fn minimum_priority_resource(device: &ID3D12Device, resource: &ID3D12
     let how = D3D12_RESIDENCY_PRIORITY_MINIMUM;
     // SAFETY: a live committed resource cast to `ID3D12Pageable`.
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &resource.cast().ok(), &how)) };
+}
+
+/// Demotes a cold `ID3D12Heap` (e.g. an untouched Phase 5A `RtdsPool` slab) to `D3D12_RESIDENCY_PRIORITY_MINIMUM`
+/// so WDDM evicts idle placed RT/DS slabs ahead of active `HIGH` render targets and `LOW` streamed textures.
+pub(super) fn minimum_priority_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if !residency_priority_on() {
+        return;
+    }
+    let how = D3D12_RESIDENCY_PRIORITY_MINIMUM;
+    // SAFETY: a live heap cast to `ID3D12Pageable`.
+    let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
 }
 
 /// Marks a streamed world-texture heap `LOW` residency priority so transient `> 5,152 MiB` spikes deterministically

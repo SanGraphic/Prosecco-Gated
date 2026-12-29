@@ -207,14 +207,15 @@ pub(super) fn draws(object: usize) -> bool {
     STATE.get().is_some_and(|s| s.r.draws(object))
 }
 
-/// Non-blocking multi-pool empty-heap trim for Wave D2.7.3 adaptive `card::SpillGuard` during strained
-/// over-physical VRAM surges: reclaims aged empty placed texture heaps and excess empty `space` dealt heaps
-/// without ever taking blocking locks or stalling active GPU work.
+/// Non-blocking multi-pool empty-heap trim for Wave D2.7.3/D2.9.2 adaptive `card::SpillGuard` and pre-cliff relief:
+/// reclaims aged empty placed texture heaps, excess empty `space` dealt heaps, and idle `rays` 2 MiB BVH/triangle
+/// blocks without ever taking blocking locks or stalling active GPU work.
 pub(super) fn trim_renderer_empties(min_age: std::time::Duration, keep_spare_tex: usize, keep_spare_space: usize) -> (u32, u64) {
     let Some(s) = STATE.get() else { return (0, 0) };
     let (th, tb) = s.r.textures.trim_empties(min_age, keep_spare_tex);
     let (sh, sb) = s.r.space.trim_empties(min_age, keep_spare_space);
-    (th.saturating_add(sh), tb.saturating_add(sb))
+    let (rh, rb) = s.r.rays.trim_empties(min_age);
+    (th.saturating_add(sh).saturating_add(rh), tb.saturating_add(sb).saturating_add(rb))
 }
 
 impl State {

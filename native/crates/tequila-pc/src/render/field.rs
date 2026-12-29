@@ -28,9 +28,11 @@ pub(super) const FRAMES: u64 = 6;
 /// Frames a block keeps its memory with nothing in it, if that is not too long ([`card::is_done_with`]). (Whoever drives through a town comes for it
 /// again at once.)
 const KEPT: u64 = 300;
-/// Under short VRAM pressure (`card::short()`), reclaim empty 2 MiB BVH/triangle blocks after 45 frames (~1.5 s) instead of 300 frames (10 s)
+/// Under short VRAM pressure (`card::short()`), reclaim empty 2 MiB BVH/triangle blocks after 45 frames (~1.5 s) instead of 300 frames (10 s);
+/// when actively over DXGI budget (`card::over_budget_bytes() > 0`), reclaim after 15 frames (~0.5 s)
 /// (`LARP_FIELD_RECLAIM=0` disables fast reclaim and deferred unmaps).
 const KEPT_SHORT: u64 = 45;
+const KEPT_OVER: u64 = 15;
 
 fn field_reclaim_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -40,8 +42,21 @@ fn field_reclaim_on() -> bool {
     })
 }
 
+fn keep_frames_for(short: bool, over_budget: bool, reclaim: bool) -> u64 {
+    if !reclaim {
+        KEPT
+    } else if over_budget {
+        KEPT_OVER
+    } else if short {
+        KEPT_SHORT
+    } else {
+        KEPT
+    }
+}
+
+#[cfg(test)]
 fn keep_frames(short: bool, reclaim: bool) -> u64 {
-    if reclaim && short { KEPT_SHORT } else { KEPT }
+    keep_frames_for(short, false, reclaim)
 }
 
 /// See the module. Places are counted from its beginning.
@@ -292,10 +307,15 @@ impl Field {
     }
 
     pub(super) fn frame(&self, now: u64) {
-        self.frame_with(now, card::short(), field_reclaim_on());
+        self.frame_with_pressure(now, card::short(), card::over_budget_bytes() > 0, field_reclaim_on());
     }
 
+    #[cfg(test)]
     fn frame_with(&self, now: u64, short: bool, reclaim: bool) {
+        self.frame_with_pressure(now, short, false, reclaim);
+    }
+
+    fn frame_with_pressure(&self, now: u64, short: bool, over_budget: bool, reclaim: bool) {
         let mut b = self.lock();
         while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
             let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
@@ -311,7 +331,7 @@ impl Field {
                 b.join(at, bytes);
             }
         }
-        let kept = keep_frames(short, reclaim);
+        let kept = keep_frames_for(short, over_budget, reclaim);
         let mut freed = Vec::new();
         while b.empty.front().is_some_and(|&(since, _, at)| since + kept <= now || card::is_done_with(at)) {
             let (since, n, _) = b.empty.pop_front().expect("just seen");
@@ -337,6 +357,40 @@ impl Field {
         while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
             b.gone.pop_front();
         }
+    }
+
+    /// Non-blocking selective empty 2 MiB block trim for `card::SpillGuard` and pre-cliff proactive relief:
+    /// detaches blocks with `pieces == 0` aged at least `min_age` via `unmap_deferred()` and drains retired heaps.
+    pub(super) fn trim_empties(&self, min_age: std::time::Duration) -> (u32, u64) {
+        let Ok(mut b) = self.books.try_lock() else { return (0, 0) };
+        let mut freed = Vec::new();
+        let mut retained = VecDeque::with_capacity(b.empty.len());
+        while let Some((since, n, at)) = b.empty.pop_front() {
+            let again = b.empty.iter().any(|&(later, m, _)| m == n && later > since);
+            if again || b.blocks[n as usize].pieces != 0 || b.blocks[n as usize].heap.is_none() {
+                continue;
+            }
+            if at.elapsed() < min_age {
+                retained.push_back((since, n, at));
+                continue;
+            }
+            if let Some(heap) = b.blocks[n as usize].heap.take() {
+                self.unmap_deferred(n as usize);
+                b.backed -= 1;
+                freed.push(heap);
+            }
+        }
+        b.empty = retained;
+        let freed_count = freed.len() as u32;
+        let freed_bytes = u64::from(freed_count) * BLOCK;
+        if !freed.is_empty() {
+            let sent = self.mapper.sent();
+            b.gone.extend(freed.into_iter().map(|h| (sent, h)));
+        }
+        while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
+            b.gone.pop_front();
+        }
+        (freed_count, freed_bytes)
     }
 
     /// Bytes dealt out, and bytes of memory.
@@ -469,6 +523,31 @@ mod tests {
         assert_eq!(gpu.read_buffer(f.resource(), BLOCK + 64, 4), [0; 4]);
         f.frame_with(51 + FRAMES + KEPT_SHORT, true, true);
         assert!(f.lock().gone.is_empty());
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn wave_d292_over_budget_fast_reclaim_and_trim_empties() {
+        assert_eq!(keep_frames_for(true, true, true), KEPT_OVER);
+        assert_eq!(keep_frames_for(true, false, true), KEPT_SHORT);
+        assert_eq!(keep_frames_for(true, true, false), KEPT);
+        let Some(gpu) = Gpu::get() else { return };
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false).expect("a field");
+        let a = f.take(BLOCK).unwrap();
+        let b = f.take(BLOCK).unwrap();
+        assert_eq!((a, b, f.bytes().1), (0, BLOCK, 2 * BLOCK));
+        f.leave(b, BLOCK, 100);
+        f.frame_with_pressure(100 + FRAMES, true, true, true);
+        // Backdate empty block to test `trim_empties` min_age filtering cleanly.
+        let back = Instant::now() - std::time::Duration::from_millis(400);
+        for entry in &mut f.lock().empty {
+            entry.2 = back;
+        }
+        assert_eq!(f.trim_empties(std::time::Duration::from_millis(500)), (0, 0));
+        assert_eq!(f.trim_empties(std::time::Duration::from_millis(200)), (1, BLOCK));
+        assert_eq!(f.bytes(), (BLOCK, BLOCK));
+        f.mapper.settle();
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
     }

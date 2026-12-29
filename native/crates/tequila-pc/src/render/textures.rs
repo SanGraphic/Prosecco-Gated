@@ -112,6 +112,15 @@ const POOL_HEAP_BYTES: [u64; 6] = [4 << 20, 4 << 20, 32 << 20, 4 << 20, 4 << 20,
 /// `300 f` bumped repromotes `75% -> 82.9%` and shrunk cold RT/DS savings from `211 MiB -> 127 MiB`).
 const COLD_RTDS_FRAMES: u64 = 600;
 const COLD_RTDS_FRAMES_OVER_PHYS: u64 = 600;
+/// Wave D2.9.2: faster cold demotion (`300 f` = 10 s) strictly for large modal standalone RTs (`>= 16 MiB` or
+/// `>= 2560x1440`, e.g. Pause Map / Cutscene / Photo Mode targets) so closing the Pause Map frees 220+ MiB fast
+/// without causing ping-pong on regular `< 16 MiB` RTs (which remain at `600 f`).
+const COLD_MODAL_RTDS_FRAMES: u64 = 300;
+const COLD_MODAL_MIN_BYTES: u64 = 16 << 20;
+/// Wave D2.9.2: post-boot large RT/DS allocations (`frame > 1200 && bytes >= 4 MiB`, e.g. Pause Map / Cutscene RTs)
+/// stay standalone committed so W8 cold demotion evicts 100% of their VRAM individually when the modal closes.
+const POST_BOOT_MODAL_FRAME: u64 = 1200;
+const POST_BOOT_MODAL_MIN_BYTES: u64 = 4 << 20;
 const COLD_RTDS_MIN_BYTES: u64 = 1 << 20;
 const COLD_RTDS_SWEEP_PERIOD: u64 = 60;
 const COLD_RTDS_MAX_REPROMOTES: u8 = 2;
@@ -1646,17 +1655,25 @@ impl Textures {
         } else if !force_dedicated && flags & (TARGET | DEPTH) != 0 && title.samples == 1 && self.alias.mode() != AliasMode::Off {
             let d1 = desc(format, flags);
             let info = self.cards.sizes.of(&self.cards.device, &d1);
-            let first_rtds = self.alias.create_pooled(&d1, info.SizeInBytes, info.Alignment, &list);
+            let cur_frame = self.frame.load(Relaxed);
+            // Wave D2.9.2: post-boot large RT/DS creations (Pause Map, Cutscene, Photo Mode) bypass `RtdsPool`
+            // so they remain standalone committed and W8-demotable to `0 MiB` local VRAM when closed.
+            let is_post_boot_modal = cur_frame > POST_BOOT_MODAL_FRAME && info.SizeInBytes >= POST_BOOT_MODAL_MIN_BYTES;
+            let first_rtds = if is_post_boot_modal {
+                Ok(None)
+            } else {
+                self.alias.create_pooled(&d1, info.SizeInBytes, info.Alignment, &list, cur_frame)
+            };
             if let Ok(Some((r, b, rl))) = first_rtds {
                 rtds_lease = Some(rl);
                 placed_bytes = b;
                 r
             } else {
-                let retry_rtds = if first_rtds.is_err() && !casts.is_empty() {
+                let retry_rtds = if !is_post_boot_modal && first_rtds.is_err() && !casts.is_empty() {
                     let fam = family(format);
                     let df = desc(fam, flags);
                     let finfo = self.cards.sizes.of(&self.cards.device, &df);
-                    match self.alias.create_pooled(&df, finfo.SizeInBytes, finfo.Alignment, &[]) {
+                    match self.alias.create_pooled(&df, finfo.SizeInBytes, finfo.Alignment, &[], cur_frame) {
                         Ok(Some((r, b, rl))) => {
                             casts = Cow::Borrowed(&[]);
                             used = fam;
@@ -2301,7 +2318,7 @@ impl Textures {
     }
 
     /// Lock-free hot-path recency mark: at most one `SeqCst` store per frame per texture; only takes `residency_lock`
-    /// on the cold path when promoting a previously demoted RT/DS target back from `MINIMUM` to `HIGH`.
+    /// on the cold path when promoting a previously demoted RT/DS target (or `RtdsPool` slab) back from `MINIMUM` to `HIGH`.
     #[inline]
     fn touch(&self, t: &Tex) {
         let now = self.frame.load(Relaxed);
@@ -2310,6 +2327,9 @@ impl Textures {
         }
         if t.residency_low.load(SeqCst) {
             self.promote_rtds(t);
+        }
+        if let Some(lease) = &t._rtds_lease {
+            lease.touch(now);
         }
     }
 
@@ -2330,20 +2350,28 @@ impl Textures {
     /// ahead of `LOW`-priority streamed world textures and active `HIGH` render targets.
     /// Targets re-promoted `>= COLD_RTDS_MAX_REPROMOTES` times are skipped permanently so periodic RTs never ping-pong.
     fn demote_cold_rtds(&self, now: u64, min_idle_frames: u64) -> usize {
-        let candidates: Vec<Arc<Tex>> = {
+        let idle_for = |t: &Tex| -> u64 {
+            if t.bytes >= COLD_MODAL_MIN_BYTES || t.title.width >= 2560 || t.title.height >= 1440 {
+                min_idle_frames.min(COLD_MODAL_RTDS_FRAMES)
+            } else {
+                min_idle_frames
+            }
+        };
+        let candidates: Vec<(Arc<Tex>, u64)> = {
             let live = self.live.read().unwrap_or_else(|e| e.into_inner());
             live.by_object
                 .values()
-                .filter(|t| {
-                    t._placed.is_none()
+                .filter_map(|t| {
+                    let needed = idle_for(t);
+                    (t._placed.is_none()
                         && t._rtds_lease.is_none()
                         && t.flags & (TARGET | DEPTH) != 0
                         && t.bytes >= COLD_RTDS_MIN_BYTES
                         && !t.residency_low.load(Relaxed)
                         && t.repromote_count.load(Relaxed) < COLD_RTDS_MAX_REPROMOTES
-                        && now.saturating_sub(t.last_used.load(Relaxed)) >= min_idle_frames
+                        && now.saturating_sub(t.last_used.load(Relaxed)) >= needed)
+                        .then(|| (t.clone(), needed))
                 })
-                .cloned()
                 .collect()
         };
         if candidates.is_empty() {
@@ -2352,10 +2380,10 @@ impl Textures {
         let Ok(base) = self.cards.device.cast::<ID3D12Device>() else { return 0 };
         let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut demoted = 0usize;
-        for t in candidates {
+        for (t, needed) in candidates {
             if !t.residency_low.swap(true, SeqCst) {
                 // Dekker SeqCst double-check: if a render thread touched `t` concurrently, keep it `HIGH`.
-                if now.saturating_sub(t.last_used.load(SeqCst)) < min_idle_frames {
+                if now.saturating_sub(t.last_used.load(SeqCst)) < needed {
                     t.residency_low.store(false, SeqCst);
                     continue;
                 }
@@ -2457,6 +2485,7 @@ impl Textures {
         {
             let min_idle = cold_rtds_idle_frames(card::physical_overflow_bytes());
             self.demote_cold_rtds(now, min_idle);
+            self.alias.demote_cold_slabs(now, min_idle);
         }
     }
 
@@ -2636,7 +2665,7 @@ impl Textures {
         let a_st = self.alias.alias_stats();
         let physical_bytes = bytes + a_st.alias_physical_bytes;
         format!(
-            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free; alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks; committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free ({} cold {} MiB, {} dem / {} prom); alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks (obs {}/{}/{}); committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out); {} MiB retired, {} allocation queries reused",
             physical_bytes >> 20,
@@ -2645,6 +2674,10 @@ impl Textures {
             a_st.pool_heaps,
             a_st.pool_committed_bytes >> 20,
             a_st.pool_slack_bytes >> 20,
+            a_st.pool_cold_slabs,
+            a_st.pool_cold_bytes >> 20,
+            a_st.pool_demoted,
+            a_st.pool_promoted,
             a_st.alias_textures,
             a_st.alias_heaps,
             a_st.alias_logical_bytes >> 20,
@@ -2652,6 +2685,9 @@ impl Textures {
             a_st.alias_saved_bytes >> 20,
             a_st.alias_barriers,
             a_st.fallback_promotions,
+            a_st.obs_tracked,
+            a_st.obs_banned,
+            a_st.obs_clean_ready,
             rt_ds_bytes >> 20,
             cold_bytes >> 20,
             c.demoted_rtds.load(Relaxed),
@@ -3342,6 +3378,59 @@ mod tests {
         }
         if let Some(drops) = &all.drops {
             drops.drain();
+        }
+        let complaints = gpu.complaints();
+        assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
+    }
+
+    /// Wave D2.9.2 RTX 4050 `TEQUILA_D3D_DEBUG=1` test:
+    /// Verifies (1) 4K (`3840x2160`) RTs bypass `RtdsPool` -> standalone committed & demote in 300 f,
+    /// (2) post-boot (`frame > 1200`) `>= 4 MiB` RTs bypass `RtdsPool` -> standalone committed & demote cleanly,
+    /// (3) pooled `RtdsSlab` demotes via `demote_cold_slabs()`, promotes back on `touch()` with 2x repromote immunity,
+    /// and passes with 0 D3D12 Debug Layer complaints.
+    #[test]
+    fn wave_d292_modal_exclusion_and_rtds_slab_cold_demotion() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::with_async_drop(&gpu.device, false).expect("textures");
+        let alias_on = super::super::alias_heap::alias_mode() != AliasMode::Off;
+
+        // 1. 4K Pause-Map RT (3840x2160 RGBA8 = 32 MiB) MUST bypass RtdsPool even during boot frames and demote in 300 f!
+        let map_4k = words(3, 3840, 2160, 1, 1, 28, 1, TARGET);
+        let t_4k = all.of(0xD292_0001, &map_4k).expect("4k modal rt");
+        assert!(!t_4k.is_rtds_placed(), "4K modal RT must stay standalone committed for W8 cold demotion");
+        assert_eq!(all.demote_cold_rtds(all.current_frame() + 305, COLD_RTDS_FRAMES), 1, "4K modal must demote at 300 f");
+        assert!(t_4k.residency_low.load(Acquire));
+        all.touch(&t_4k);
+        assert!(!t_4k.residency_low.load(Acquire));
+
+        // 2. Boot-created 1024x1024 RT (4 MiB) packs into RtdsPool (32 MiB slab) and supports slab-level cold demotion + touch promotion!
+        let boot_rt_shape = words(3, 1024, 1024, 1, 1, 28, 1, TARGET);
+        let t_boot = all.of(0xD292_0002, &boot_rt_shape).expect("boot rt");
+        assert_eq!(t_boot.is_rtds_placed(), alias_on);
+        if alias_on {
+            assert_eq!(all.alias.demote_cold_slabs(all.current_frame() + 700, COLD_RTDS_FRAMES), 1, "cold RtdsSlab must demote");
+            assert_eq!(all.alias.alias_stats().pool_cold_slabs, 1);
+            // Touching pooled RT promotes its slab back to HIGH cleanly.
+            all.touch(&t_boot);
+            assert_eq!(all.alias.alias_stats().pool_cold_slabs, 0);
+            // Second demote + promote exhausts RTDS_SLAB_MAX_REPROMOTES = 2 -> permanently immune thereafter!
+            assert_eq!(all.alias.demote_cold_slabs(all.current_frame() + 1400, COLD_RTDS_FRAMES), 1);
+            all.touch(&t_boot);
+            assert_eq!(all.alias.demote_cold_slabs(all.current_frame() + 2100, COLD_RTDS_FRAMES), 0, "slab 2x repromote immunity must hold");
+        }
+
+        // 3. Post-boot (`frame > 1200`) 1920x1080 RGBA8 (8 MiB >= 4 MiB) RT bypasses RtdsPool -> standalone committed!
+        all.frame.store(POST_BOOT_MODAL_FRAME + 100, Relaxed);
+        let post_boot_modal = words(3, 1920, 1080, 1, 1, 28, 1, TARGET);
+        let t_post = all.of(0xD292_0003, &post_boot_modal).expect("post-boot modal rt");
+        assert!(!t_post.is_rtds_placed(), "post-boot >= 4 MiB modal RT must stay standalone committed");
+
+        drop((t_4k, t_boot, t_post));
+        all.let_go(0xD292_0001, 0);
+        all.let_go(0xD292_0002, 0);
+        all.let_go(0xD292_0003, 0);
+        for _ in 0..(FRAMES + 1) {
+            all.frame();
         }
         let complaints = gpu.complaints();
         assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");

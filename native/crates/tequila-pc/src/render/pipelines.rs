@@ -189,11 +189,13 @@ pub(crate) const KEPT_SMALL_VRAM: usize = 5120;
 pub(crate) const COLD_TURNS_DEFAULT: u32 = 600;
 /// Local VRAM budget threshold (bytes) below which small-VRAM PSO sizing and cold-only eviction engage automatically.
 pub(crate) const SMALL_VRAM_BUDGET: u64 = 6_500 << 20;
-/// Post-relief adaptive PSO cap on small-VRAM GPUs when local VRAM headroom >= 450 MiB
-/// (`warm_ceiling(6_208) = 6_144`, `ahead_ceiling(6_208) = 5_888`).
-pub(crate) const KEPT_SMALL_VRAM_LIFTED: usize = 6_208;
-pub(crate) const ADAPTIVE_LIFT_HEADROOM: u64 = 450 << 20;
-pub(crate) const ADAPTIVE_DROP_HEADROOM: u64 = 300 << 20;
+/// Wave D2.9.2 post-relief adaptive PSO cap on small-VRAM GPUs when the 3D world is loaded (`used >= 1,500 MiB`)
+/// AND genuine VRAM headroom >= 900 MiB (`warm_ceiling(5_632) = 5_568`, `ahead_ceiling(5_632) = 5_312`),
+/// with wide `350 MiB` hysteresis (`drop < 550 MiB`) to prevent boot-time over-allocation and mid-play oscillation.
+pub(crate) const KEPT_SMALL_VRAM_LIFTED: usize = 5_632;
+pub(crate) const ADAPTIVE_MIN_WORLD_USED: u64 = 1_500 << 20;
+pub(crate) const ADAPTIVE_LIFT_HEADROOM: u64 = 900 << 20;
+pub(crate) const ADAPTIVE_DROP_HEADROOM: u64 = 550 << 20;
 
 /// Kill-switch for adaptive post-relief PSO cap (`LARP_PC_PSO_ADAPTIVE_CAP=0` disables).
 pub(crate) fn adaptive_cap_on() -> bool {
@@ -202,8 +204,8 @@ pub(crate) fn adaptive_cap_on() -> bool {
 }
 
 /// Pure hysteresis step for post-relief small-VRAM PSO cap:
-/// lifts `5_120 -> 6_208` when `physical > 0 && physical - used >= 450 MiB`,
-/// and reverts smoothly to `5_120` only when headroom drops `< 300 MiB` (150 MiB hysteresis).
+/// lifts `5_120 -> 5_632` ONLY once the 3D world is loaded (`used >= 1,500 MiB`) AND `physical - used >= 900 MiB`,
+/// and reverts smoothly to `5_120` when headroom drops `< 550 MiB` (350 MiB hysteresis — zero boot/mid-play churn).
 pub(crate) fn adaptive_pso_cap_step(
     base_most: usize,
     currently_lifted: bool,
@@ -212,6 +214,9 @@ pub(crate) fn adaptive_pso_cap_step(
     enabled: bool,
 ) -> (usize, bool) {
     if !enabled || base_most != KEPT_SMALL_VRAM || physical == 0 {
+        return (base_most, false);
+    }
+    if !currently_lifted && used < ADAPTIVE_MIN_WORLD_USED {
         return (base_most, false);
     }
     let headroom = physical.saturating_sub(used);

@@ -18,7 +18,7 @@
 //! - default (`1` / `on` / `full`): Phase 5A + Phase 5B pass-lifetime aliasing with live fallback.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,22 +31,36 @@ use crate::d3d::err;
 
 /// Placement alignment for RT/DS textures on D3D12 (64 KiB).
 pub(crate) const ALIAS_ALIGN: u64 = 64 << 10;
-/// Size of each Phase 5A placed RT/DS slab and Phase 5B transient alias slab.
-pub(crate) const RTDS_SLAB_BYTES: u64 = 64 << 20;
-/// Largest single RT/DS texture packed into a Phase 5A non-aliased slab (larger targets stay committed or modal-aliased).
-pub(crate) const RTDS_POOL_MAX_BYTES: u64 = 32 << 20;
+/// Size of each Phase 5A placed RT/DS slab (`32 MiB`, halving slack & CreateHeap latency vs 64 MiB while doubling cold-slab granularity).
+pub(crate) const RTDS_SLAB_BYTES: u64 = 32 << 20;
+/// Maximum size of a Phase 5B transient alias slab (`64 MiB`; actual heap created matches exact solved `peak_end`).
+pub(crate) const ALIAS_SLAB_BYTES: u64 = 64 << 20;
+/// Largest single RT/DS texture packed into a Phase 5A non-aliased slab (`16 MiB`; larger targets stay standalone W8-demotable).
+pub(crate) const RTDS_POOL_MAX_BYTES: u64 = 16 << 20;
+/// Fullscreen high-res modal RT/DS dimensions (`>= 2560x1440`) excluded from `RtdsPool` so 4K Pause Map / Movie / UI
+/// targets stay individually W8-demotable (`0 MiB` local VRAM when closed).
+pub(crate) const RTDS_POOL_MAX_WIDTH: u64 = 2560;
+pub(crate) const RTDS_POOL_MAX_HEIGHT: u32 = 1440;
+/// Maximum slab-level demote/repromote cycles before a warm `RtdsPool` slab stays permanently `HIGH` (no ping-pong).
+pub(crate) const RTDS_SLAB_MAX_REPROMOTES: u8 = 2;
 /// Minimum RT/DS texture size eligible for Phase 5B pass-lifetime aliasing (1 MiB).
 pub(crate) const ALIAS_MIN_BYTES: u64 = 1 << 20;
 /// Consecutive clean frames required before proving two transient RT/DS surfaces disjoint for aliasing.
 pub(crate) const ALIAS_WARMUP_FRAMES: u32 = 60;
 /// Minimum net VRAM saved before committing a live frame-boundary alias repack (16 MiB).
 pub(crate) const ALIAS_MIN_SAVINGS_BYTES: u64 = 16 << 20;
-/// Earliest frame eligible for live Phase 5B alias repacking (skip 5-draw boot logo / intro screens).
-pub(crate) const ALIAS_MIN_FRAME: u64 = 300;
+/// Earliest frame to record non-aliased Phase 5B observations (skip boot/loading transitions so RTs are not falsely banned).
+pub(crate) const ALIAS_OBSERVE_START_FRAME: u64 = 600;
+/// Post-boot pre-clear read strikes required before permanently excluding a non-aliased RT from Phase 5B.
+pub(crate) const ALIAS_MAX_READ_BEFORE_INIT_STRIKES: u8 = 3;
+/// Earliest frame eligible for live Phase 5B alias repacking (skip boot logo / intro loading).
+pub(crate) const ALIAS_MIN_FRAME: u64 = 600;
 /// Minimum frames between consecutive Phase 5B alias repacks (10 s at 30 FPS).
 pub(crate) const ALIAS_REPACK_COOLDOWN: u64 = 300;
-/// Idle frame threshold before a high-res modal RT (`>= 2560x1440`) qualifies for the cold modal alias slab.
-pub(crate) const MODAL_IDLE_FRAMES: u64 = 120;
+/// Idle frame threshold before a multi-frame modal RT (`>= 2560x1440`) qualifies for the cold modal alias slab.
+pub(crate) const MODAL_IDLE_FRAMES: u64 = 180;
+/// Minimum distinct frames a modal RT must have been rendered across before `is_modal` triggers (never alias 1-frame baked LUTs!).
+pub(crate) const MODAL_MIN_SEEN_FRAMES: u32 = 3;
 
 /// Active operating mode parsed once from `LARP_PC_RTDS_ALIAS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +112,10 @@ pub(crate) struct AliasStats {
     pub(crate) pool_committed_bytes: u64,
     pub(crate) pool_used_bytes: u64,
     pub(crate) pool_slack_bytes: u64,
+    pub(crate) pool_cold_slabs: u64,
+    pub(crate) pool_cold_bytes: u64,
+    pub(crate) pool_demoted: u64,
+    pub(crate) pool_promoted: u64,
     pub(crate) alias_heaps: u64,
     pub(crate) alias_physical_bytes: u64,
     pub(crate) alias_logical_bytes: u64,
@@ -106,6 +124,9 @@ pub(crate) struct AliasStats {
     pub(crate) alias_barriers: u64,
     pub(crate) fallback_promotions: u64,
     pub(crate) zero_inits: u64,
+    pub(crate) obs_tracked: u64,
+    pub(crate) obs_banned: u64,
+    pub(crate) obs_clean_ready: u64,
 }
 
 /// Process-wide lock-free counters readable from `figures.rs` and `panels/overlay`.
@@ -113,6 +134,8 @@ struct GlobalAliasStats {
     pool_heaps: AtomicU64,
     pool_committed: AtomicU64,
     pool_used: AtomicU64,
+    pool_demoted: AtomicU64,
+    pool_promoted: AtomicU64,
     alias_heaps: AtomicU64,
     alias_physical: AtomicU64,
     alias_logical: AtomicU64,
@@ -128,6 +151,8 @@ impl GlobalAliasStats {
             pool_heaps: AtomicU64::new(0),
             pool_committed: AtomicU64::new(0),
             pool_used: AtomicU64::new(0),
+            pool_demoted: AtomicU64::new(0),
+            pool_promoted: AtomicU64::new(0),
             alias_heaps: AtomicU64::new(0),
             alias_physical: AtomicU64::new(0),
             alias_logical: AtomicU64::new(0),
@@ -151,6 +176,10 @@ pub(crate) fn global_stats() -> AliasStats {
         pool_committed_bytes: pool_committed,
         pool_used_bytes: pool_used,
         pool_slack_bytes: pool_committed.saturating_sub(pool_used),
+        pool_cold_slabs: 0,
+        pool_cold_bytes: 0,
+        pool_demoted: GLOBAL_STATS.pool_demoted.load(Relaxed),
+        pool_promoted: GLOBAL_STATS.pool_promoted.load(Relaxed),
         alias_heaps: GLOBAL_STATS.alias_heaps.load(Relaxed),
         alias_physical_bytes: alias_physical,
         alias_logical_bytes: alias_logical,
@@ -159,6 +188,9 @@ pub(crate) fn global_stats() -> AliasStats {
         alias_barriers: GLOBAL_STATS.alias_barriers.load(Relaxed),
         fallback_promotions: GLOBAL_STATS.fallback_promotions.load(Relaxed),
         zero_inits: GLOBAL_STATS.zero_inits.load(Relaxed),
+        obs_tracked: 0,
+        obs_banned: 0,
+        obs_clean_ready: 0,
     }
 }
 
@@ -215,8 +247,22 @@ impl FreeList {
     }
 }
 
-struct RtdsSlab {
+/// Lock-free per-slab residency tracking shared between `RtdsSlab` and every `RtdsLease::Pooled` in that slab.
+pub(crate) struct SlabResidency {
     heap: ID3D12Heap,
+    bytes: u64,
+    last_used: AtomicU64,
+    residency_low: AtomicBool,
+    repromote_count: AtomicU8,
+}
+
+// SAFETY: `ID3D12Heap` is a free-threaded COM interface and all fields are atomic/immutable.
+unsafe impl Send for SlabResidency {}
+// SAFETY: as above.
+unsafe impl Sync for SlabResidency {}
+
+struct RtdsSlab {
+    residency: Arc<SlabResidency>,
     bytes: u64,
     used: u64,
     free: FreeList,
@@ -233,7 +279,7 @@ pub(crate) enum RtdsLease {
         slab_idx: usize,
         offset: u64,
         bytes: u64,
-        _heap: ID3D12Heap,
+        residency: Arc<SlabResidency>,
     },
     Aliased {
         manager: Arc<AliasManager>,
@@ -259,6 +305,20 @@ impl RtdsLease {
     #[inline]
     pub(crate) fn is_aliased(&self) -> bool {
         matches!(self, RtdsLease::Aliased { .. })
+    }
+
+    /// Lock-free hot-path slab recency stamp: marks the owning Phase 5A slab touched on frame `now` and promotes
+    /// it atomically back from `MINIMUM` to `HIGH` residency if it was cold-demoted (Wave D2.9.2).
+    #[inline]
+    pub(crate) fn touch(&self, now: u64) {
+        if let RtdsLease::Pooled { pool, residency, .. } = self {
+            if residency.last_used.load(Relaxed) != now {
+                residency.last_used.store(now, SeqCst);
+            }
+            if residency.residency_low.load(SeqCst) {
+                pool.promote_slab(residency, true);
+            }
+        }
     }
 
     pub(crate) fn init_to_common_sync(&self, resource: &ID3D12Resource, is_depth: bool) -> windows::core::Result<()> {
@@ -292,6 +352,7 @@ pub(crate) struct RtdsPool {
     device: ID3D12Device10,
     zero_init: Option<Arc<ZeroInitHeaps>>,
     slabs: Mutex<Vec<Option<RtdsSlab>>>,
+    residency_lock: Mutex<()>,
     alive: AtomicU64,
 }
 
@@ -302,22 +363,57 @@ unsafe impl Sync for RtdsPool {}
 
 impl RtdsPool {
     fn new(device: ID3D12Device10, zero_init: Option<Arc<ZeroInitHeaps>>) -> Arc<Self> {
-        Arc::new(Self { device, zero_init, slabs: Mutex::default(), alive: AtomicU64::new(0) })
+        Arc::new(Self {
+            device,
+            zero_init,
+            slabs: Mutex::default(),
+            residency_lock: Mutex::default(),
+            alive: AtomicU64::new(0),
+        })
     }
 
-    fn take(&self, aligned_bytes: u64) -> Option<(ID3D12Heap, u64, usize)> {
+    #[cold]
+    fn promote_slab(&self, residency: &SlabResidency, count_repromote: bool) {
+        let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if residency.residency_low.swap(false, SeqCst)
+            && let Ok(base) = self.device.cast::<ID3D12Device>()
+        {
+            card::stays(&base, &residency.heap, false);
+            if count_repromote {
+                residency.repromote_count.fetch_add(1, Relaxed);
+                GLOBAL_STATS.pool_promoted.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    fn take(&self, aligned_bytes: u64, now: u64) -> Option<(ID3D12Heap, u64, usize, Arc<SlabResidency>)> {
         if aligned_bytes == 0 || aligned_bytes > RTDS_POOL_MAX_BYTES {
             return None;
         }
         let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
-        for (idx, slot) in slabs.iter_mut().enumerate() {
-            let Some(slab) = slot.as_mut() else { continue };
-            if let Some(offset) = slab.free.take(aligned_bytes) {
-                slab.used += aligned_bytes;
-                slab.empty_since = None;
-                self.alive.fetch_add(1, Relaxed);
-                GLOBAL_STATS.pool_used.fetch_add(aligned_bytes, Relaxed);
-                return Some((slab.heap.clone(), offset, idx));
+        // Pass 1: prefer already-warm (`HIGH`) slabs so new active gameplay RTs do not wake up cold-demoted slabs.
+        // Pass 2: reuse a cold slab if no warm slab has room, then promote it back to `HIGH` cleanly.
+        for accept_cold in [false, true] {
+            for (idx, slot) in slabs.iter_mut().enumerate() {
+                let Some(slab) = slot.as_mut() else { continue };
+                let is_cold = slab.residency.residency_low.load(Relaxed);
+                if is_cold != accept_cold {
+                    continue;
+                }
+                if let Some(offset) = slab.free.take(aligned_bytes) {
+                    slab.used += aligned_bytes;
+                    slab.empty_since = None;
+                    slab.residency.last_used.store(now, SeqCst);
+                    let residency = slab.residency.clone();
+                    let heap = residency.heap.clone();
+                    self.alive.fetch_add(1, Relaxed);
+                    GLOBAL_STATS.pool_used.fetch_add(aligned_bytes, Relaxed);
+                    drop(slabs);
+                    if is_cold {
+                        self.promote_slab(&residency, false);
+                    }
+                    return Some((heap, offset, idx, residency));
+                }
             }
         }
         drop(slabs);
@@ -338,7 +434,14 @@ impl RtdsPool {
         }
         let mut free = FreeList::of(slab_bytes);
         let offset = free.take(aligned_bytes)?;
-        let new_slab = RtdsSlab { heap: heap.clone(), bytes: slab_bytes, used: aligned_bytes, free, empty_since: None };
+        let residency = Arc::new(SlabResidency {
+            heap: heap.clone(),
+            bytes: slab_bytes,
+            last_used: AtomicU64::new(now),
+            residency_low: AtomicBool::new(false),
+            repromote_count: AtomicU8::new(0),
+        });
+        let new_slab = RtdsSlab { residency: residency.clone(), bytes: slab_bytes, used: aligned_bytes, free, empty_since: None };
 
         let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
         let idx = if let Some(i) = slabs.iter().position(Option::is_none) {
@@ -352,7 +455,7 @@ impl RtdsPool {
         GLOBAL_STATS.pool_heaps.fetch_add(1, Relaxed);
         GLOBAL_STATS.pool_committed.fetch_add(slab_bytes, Relaxed);
         GLOBAL_STATS.pool_used.fetch_add(aligned_bytes, Relaxed);
-        Some((heap, offset, idx))
+        Some((heap, offset, idx, residency))
     }
 
     fn give(&self, slab_idx: usize, offset: u64, bytes: u64) {
@@ -369,21 +472,30 @@ impl RtdsPool {
     }
 
     /// Creates a Phase 5A placed RT/DS texture with `InitialLayout = D3D12_BARRIER_LAYOUT_UNDEFINED`.
+    /// Excludes MSAA, `> 16 MiB` targets, and `>= 2560x1440` fullscreen modal RTs so large/modal targets stay
+    /// standalone committed resources that W8 cold demotion evicts individually to `0 MiB` local VRAM when closed.
     pub(crate) fn create_placed(
         self: &Arc<Self>,
         desc: &D3D12_RESOURCE_DESC1,
         alloc_size: u64,
         alloc_align: u64,
         casts: &[DXGI_FORMAT],
+        cur_frame: u64,
     ) -> windows::core::Result<Option<(ID3D12Resource, u64, RtdsLease)>> {
-        if desc.SampleDesc.Count > 1 || alloc_size == 0 || alloc_size > RTDS_POOL_MAX_BYTES || alloc_align > ALIAS_ALIGN {
+        if desc.SampleDesc.Count > 1
+            || desc.Width >= RTDS_POOL_MAX_WIDTH
+            || desc.Height >= RTDS_POOL_MAX_HEIGHT
+            || alloc_size == 0
+            || alloc_size > RTDS_POOL_MAX_BYTES
+            || alloc_align > ALIAS_ALIGN
+        {
             return Ok(None);
         }
         let aligned = align_up(alloc_size, alloc_align);
-        let Some((heap, offset, slab_idx)) = self.take(aligned) else {
+        let Some((heap, offset, slab_idx, residency)) = self.take(aligned, cur_frame) else {
             return Ok(None);
         };
-        let lease = RtdsLease::Pooled { pool: self.clone(), slab_idx, offset, bytes: aligned, _heap: heap.clone() };
+        let lease = RtdsLease::Pooled { pool: self.clone(), slab_idx, offset, bytes: aligned, residency };
         let mut resource: Option<ID3D12Resource> = None;
         // SAFETY: `[offset, offset + aligned)` is exclusively owned by `lease`, `ALLOW_ONLY_RT_DS_TEXTURES` heap,
         // `InitialLayout = UNDEFINED` matches Enhanced Barriers contract; initialized to `COMMON` via batched
@@ -408,6 +520,43 @@ impl RtdsPool {
         }
     }
 
+    /// Demotes whole untouched Phase 5A `RtdsSlab` heaps (`>= min_idle_frames` since last texture touch) from
+    /// `HIGH` to `MINIMUM` residency priority so cold boot/menu slabs page out cleanly under VRAM pressure.
+    pub(crate) fn demote_cold_slabs(&self, now: u64, min_idle_frames: u64) -> usize {
+        let candidates: Vec<Arc<SlabResidency>> = {
+            let Ok(slabs) = self.slabs.try_lock() else { return 0 };
+            slabs
+                .iter()
+                .flatten()
+                .filter(|s| {
+                    s.used > 0
+                        && !s.residency.residency_low.load(Relaxed)
+                        && s.residency.repromote_count.load(Relaxed) < RTDS_SLAB_MAX_REPROMOTES
+                        && now.saturating_sub(s.residency.last_used.load(Relaxed)) >= min_idle_frames
+                })
+                .map(|s| s.residency.clone())
+                .collect()
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+        let Ok(base) = self.device.cast::<ID3D12Device>() else { return 0 };
+        let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut demoted = 0usize;
+        for res in candidates {
+            if !res.residency_low.swap(true, SeqCst) {
+                if now.saturating_sub(res.last_used.load(SeqCst)) < min_idle_frames {
+                    res.residency_low.store(false, SeqCst);
+                    continue;
+                }
+                card::minimum_priority_heap(&base, &res.heap);
+                GLOBAL_STATS.pool_demoted.fetch_add(1, Relaxed);
+                demoted += 1;
+            }
+        }
+        demoted
+    }
+
     /// Non-blocking empty-slab trim for `Textures::frame()` and `SpillGuard`.
     pub(crate) fn take_trimmed_empties(&self, min_age: Duration, keep_spare: usize) -> (Vec<ID3D12Heap>, u64) {
         let Ok(mut slabs) = self.slabs.try_lock() else { return (Vec::new(), 0) };
@@ -425,7 +574,7 @@ impl RtdsPool {
                     freed += removed.bytes;
                     GLOBAL_STATS.pool_heaps.fetch_sub(1, Relaxed);
                     GLOBAL_STATS.pool_committed.fetch_sub(removed.bytes, Relaxed);
-                    gone.push(removed.heap);
+                    gone.push(removed.residency.heap.clone());
                 }
             }
         }
@@ -441,6 +590,18 @@ impl RtdsPool {
             used += s.used;
         }
         (self.alive.load(Relaxed), count, bytes, bytes.saturating_sub(used))
+    }
+
+    pub(crate) fn cold_stats(&self) -> (u64, u64) {
+        let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cold_slabs, mut cold_bytes) = (0u64, 0u64);
+        for s in slabs.iter().flatten() {
+            if s.used > 0 && s.residency.residency_low.load(Relaxed) {
+                cold_slabs += 1;
+                cold_bytes += s.residency.bytes;
+            }
+        }
+        (cold_slabs, cold_bytes)
     }
 }
 
@@ -756,6 +917,8 @@ struct PassObservation {
     min_first: u32,
     max_last: u32,
     stable_clean_frames: u32,
+    frames_seen: u32,
+    read_before_init_strikes: u8,
     ever_read_before_init: bool,
     last_frame_seen: u64,
     /// True once packed into `TransientAliasHeap`.
@@ -776,6 +939,8 @@ impl PassObservation {
             min_first: u32::MAX,
             max_last: 0,
             stable_clean_frames: 0,
+            frames_seen: 0,
+            read_before_init_strikes: 0,
             ever_read_before_init: false,
             last_frame_seen: frame,
             aliased: false,
@@ -1195,11 +1360,12 @@ impl AliasManager {
         alloc_size: u64,
         alloc_align: u64,
         casts: &[DXGI_FORMAT],
+        cur_frame: u64,
     ) -> windows::core::Result<Option<(ID3D12Resource, u64, RtdsLease)>> {
         if self.mode == AliasMode::Off {
             return Ok(None);
         }
-        let Some((resource, aligned, lease)) = self.pool.create_placed(desc, alloc_size, alloc_align, casts)? else {
+        let Some((resource, aligned, lease)) = self.pool.create_placed(desc, alloc_size, alloc_align, casts, cur_frame)? else {
             return Ok(None);
         };
         let is_depth = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != D3D12_RESOURCE_FLAG_NONE;
@@ -1218,6 +1384,14 @@ impl AliasManager {
             }
             Ok(Some((resource, aligned, lease)))
         }
+    }
+
+    /// Demotes cold Phase 5A `RtdsPool` slabs untouched for `>= min_idle_frames` to `MINIMUM` residency priority.
+    pub(crate) fn demote_cold_slabs(&self, now: u64, min_idle_frames: u64) -> usize {
+        if self.mode == AliasMode::Off {
+            return 0;
+        }
+        self.pool.demote_cold_slabs(now, min_idle_frames)
     }
 
     /// Cold fallback for the ultra-rare case where a brand-new placed RT/DS resource is first touched on a
@@ -1253,9 +1427,14 @@ impl AliasManager {
             return false;
         }
         let frame = if frame != 0 { frame } else { self.current_frame.load(Relaxed) };
+        // Ignore boot/loading frames for non-aliased observation so boot binds never permanently blacklist gameplay RTs;
+        // ALWAYS guard live aliased textures regardless of frame number.
+        if !is_aliased && frame < ALIAS_OBSERVE_START_FRAME {
+            return false;
+        }
         let pass = self.pass_cursor.load(Relaxed);
         let Ok(mut st) = self.state.try_lock() else { return false };
-        if st.unalias_permanent.contains(&object) {
+        if !is_aliased && st.unalias_permanent.contains(&object) {
             return false;
         }
         let obs = st
@@ -1274,9 +1453,9 @@ impl AliasManager {
             obs.cur_first_was_init = is_init_clear_or_discard;
             if !is_init_clear_or_discard {
                 obs.cur_read_before_init = true;
-                obs.ever_read_before_init = true;
-                st.unalias_permanent.insert(object);
                 if is_aliased {
+                    obs.ever_read_before_init = true;
+                    st.unalias_permanent.insert(object);
                     st.pending_fallback.push((object, tex_id));
                     self.has_pending_fallback.store(true, Release);
                     GLOBAL_STATS.fallback_promotions.fetch_add(1, Relaxed);
@@ -1287,6 +1466,11 @@ impl AliasManager {
                         "alias_fallback: pre-clear read on aliased RT/DS — scheduling dedicated promotion"
                     );
                     return true;
+                }
+                obs.read_before_init_strikes = obs.read_before_init_strikes.saturating_add(1);
+                if obs.read_before_init_strikes >= ALIAS_MAX_READ_BEFORE_INIT_STRIKES {
+                    obs.ever_read_before_init = true;
+                    st.unalias_permanent.insert(object);
                 }
             }
         } else {
@@ -1326,6 +1510,7 @@ impl AliasManager {
         let mut candidates = Vec::new();
         for (&tex_id, obs) in st.observations.iter_mut() {
             if obs.cur_first != u32::MAX {
+                obs.frames_seen = obs.frames_seen.saturating_add(1);
                 if obs.cur_first_was_init && !obs.cur_read_before_init && !obs.ever_read_before_init {
                     obs.min_first = obs.min_first.min(obs.cur_first);
                     obs.max_last = obs.max_last.max(obs.cur_last);
@@ -1341,7 +1526,10 @@ impl AliasManager {
             if obs.aliased || obs.ever_read_before_init || unalias.contains(&obs.object) {
                 continue;
             }
-            let is_modal = (obs.width >= 2560 || obs.height >= 1440)
+            // Require `frames_seen >= MODAL_MIN_SEEN_FRAMES` so a 1-frame baked boot LUT/cubemap that stays in
+            // `Layout::Home` for SRV reads is NEVER misclassified as an idle modal RT.
+            let is_modal = obs.frames_seen >= MODAL_MIN_SEEN_FRAMES
+                && (obs.width >= 2560 || obs.height >= 1440)
                 && obs.bytes >= (8 << 20)
                 && now.saturating_sub(obs.last_frame_seen) >= MODAL_IDLE_FRAMES;
             if obs.stable_clean_frames >= ALIAS_WARMUP_FRAMES && obs.min_first <= obs.max_last {
@@ -1373,7 +1561,7 @@ impl AliasManager {
         {
             return None;
         }
-        let (placements, slab_sizes, logical, physical) = solve_alias_offsets(&candidates, RTDS_SLAB_BYTES);
+        let (placements, slab_sizes, logical, physical) = solve_alias_offsets(&candidates, ALIAS_SLAB_BYTES);
         let saved = logical.saturating_sub(physical);
         if placements.len() < 2 || saved < ALIAS_MIN_SAVINGS_BYTES {
             return None;
@@ -1542,6 +1730,7 @@ impl AliasManager {
 
     pub(crate) fn alias_stats(&self) -> AliasStats {
         let (alive_pool, pool_heaps, pool_committed, pool_slack) = self.pool.stats();
+        let (pool_cold_slabs, pool_cold_bytes) = self.pool.cold_stats();
         let _ = alive_pool;
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (mut alias_heaps, mut alias_physical, mut alias_logical, mut alias_textures) = (0u64, 0u64, 0u64, 0u64);
@@ -1551,11 +1740,22 @@ impl AliasManager {
             alias_logical += s.logical_bytes;
             alias_textures += u64::from(s.active_count);
         }
+        let obs_tracked = st.observations.len() as u64;
+        let obs_banned = st.unalias_permanent.len() as u64;
+        let obs_clean_ready = st
+            .observations
+            .values()
+            .filter(|o| !o.ever_read_before_init && o.stable_clean_frames >= ALIAS_WARMUP_FRAMES)
+            .count() as u64;
         AliasStats {
             pool_heaps,
             pool_committed_bytes: pool_committed,
             pool_used_bytes: pool_committed.saturating_sub(pool_slack),
             pool_slack_bytes: pool_slack,
+            pool_cold_slabs,
+            pool_cold_bytes,
+            pool_demoted: GLOBAL_STATS.pool_demoted.load(Relaxed),
+            pool_promoted: GLOBAL_STATS.pool_promoted.load(Relaxed),
             alias_heaps,
             alias_physical_bytes: alias_physical,
             alias_logical_bytes: alias_logical,
@@ -1564,6 +1764,9 @@ impl AliasManager {
             alias_barriers: GLOBAL_STATS.alias_barriers.load(Relaxed),
             fallback_promotions: GLOBAL_STATS.fallback_promotions.load(Relaxed),
             zero_inits: GLOBAL_STATS.zero_inits.load(Relaxed),
+            obs_tracked,
+            obs_banned,
+            obs_clean_ready,
         }
     }
 }
@@ -1636,7 +1839,7 @@ mod tests {
             // Cold 4K pause-map modal RT (24 MiB) — mutually exclusive with active gameplay transients!
             AliasCandidate { tex_id: 4, object: 0x400, bytes: 24 << 20, first_pass: 0, last_pass: 0, is_modal: true },
         ];
-        let (placements, slabs, logical, physical) = solve_alias_offsets(&cands, RTDS_SLAB_BYTES);
+        let (placements, slabs, logical, physical) = solve_alias_offsets(&cands, ALIAS_SLAB_BYTES);
         assert_eq!(slabs.len(), 1, "all 4 targets fit into 1 alias slab with real overlap");
         assert_eq!(logical, 64 << 20);
         assert!(physical < logical, "expected physical ({physical}) < logical ({logical})");
@@ -1731,7 +1934,7 @@ mod tests {
 
         // 1. Phase 5A placed RT creation
         let (pooled_res, pooled_bytes, pooled_lease) = mgr
-            .create_pooled(&desc, info.SizeInBytes, info.Alignment, &[])
+            .create_pooled(&desc, info.SizeInBytes, info.Alignment, &[], 1)
             .expect("create_pooled")
             .expect("pooled RT");
         assert_eq!(pooled_bytes, aligned);
@@ -1914,9 +2117,9 @@ mod tests {
         };
         let info = unsafe { device10.GetResourceAllocationInfo2(0, 1, &desc, None) };
         let dinfo = unsafe { device10.GetResourceAllocationInfo2(0, 1, &depth_desc, None) };
-        let (rt_a, _, lease_a) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[]).expect("A").expect("A");
-        let (rt_dst, _, lease_dst) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[]).expect("dst").expect("dst");
-        let (ds_a, _, lease_ds) = mgr.create_pooled(&depth_desc, dinfo.SizeInBytes, dinfo.Alignment, &[]).expect("ds").expect("ds");
+        let (rt_a, _, lease_a) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[], 1).expect("A").expect("A");
+        let (rt_dst, _, lease_dst) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[], 1).expect("dst").expect("dst");
+        let (ds_a, _, lease_ds) = mgr.create_pooled(&depth_desc, dinfo.SizeInBytes, dinfo.Alignment, &[], 1).expect("ds").expect("ds");
         assert!(mgr.has_pending_inits(), "armed mode must queue inits without synchronous fence stall");
         let batch1 = mgr.take_pending_inits();
         assert_eq!(batch1.len(), 3);
@@ -1974,7 +2177,7 @@ mod tests {
         // 2. Drop RT_A so its physical offset 0 returns to RtdsPool, then allocate RT_B at the EXACT same offset!
         drop(rt_a);
         drop(lease_a);
-        let (rt_b, _, lease_b) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[]).expect("B").expect("B");
+        let (rt_b, _, lease_b) = mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[], 2).expect("B").expect("B");
         let RtdsLease::Pooled { offset: b_off, .. } = &lease_b else { panic!("expected pooled") };
         assert_eq!(*b_off, 0, "RT_B must recycle RT_A's exact offset 0");
         let batch2 = mgr.take_pending_inits();

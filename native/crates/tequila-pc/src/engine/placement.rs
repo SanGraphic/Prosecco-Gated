@@ -334,15 +334,18 @@ fn zen4_single_ccd_profile(
         return None;
     }
     active.sort_unstable_by_key(|m| m.trailing_zeros());
-    let mut render_cpus = Vec::with_capacity(phys_cores - 1);
-    let mut bg_cpus = Vec::with_capacity(phys_cores + 1);
+    // Wave D2.9.2: span `render_cpus` across ALL primary physical threads (never squeeze 6 recording threads onto 5 CPUs!)
+    // and confine `bg_cpus` strictly to the trailing physical core(s) (last 1 core on 6–7C, last 2 cores on 8C) so
+    // render cores `0..(phys_cores - bg_cores)` suffer ZERO background/I/O SMT sibling contention!
+    let bg_cores = if phys_cores >= 8 { 2 } else { 1 };
+    let bg_start = phys_cores - bg_cores;
+    let mut render_cpus = Vec::with_capacity(phys_cores);
+    let mut bg_cpus = Vec::with_capacity(bg_cores * 2);
     for (idx, &m) in active.iter().enumerate() {
         let primary = m.trailing_zeros();
         let sibling = (m & !(1u64 << primary)).trailing_zeros();
-        if idx + 1 < phys_cores {
-            render_cpus.push(primary);
-            bg_cpus.push(sibling);
-        } else {
+        render_cpus.push(primary);
+        if idx >= bg_start {
             bg_cpus.push(primary);
             bg_cpus.push(sibling);
         }
@@ -846,17 +849,17 @@ mod tests {
         let p6 = zen4_single_ccd_profile(&c6, &l3_6, 0x0FFF, Mode::Auto, true).expect("6C/12T single-CCD profile");
         assert_eq!(p6.phys_cores, 6);
         assert_eq!(p6.logical_cores, 12);
-        assert_eq!(p6.render_cpus, vec![0, 2, 4, 6, 8]);
-        assert_eq!(p6.bg_cpus, vec![1, 3, 5, 7, 9, 10, 11]);
+        assert_eq!(p6.render_cpus, vec![0, 2, 4, 6, 8, 10]);
+        assert_eq!(p6.bg_cpus, vec![10, 11]);
 
-        // 8C/16T single-CCD Zen 4: physical cores 0..7 -> render [0,2,4,6,8,10,12], bg [1,3,5,7,9,11,13,14,15].
+        // 8C/16T single-CCD Zen 4: all 8 primaries for render, last 2 physical cores [12,13,14,15] for bg (zero SMT noise on cores 0..5).
         let c8 = cores(0, 0, 8, 2);
         let l3_8 = [(32, 0xFFFF)];
         let p8 = zen4_single_ccd_profile(&c8, &l3_8, 0xFFFF, Mode::Auto, true).expect("8C/16T single-CCD profile");
         assert_eq!(p8.phys_cores, 8);
         assert_eq!(p8.logical_cores, 16);
-        assert_eq!(p8.render_cpus, vec![0, 2, 4, 6, 8, 10, 12]);
-        assert_eq!(p8.bg_cpus, vec![1, 3, 5, 7, 9, 11, 13, 14, 15]);
+        assert_eq!(p8.render_cpus, vec![0, 2, 4, 6, 8, 10, 12, 14]);
+        assert_eq!(p8.bg_cpus, vec![12, 13, 14, 15]);
 
         // <= 4C auto-bypass.
         let c4 = cores(0, 0, 4, 2);

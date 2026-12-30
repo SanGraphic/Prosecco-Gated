@@ -66,7 +66,7 @@ impl AllocationSizes {
     }
 }
 
-use super::alias_heap::{AliasManager, AliasMode, AliasSlot, PlannedPlacement, RtdsLease};
+use super::alias_heap::{ALIAS_MIN_BYTES, ALIAS_V2_MAX_HEIGHT, ALIAS_V2_MAX_WIDTH, AliasManager, AliasMode, AliasSlot, PlannedPlacement, RtdsLease};
 use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
@@ -124,10 +124,48 @@ const POST_BOOT_MODAL_MIN_BYTES: u64 = 4 << 20;
 const COLD_RTDS_MIN_BYTES: u64 = 1 << 20;
 const COLD_RTDS_SWEEP_PERIOD: u64 = 60;
 const COLD_RTDS_MAX_REPROMOTES: u8 = 2;
+/// Wave D3.2 (`P4`): 3x exponential idle backoff after the first repromote (`600f -> 1,800f`, modal `300f -> 900f`)
+/// plus largest-first per-sweep burst cap (`<= 8` targets/sweep) to break 30-target WDDM ping-pong bursts.
+const COLD_RTDS_REPROMOTE_BACKOFF_MULT: u64 = 3;
+const COLD_RTDS_MAX_DEMOTE_PER_SWEEP: usize = 8;
+
+/// Wave D3.2 (`P3`): Bounded standalone committed RT/DS recycle cache (`1–16 MiB` single-sample retired targets)
+/// eliminating repeated mid-play `CreateCommittedResource3` stalls (e.g. `1920x1088` 8 MiB RTs hitting 36.8 ms).
+const RECYCLE_MIN_BYTES: u64 = 1 << 20;
+const RECYCLE_MAX_BYTES_ONE: u64 = 16 << 20;
+const RECYCLE_CAP_ENTRIES: usize = 4;
+const RECYCLE_CAP_BYTES: u64 = 32 << 20;
+const RECYCLE_MAX_PER_KEY: usize = 2;
+const RECYCLE_TTL_FRAMES: u64 = 180;
+const RECYCLE_CAP_ENTRIES_OVER: usize = 2;
+const RECYCLE_CAP_BYTES_OVER: u64 = 16 << 20;
+const RECYCLE_TTL_FRAMES_OVER: u64 = 90;
 
 #[inline]
 fn cold_rtds_idle_frames(phys_overflow_bytes: u64) -> u64 {
     if phys_overflow_bytes > 0 { COLD_RTDS_FRAMES_OVER_PHYS } else { COLD_RTDS_FRAMES }
+}
+
+#[inline]
+fn cold_rtds_target_idle(base_idle: u64, is_modal: bool, repromotes: u8, backoff_on: bool) -> u64 {
+    let first = if is_modal { base_idle.min(COLD_MODAL_RTDS_FRAMES) } else { base_idle };
+    if backoff_on && repromotes == 1 {
+        first.saturating_mul(COLD_RTDS_REPROMOTE_BACKOFF_MULT)
+    } else {
+        first
+    }
+}
+
+/// Kill-switch for Wave D3.2 W8 cold RT/DS 3x backoff & per-sweep burst cap (`LARP_COLD_RTDS_BACKOFF=0` disables).
+fn cold_rtds_backoff_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_COLD_RTDS_BACKOFF"))
+}
+
+/// Kill-switch for Wave D3.2 standalone RT/DS recycle cache (`LARP_PC_RTDS_RECYCLE=0` disables).
+fn rtds_recycle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RTDS_RECYCLE"))
 }
 
 fn pool_on() -> bool {
@@ -487,7 +525,7 @@ const CASTS: [(u32, u32); 1] = [(42, 67)];
 const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
 
 /// The title's description of a texture, read out of `D3D12_RESOURCE_DESC`'s words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
     pub(crate) dimension: u32,
     pub(crate) width: u64,
@@ -1321,6 +1359,27 @@ impl TextureDrops {
         retained
     }
 
+    fn release_raw(&self, resources: Vec<(ID3D12Resource, Option<PlacedLease>, Option<[Option<TwinPlane>; 2]>)>) {
+        if resources.is_empty() {
+            return;
+        }
+        match self.send.try_send(DropBatch::Resources(resources)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(batch)) => drop(batch),
+            Err(TrySendError::Disconnected(batch)) => {
+                tracing::warn!("PC renderer: texture release worker stopped, freeing textures here");
+                drop(batch);
+            }
+        }
+    }
+
+    fn release_plain(&self, resources: Vec<ID3D12Resource>) {
+        if resources.is_empty() {
+            return;
+        }
+        self.release_raw(resources.into_iter().map(|r| (r, None, None)).collect());
+    }
+
     fn release_heaps(&self, heaps: Vec<ID3D12Heap>) {
         if heaps.is_empty() {
             return;
@@ -1344,6 +1403,122 @@ impl TextureDrops {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RecycleKey {
+    title: Shape,
+    used_format: u32,
+    flags: u32,
+    has_casts: bool,
+}
+
+struct RecycledEntry {
+    key: RecycleKey,
+    resource: ID3D12Resource,
+    bytes: u64,
+    parked_frame: u64,
+}
+
+#[derive(Default)]
+struct RecycleInner {
+    entries: VecDeque<RecycledEntry>,
+    total_bytes: u64,
+}
+
+/// Bounded FIFO/MRU cache for GPU-retired (`FRAMES = 6`, `Arc::strong_count == 1`, `COMMON` layout)
+/// standalone committed single-sample RT/DS resources (`1–16 MiB`).
+/// Leaf mutex invariant: all COM `ID3D12Resource` drops are returned to the caller and dropped off-lock.
+#[derive(Default)]
+struct CommittedRecycleCache {
+    inner: Mutex<RecycleInner>,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; cache state is protected by a leaf mutex.
+unsafe impl Send for CommittedRecycleCache {}
+// SAFETY: as above.
+unsafe impl Sync for CommittedRecycleCache {}
+
+impl CommittedRecycleCache {
+    #[inline]
+    fn limits(over_phys: bool) -> (usize, u64, u64) {
+        if over_phys {
+            (RECYCLE_CAP_ENTRIES_OVER, RECYCLE_CAP_BYTES_OVER, RECYCLE_TTL_FRAMES_OVER)
+        } else {
+            (RECYCLE_CAP_ENTRIES, RECYCLE_CAP_BYTES, RECYCLE_TTL_FRAMES)
+        }
+    }
+
+    fn try_take(&self, key: RecycleKey) -> Option<(ID3D12Resource, u64)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = inner.entries.iter().rposition(|e| e.key == key)?;
+        let entry = inner.entries.remove(idx)?;
+        inner.total_bytes = inner.total_bytes.saturating_sub(entry.bytes);
+        Some((entry.resource, entry.bytes))
+    }
+
+    fn try_park(&self, key: RecycleKey, resource: ID3D12Resource, bytes: u64, frame: u64, over_phys: bool) -> Vec<ID3D12Resource> {
+        let (max_entries, max_bytes, _) = Self::limits(over_phys);
+        if bytes > max_bytes || max_entries == 0 {
+            return vec![resource];
+        }
+        let mut evicted = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let same_key = inner.entries.iter().filter(|e| e.key == key).count();
+        if same_key >= RECYCLE_MAX_PER_KEY
+            && let Some(idx) = inner.entries.iter().position(|e| e.key == key)
+            && let Some(old) = inner.entries.remove(idx)
+        {
+            inner.total_bytes = inner.total_bytes.saturating_sub(old.bytes);
+            evicted.push(old.resource);
+        }
+        while inner.entries.len() >= max_entries || inner.total_bytes + bytes > max_bytes {
+            let Some(old) = inner.entries.pop_front() else { break };
+            inner.total_bytes = inner.total_bytes.saturating_sub(old.bytes);
+            evicted.push(old.resource);
+        }
+        inner.total_bytes += bytes;
+        inner.entries.push_back(RecycledEntry { key, resource, bytes, parked_frame: frame });
+        evicted
+    }
+
+    fn sweep(&self, frame: u64, over_phys: bool) -> Vec<ID3D12Resource> {
+        let (max_entries, max_bytes, ttl) = Self::limits(over_phys);
+        let mut evicted = Vec::new();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.entries.is_empty() {
+            return evicted;
+        }
+        let mut kept = VecDeque::with_capacity(inner.entries.len());
+        let mut bytes = 0u64;
+        for entry in inner.entries.drain(..) {
+            if frame.saturating_sub(entry.parked_frame) >= ttl {
+                evicted.push(entry.resource);
+            } else {
+                bytes += entry.bytes;
+                kept.push_back(entry);
+            }
+        }
+        while kept.len() > max_entries || bytes > max_bytes {
+            let Some(old) = kept.pop_front() else { break };
+            bytes = bytes.saturating_sub(old.bytes);
+            evicted.push(old.resource);
+        }
+        inner.entries = kept;
+        inner.total_bytes = bytes;
+        evicted
+    }
+
+    fn drain_all(&self) -> Vec<ID3D12Resource> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.total_bytes = 0;
+        inner.entries.drain(..).map(|e| e.resource).collect()
+    }
+
+    fn stats(&self) -> (usize, u64) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.entries.len(), inner.total_bytes)
+    }
+}
+
 /// Takes the textures with these numbers out of every view when no list is begun that the card is not through with. An error: it did not come to
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
@@ -1354,6 +1529,7 @@ pub(crate) struct Textures {
     opt2: bool,
     pool: Arc<TexPool>,
     alias: Arc<AliasManager>,
+    recycle: CommittedRecycleCache,
     live: RwLock<Live>,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
     targets: RwLock<Map<u64, usize>>,
@@ -1436,6 +1612,9 @@ pub(crate) struct Counts {
     /// Cold RT/DS residency demotions (`HIGH -> MINIMUM`) and reuse promotions (`MINIMUM -> HIGH`).
     demoted_rtds: AtomicU64,
     promoted_rtds: AtomicU64,
+    /// Standalone RT/DS recycle cache hits & parked resources (Wave D3.2 `P3`).
+    recycled_rtds: AtomicU64,
+    parked_rtds: AtomicU64,
 }
 
 impl Textures {
@@ -1461,6 +1640,7 @@ impl Textures {
             opt2: on("LARP_PC_TEXTURES_OPT2"),
             pool,
             alias,
+            recycle: CommittedRecycleCache::default(),
             live: RwLock::new(Live { by_object: Map::default(), index: on("LARP_PC_TEXTURES_INDEX").then(Index::default) }),
             targets: RwLock::default(),
             copied: RwLock::default(),
@@ -1520,11 +1700,14 @@ impl Textures {
         let (rtds_gone, rtds_freed) = self.alias.take_trimmed_empties(min_age, keep_spare_per_bucket.min(1));
         gone.extend(rtds_gone);
         freed_bytes += rtds_freed;
-        let freed_count = gone.len() as u32;
+        let recycled_gone = self.recycle.drain_all();
+        let freed_count = gone.len() as u32 + recycled_gone.len() as u32;
         if let Some(drops) = &self.drops {
             drops.release_heaps(gone);
+            drops.release_plain(recycled_gone);
         } else {
             drop(gone);
+            drop(recycled_gone);
         }
         (freed_count, freed_bytes)
     }
@@ -1533,19 +1716,69 @@ impl Textures {
         if done.is_empty() {
             return;
         }
-        if allow_async && let Some(drops) = &self.drops {
-            let retained = drops.release(done);
+        let try_recycle = allow_async && rtds_recycle_on();
+        if !try_recycle {
+            if allow_async && let Some(drops) = &self.drops {
+                let retained = drops.release(done);
+                if retained > 0 {
+                    self.retained_after_retire.fetch_add(retained, Release);
+                }
+                return;
+            }
+            let mut retained = 0u64;
+            for g in done {
+                if Arc::strong_count(&g.tex) > 1 {
+                    retained += 1;
+                }
+                drop(g);
+            }
             if retained > 0 {
                 self.retained_after_retire.fetch_add(retained, Release);
             }
             return;
         }
+        let now = self.frame.load(Relaxed);
+        let over_phys = card::physical_overflow_bytes() > 0;
         let mut retained = 0u64;
+        let mut to_drop: Vec<(ID3D12Resource, Option<PlacedLease>, Option<[Option<TwinPlane>; 2]>)> = Vec::new();
         for g in done {
-            if Arc::strong_count(&g.tex) > 1 {
-                retained += 1;
+            match Arc::into_inner(g.tex) {
+                Some(t) => {
+                    let eligible = t._placed.is_none()
+                        && t._rtds_lease.is_none()
+                        && t.in_place.is_none()
+                        && !t.has_twins()
+                        && t.title.samples == 1
+                        && t.title.mips != 0
+                        && t.flags & (TARGET | DEPTH) != 0
+                        && t.bytes >= RECYCLE_MIN_BYTES
+                        && t.bytes <= RECYCLE_MAX_BYTES_ONE
+                        && !t.residency_low.load(Relaxed);
+                    if eligible {
+                        let key = RecycleKey {
+                            title: t.title,
+                            used_format: t.format,
+                            flags: t.flags,
+                            has_casts: !t.casts.is_empty(),
+                        };
+                        let evicted = self.recycle.try_park(key, t.resource, t.bytes, now, over_phys);
+                        self.counts.parked_rtds.fetch_add(1, Relaxed);
+                        to_drop.extend(evicted.into_iter().map(|r| (r, None, None)));
+                    } else {
+                        to_drop.push((t.resource, t._placed, t.twins.into_inner()));
+                    }
+                }
+                None => {
+                    retained += 1;
+                }
             }
-            drop(g);
+        }
+        if !to_drop.is_empty() {
+            if let Some(drops) = &self.drops {
+                drops.release_raw(to_drop);
+            } else {
+                drop(to_drop);
+            }
         }
         if retained > 0 {
             self.retained_after_retire.fetch_add(retained, Release);
@@ -1646,6 +1879,8 @@ impl Textures {
         let mut lease: Option<PlacedLease> = None;
         let mut rtds_lease: Option<RtdsLease> = None;
         let mut placed_bytes = 0u64;
+        let mut from_recycle = false;
+        let mut cached_info: Option<(u32, u64)> = None;
 
         let resource = if let Some((slab_id, heap, offset, slot_bytes)) = alias_place {
             let d1 = desc(format, flags);
@@ -1668,14 +1903,15 @@ impl Textures {
             } else {
                 return Err(format!("{title:?}: aliased placement failed"));
             }
-        } else if !force_dedicated && flags & (TARGET | DEPTH) != 0 && title.samples == 1 && self.alias.mode() != AliasMode::Off {
+        } else if !force_dedicated && flags & (TARGET | DEPTH) != 0 && title.samples == 1 {
             let d1 = desc(format, flags);
             let info = self.cards.sizes.of(&self.cards.device, &d1);
+            cached_info = Some((format, info.SizeInBytes));
             let cur_frame = self.frame.load(Relaxed);
             // Wave D2.9.2: post-boot large RT/DS creations (Pause Map, Cutscene, Photo Mode) bypass `RtdsPool`
             // so they remain standalone committed and W8-demotable to `0 MiB` local VRAM when closed.
             let is_post_boot_modal = cur_frame > POST_BOOT_MODAL_FRAME && info.SizeInBytes >= POST_BOOT_MODAL_MIN_BYTES;
-            let first_rtds = if is_post_boot_modal {
+            let first_rtds = if is_post_boot_modal || self.alias.mode() == AliasMode::Off {
                 Ok(None)
             } else {
                 self.alias.create_pooled(&d1, info.SizeInBytes, info.Alignment, &list, cur_frame)
@@ -1685,7 +1921,11 @@ impl Textures {
                 placed_bytes = b;
                 r
             } else {
-                let retry_rtds = if !is_post_boot_modal && first_rtds.is_err() && !casts.is_empty() {
+                let retry_rtds = if !is_post_boot_modal
+                    && self.alias.mode() != AliasMode::Off
+                    && first_rtds.is_err()
+                    && !casts.is_empty()
+                {
                     let fam = family(format);
                     let df = desc(fam, flags);
                     let finfo = self.cards.sizes.of(&self.cards.device, &df);
@@ -1704,10 +1944,26 @@ impl Textures {
                 };
                 if let Some(r) = retry_rtds {
                     r
+                } else if rtds_recycle_on()
+                    && title.mips != 0
+                    && info.SizeInBytes >= RECYCLE_MIN_BYTES
+                    && info.SizeInBytes <= RECYCLE_MAX_BYTES_ONE
+                    && let Some((r, b)) = self.recycle.try_take(RecycleKey {
+                        title,
+                        used_format: format,
+                        flags,
+                        has_casts: !list.is_empty(),
+                    })
+                {
+                    self.counts.recycled_rtds.fetch_add(1, Relaxed);
+                    placed_bytes = b;
+                    from_recycle = true;
+                    r
                 } else {
                     let mut made = card::again(
                         || create(format, flags, &list),
                         || {
+                            drop(self.recycle.drain_all());
                             if let Some(drops) = &self.drops {
                                 drops.drain();
                             }
@@ -1761,6 +2017,7 @@ impl Textures {
                     let mut made = card::again(
                         || create(format, flags, &list),
                         || {
+                            drop(self.recycle.drain_all());
                             if let Some(drops) = &self.drops {
                                 drops.drain();
                             }
@@ -1792,8 +2049,10 @@ impl Textures {
         };
         // Wave D2.5.3: protect standalone committed RT/DS render targets (`TARGET | DEPTH`, ~1,079 MiB at 720p) with
         // `D3D12_RESIDENCY_PRIORITY_HIGH` so WDDM never evicts active G-buffer/depth/lighting/reflection targets
-        // ahead of `LOW`-priority streamed `files_card` heaps. (Placed/aliased resources inherit priority from their heap.)
-        if lease.is_none()
+        // ahead of `LOW`-priority streamed `files_card` heaps. (Placed/aliased resources inherit priority from their heap,
+        // and recycled resources were never parked while `residency_low`.)
+        if !from_recycle
+            && lease.is_none()
             && rtds_lease.is_none()
             && flags & (TARGET | DEPTH) != 0
             && let Ok(base) = self.cards.device.cast::<ID3D12Device>()
@@ -1802,6 +2061,10 @@ impl Textures {
         }
         let all = if placed_bytes != 0 {
             placed_bytes
+        } else if let Some((fmt, bytes)) = cached_info
+            && fmt == used
+        {
+            bytes
         } else {
             self.cards.sizes.of(&self.cards.device, &desc(used, flags)).SizeInBytes
         };
@@ -1964,6 +2227,22 @@ impl Textures {
                 if let Some(before) = before {
                     self.counts.again.fetch_add(1, Relaxed);
                     self.retire(before);
+                }
+                if self.alias.is_v2_mode()
+                    && t._placed.is_none()
+                    && t._rtds_lease.is_none()
+                    && t.in_place.is_none()
+                    && !t.has_twins()
+                    && !t.can_twin
+                    && t.title.samples == 1
+                    && t.title.mips == 1
+                    && t.title.depth <= 1
+                    && t.flags & (TARGET | DEPTH) != 0
+                    && t.bytes >= ALIAS_MIN_BYTES
+                    && t.title.width <= ALIAS_V2_MAX_WIDTH
+                    && t.title.height <= ALIAS_V2_MAX_HEIGHT
+                {
+                    self.alias.register_candidate(t.id, object, t.bytes);
                 }
                 if let Some(tell) = self.born.get() {
                     tell(object);
@@ -2168,11 +2447,13 @@ impl Textures {
     }
 
     fn retire(&self, t: Arc<Tex>) {
-        if self.alias.is_full() {
+        if self.alias.is_v2_mode() {
             self.alias.forget_texture(t.id);
-            if let Some(rebind) = self.rebind.get() {
-                rebind(t.id, 0);
-            }
+        }
+        if self.alias.is_full()
+            && let Some(rebind) = self.rebind.get()
+        {
+            rebind(t.id, 0);
         }
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
@@ -2247,6 +2528,7 @@ impl Textures {
                 }
             }
             self.release_gone(expired, false);
+            drop(self.recycle.drain_all());
             self.pool.empties();
         }
         self.make_room_at(threshold());
@@ -2367,27 +2649,27 @@ impl Textures {
     /// Demotes standalone committed RT/DS targets (`>= COLD_RTDS_MIN_BYTES`) untouched for at least `min_idle_frames`
     /// from `HIGH` to `MINIMUM` priority so WDDM evicts cold targets (e.g. closed 4K pause-map / cutscene / photo RTs)
     /// ahead of `LOW`-priority streamed world textures and active `HIGH` render targets.
-    /// Targets re-promoted `>= COLD_RTDS_MAX_REPROMOTES` times are skipped permanently so periodic RTs never ping-pong.
+    /// Targets re-promoted once back off 3x (`600f -> 1,800f`, modal `300f -> 900f`) under `LARP_COLD_RTDS_BACKOFF`
+    /// and are skipped permanently after `>= COLD_RTDS_MAX_REPROMOTES` repromotes; sweeps cap at the `8` largest targets.
     fn demote_cold_rtds(&self, now: u64, min_idle_frames: u64) -> usize {
-        let idle_for = |t: &Tex| -> u64 {
-            if t.bytes >= COLD_MODAL_MIN_BYTES || t.title.width >= 2560 || t.title.height >= 1440 {
-                min_idle_frames.min(COLD_MODAL_RTDS_FRAMES)
-            } else {
-                min_idle_frames
-            }
-        };
-        let candidates: Vec<(Arc<Tex>, u64)> = {
+        self.demote_cold_rtds_with(now, min_idle_frames, cold_rtds_backoff_on())
+    }
+
+    fn demote_cold_rtds_with(&self, now: u64, min_idle_frames: u64, backoff_on: bool) -> usize {
+        let mut candidates: Vec<(Arc<Tex>, u64)> = {
             let live = self.live.read().unwrap_or_else(|e| e.into_inner());
             live.by_object
                 .values()
                 .filter_map(|t| {
-                    let needed = idle_for(t);
+                    let repromotes = t.repromote_count.load(Relaxed);
+                    let is_modal = t.bytes >= COLD_MODAL_MIN_BYTES || t.title.width >= 2560 || t.title.height >= 1440;
+                    let needed = cold_rtds_target_idle(min_idle_frames, is_modal, repromotes, backoff_on);
                     (t._placed.is_none()
                         && t._rtds_lease.is_none()
                         && t.flags & (TARGET | DEPTH) != 0
                         && t.bytes >= COLD_RTDS_MIN_BYTES
                         && !t.residency_low.load(Relaxed)
-                        && t.repromote_count.load(Relaxed) < COLD_RTDS_MAX_REPROMOTES
+                        && repromotes < COLD_RTDS_MAX_REPROMOTES
                         && now.saturating_sub(t.last_used.load(Relaxed)) >= needed)
                         .then(|| (t.clone(), needed))
                 })
@@ -2395,6 +2677,10 @@ impl Textures {
         };
         if candidates.is_empty() {
             return 0;
+        }
+        if backoff_on && candidates.len() > COLD_RTDS_MAX_DEMOTE_PER_SWEEP {
+            candidates.sort_by(|a, b| b.0.bytes.cmp(&a.0.bytes).then(a.0.id.cmp(&b.0.id)));
+            candidates.truncate(COLD_RTDS_MAX_DEMOTE_PER_SWEEP);
         }
         let Ok(base) = self.cards.device.cast::<ID3D12Device>() else { return 0 };
         let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2482,20 +2768,26 @@ impl Textures {
             let min_age = if card::short() { Duration::from_millis(1500) } else { Duration::from_secs(5) };
             let (rtds_gone, _) = self.alias.take_trimmed_empties(min_age, 1);
             gone.extend(rtds_gone);
+            let recycle_evicted = self.recycle.sweep(now, card::physical_overflow_bytes() > 0);
             if let Some(drops) = &self.drops {
                 drops.release_heaps(gone);
+                drops.release_plain(recycle_evicted);
             } else {
                 drop(gone);
+                drop(recycle_evicted);
             }
         }
-        // Wave D2.9 (`P5B`, opt-in `LARP_PC_RTDS_ALIAS=full`): 1) immediately promote any aliased texture that tripped
-        // the safety net; 2) once 60 clean frames prove disjoint non-SRV transient RT/DS lifetimes, repack into Alias Heaps.
-        if self.alias.is_full() {
-            let fallbacks = self.alias.take_pending_fallbacks();
-            if !fallbacks.is_empty() {
-                self.promote_alias_fallbacks(&fallbacks);
+        // Wave D3.2 (`P1` AliasManager V2): 1) immediately promote any aliased texture that tripped the
+        // submission-order safety net; 2) advance bounded V2 observation window and repack proven disjoint
+        // transient RT/DS targets (including SRV-read targets with verified full-surface clears) into Alias Heaps.
+        if self.alias.is_v2_mode() {
+            if self.alias.is_full() {
+                let fallbacks = self.alias.take_pending_fallbacks();
+                if !fallbacks.is_empty() {
+                    self.promote_alias_fallbacks(&fallbacks);
+                }
             }
-            if let Some((placements, slab_sizes)) = self.alias.end_frame(now) {
+            if let Some((placements, slab_sizes)) = self.alias.end_frame_v2(now, super::frames::world_drawn()) {
                 self.apply_alias_repack(&placements, &slab_sizes);
             }
         }
@@ -2545,7 +2837,7 @@ impl Textures {
     /// Migrates proven disjoint single-mip transient RT/DS targets into overlapping physical Alias Heaps with
     /// zero `Submission::still()` frame stalls and guaranteed zero-leak cleanup via `prune_empty_slabs`.
     fn apply_alias_repack(&self, placements: &[PlannedPlacement], slab_sizes: &[u64]) {
-        // Snapshot still-live targets matching the exact proven `tex_id` and eligible criteria.
+        // Snapshot still-live targets matching the exact proven `tex_id` and strict V2 eligibility criteria.
         let mut live_targets: Vec<(PlannedPlacement, Arc<Tex>)> = Vec::with_capacity(placements.len());
         {
             let live = self.live.read().unwrap_or_else(|e| e.into_inner());
@@ -2553,11 +2845,14 @@ impl Textures {
                 if let Some(t) = live.by_object.get(&p.object)
                     && t.id == p.tex_id
                     && !t.is_aliased()
-                    && !t.is_srv_exposed()
                     && t.in_place.is_none()
                     && !t.has_twins()
+                    && !t.can_twin
                     && t.title.samples == 1
                     && t.title.mips == 1
+                    && t.title.depth <= 1
+                    && t.title.width <= ALIAS_V2_MAX_WIDTH
+                    && t.title.height <= ALIAS_V2_MAX_HEIGHT
                     && t.flags & (TARGET | DEPTH) != 0
                 {
                     live_targets.push((p, t.clone()));
@@ -2591,7 +2886,7 @@ impl Textures {
                 }
             };
             if let Some(prev) = replaced {
-                self.alias.mark_aliased(old.id, new_id);
+                self.alias.mark_aliased(old.id, new_id, AliasSlot { slab_id, offset: p.offset, bytes: p.bytes }, p.object, p.bytes);
                 if let Some(rebind) = self.rebind.get() {
                     rebind(old.id, p.object);
                 }
@@ -2601,7 +2896,7 @@ impl Textures {
                 logical_sum += p.bytes;
                 swapped += 1;
                 // Retire safely across `FRAMES = 6` in-flight GPU frames so active lists finish cleanly on `prev`,
-                // then drop `prev` and free its `RtdsPool` slab slices back to WDDM with zero frame stall!
+                // then drop `prev` and free its dedicated commitment back to WDDM with zero frame stall!
                 self.retire(prev);
             }
         }
@@ -2685,9 +2980,10 @@ impl Textures {
             );
         let (placed_alive, pool_heaps, pool_bytes, pool_free) = self.pool.stats();
         let a_st = self.alias.alias_stats();
-        let physical_bytes = bytes + a_st.alias_physical_bytes;
+        let (rec_n, rec_bytes) = self.recycle.stats();
+        let physical_bytes = bytes + a_st.alias_physical_bytes + rec_bytes;
         format!(
-            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free ({} cold {} MiB, {} dem / {} prom); alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks (obs {}/{}/srv={}/clean={} non_srv={}MiB); committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free ({} cold {} MiB, {} dem / {} prom); rtds_recycle: {} hits, {} parked ({rec_n} live {} MiB); alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks (v2_obs f={}/240 trk={} ban={} srv={} clean={}={}MiB disq=pc:{}/q:{}/ext:{} bindless={}); committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out); {} MiB retired, {} allocation queries reused",
             physical_bytes >> 20,
@@ -2700,6 +2996,9 @@ impl Textures {
             a_st.pool_cold_bytes >> 20,
             a_st.pool_demoted,
             a_st.pool_promoted,
+            c.recycled_rtds.load(Relaxed),
+            c.parked_rtds.load(Relaxed),
+            rec_bytes >> 20,
             a_st.alias_textures,
             a_st.alias_heaps,
             a_st.alias_logical_bytes >> 20,
@@ -2707,11 +3006,16 @@ impl Textures {
             a_st.alias_saved_bytes >> 20,
             a_st.alias_barriers,
             a_st.fallback_promotions,
+            a_st.obs_frames_done,
             a_st.obs_tracked,
             a_st.obs_banned,
             a_st.obs_srv_exposed,
             a_st.obs_clean_ready,
-            a_st.obs_non_srv_clean_bytes >> 20,
+            a_st.obs_clean_bytes >> 20,
+            a_st.disq_preclear,
+            a_st.disq_queue,
+            a_st.disq_external,
+            a_st.bindless_lists,
             rt_ds_bytes >> 20,
             cold_bytes >> 20,
             c.demoted_rtds.load(Relaxed),
@@ -3087,15 +3391,25 @@ mod tests {
         assert!(!cold_rt.residency_low.load(Acquire), "reused cold_rt must atomically promote back to HIGH");
         assert_eq!(all.counts.promoted_rtds.load(Relaxed), 1);
         assert_eq!(cold_rt.repromote_count.load(Relaxed), 1);
-        // Wave D2.7.0 hysteresis: a second demote/promote cycle hits `COLD_RTDS_MAX_REPROMOTES = 2`, after which
-        // the periodically-touched RT becomes permanently exempt from demotion (ending 97.5% ping-pong).
-        all.frame.fetch_add(COLD_RTDS_FRAMES + 10, Relaxed);
+        // Wave D2.7.0 hysteresis + Wave D3.2 Pillar 4 (`3×` exponential backoff on 1st repromote):
+        // when `LARP_COLD_RTDS_BACKOFF` is enabled, a 2nd demote requires `3 * COLD_RTDS_FRAMES` (1,800f);
+        // after 2 repromotes (`COLD_RTDS_MAX_REPROMOTES`), the periodically-touched RT becomes permanently exempt.
+        let second_idle = cold_rtds_target_idle(COLD_RTDS_FRAMES, false, 1, cold_rtds_backoff_on());
+        if cold_rtds_backoff_on() {
+            all.frame.fetch_add(COLD_RTDS_FRAMES + 10, Relaxed);
+            let now_mid = all.current_frame();
+            assert!(all.get(0xC003).is_some());
+            assert_eq!(all.demote_cold_rtds(now_mid, COLD_RTDS_FRAMES), 0, "D3.2 3x backoff must prevent premature 2nd demote at 610f");
+            all.frame.fetch_add(second_idle - COLD_RTDS_FRAMES, Relaxed);
+        } else {
+            all.frame.fetch_add(COLD_RTDS_FRAMES + 10, Relaxed);
+        }
         let now2 = all.current_frame();
         assert!(all.get(0xC003).is_some());
         assert_eq!(all.demote_cold_rtds(now2, COLD_RTDS_FRAMES), 1);
         assert!(all.get(0xC002).is_some());
         assert_eq!(cold_rt.repromote_count.load(Relaxed), COLD_RTDS_MAX_REPROMOTES);
-        all.frame.fetch_add(COLD_RTDS_FRAMES + 10, Relaxed);
+        all.frame.fetch_add(second_idle + 10, Relaxed);
         let now3 = all.current_frame();
         assert!(all.get(0xC003).is_some());
         assert_eq!(all.demote_cold_rtds(now3, COLD_RTDS_FRAMES), 0, "periodic RT must stay exempt after 2 re-promotions");
@@ -3322,15 +3636,20 @@ mod tests {
         let rt_desc = words(3, 1024, 512, 1, 1, 28, 2, TARGET);
         let rt = all.of(0x9001, &rt_desc).expect("2 MiB RT");
         assert!(rt._placed.is_none() && rt.bytes >= COLD_RTDS_MIN_BYTES);
-        assert_eq!(all.demote_cold_rtds(310, cold_rtds_idle_frames(16 << 20)), 0, "must not demote prematurely at 310 f");
+        let over_idle = cold_rtds_idle_frames(16 << 20);
+        let second_idle = cold_rtds_target_idle(over_idle, false, 1, cold_rtds_backoff_on());
+        assert_eq!(all.demote_cold_rtds(310, over_idle), 0, "must not demote prematurely at 310 f");
         let now = 610u64;
-        assert_eq!(all.demote_cold_rtds(now, cold_rtds_idle_frames(16 << 20)), 1, "must demote at 610 f over physical");
+        assert_eq!(all.demote_cold_rtds(now, over_idle), 1, "must demote at 610 f over physical");
         all.touch(&rt);
         assert_eq!(rt.repromote_count.load(Relaxed), 1);
-        assert_eq!(all.demote_cold_rtds(now + 700, cold_rtds_idle_frames(16 << 20)), 1);
+        if cold_rtds_backoff_on() {
+            assert_eq!(all.demote_cold_rtds(now + 700, over_idle), 0, "D3.2 3x backoff must prevent 2nd demote at 1310 f");
+        }
+        assert_eq!(all.demote_cold_rtds(second_idle + 100, over_idle), 1);
         all.touch(&rt);
         assert_eq!(rt.repromote_count.load(Relaxed), 2);
-        assert_eq!(all.demote_cold_rtds(now + 1400, cold_rtds_idle_frames(16 << 20)), 0, "2x repromote immunity must hold");
+        assert_eq!(all.demote_cold_rtds(second_idle + 1400, over_idle), 0, "2x repromote immunity must hold");
         drop(rt);
 
         // 2. Clean retirement (no external holder) leaves `retained_retired_epoch() == 0`.
@@ -3470,6 +3789,115 @@ mod tests {
         all.let_go(0xD292_0005, 0);
         all.let_go(0xD292_0004, 0);
         all.let_go(0xD292_0003, 0);
+        for _ in 0..(FRAMES + 1) {
+            all.frame();
+        }
+        let complaints = gpu.complaints();
+        assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
+    }
+
+    /// Wave D3.2 (`P3`): verifies `CommittedRecycleCache` lifecycle (`FRAMES=6` + `rc==1` parking, exact key hit,
+    /// `< 1 MiB` and `> 16 MiB` exclusion, over-physical `16 MiB` clamp, `0 MiB` drain on `trim_empties`, and `0` debug errors).
+    #[test]
+    fn wave_d32_committed_recycle_cache_lifecycle_and_drain() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::with_async_drop(&gpu.device, false).expect("textures");
+        let recycle_on = rtds_recycle_on();
+
+        // 1. 1920x1088 RGBA8_SRGB (`8 MiB` — the exact repeated slow_tex shape in D3.1!) parks after FRAMES=6 and hits!
+        let rt_8m = words(3, 1920, 1088, 1, 1, 29, 1, TARGET);
+        let t1 = all.of(0xD320_0001, &rt_8m).expect("8m rt");
+        let raw1 = t1.resource.as_raw() as usize;
+        drop(t1);
+        all.let_go(0xD320_0001, 0);
+        // Before FRAMES=6 elapse, must NOT be parked yet.
+        for _ in 0..(FRAMES - 1) {
+            all.frame();
+        }
+        assert_eq!(all.recycle.stats().0, 0, "must not park before FRAMES=6 GPU retirement");
+        all.frame();
+        if recycle_on {
+            let (n, bytes) = all.recycle.stats();
+            assert_eq!(n, 1, "retired 8 MiB RT must park after FRAMES=6");
+            assert!(bytes >= RECYCLE_MIN_BYTES && bytes <= RECYCLE_MAX_BYTES_ONE);
+
+            // Re-creating the exact shape MUST hit the recycle cache and return the exact same ID3D12Resource!
+            let t2 = all.of(0xD320_0002, &rt_8m).expect("recycled 8m rt");
+            assert_eq!(t2.resource.as_raw() as usize, raw1, "must recycle identical ID3D12Resource handle");
+            assert_eq!(all.counts.recycled_rtds.load(Relaxed), 1);
+            assert_eq!(all.recycle.stats().0, 0);
+            drop(t2);
+            all.let_go(0xD320_0002, 0);
+            for _ in 0..FRAMES {
+                all.frame();
+            }
+            assert_eq!(all.recycle.stats().0, 1);
+
+            // `trim_empties` must drain cache cleanly to 0 MiB.
+            all.trim_empties(Duration::ZERO, 0);
+            assert_eq!(all.recycle.stats(), (0, 0));
+
+            // 2. 4K modal RT (`32 MiB > 16 MiB`) MUST NEVER park in recycle cache (keeps W8 cold demotion intact).
+            let rt_32m = words(3, 3840, 2160, 1, 1, 28, 1, TARGET);
+            let t_4k = all.of(0xD320_0003, &rt_32m).expect("4k rt");
+            drop(t_4k);
+            all.let_go(0xD320_0003, 0);
+            for _ in 0..FRAMES {
+                all.frame();
+            }
+            assert_eq!(all.recycle.stats().0, 0, "> 16 MiB modal RT must never park in CommittedRecycleCache");
+        } else {
+            assert_eq!(all.recycle.stats().0, 0, "LARP_PC_RTDS_RECYCLE=0 must park nothing");
+        }
+        let complaints = gpu.complaints();
+        assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
+    }
+
+    /// Wave D3.2 (`P4`): verifies W8 cold RT/DS 3x exponential backoff on `repromote_count == 1`, permanent `HIGH`
+    /// at `>= 2`, and largest-first `<= 8` per-sweep burst cap.
+    #[test]
+    fn wave_d32_cold_rtds_backoff_and_sweep_cap() {
+        // Pure threshold unit check.
+        assert_eq!(cold_rtds_target_idle(600, false, 0, true), 600);
+        assert_eq!(cold_rtds_target_idle(600, false, 1, true), 1800);
+        assert_eq!(cold_rtds_target_idle(600, true, 0, true), 300);
+        assert_eq!(cold_rtds_target_idle(600, true, 1, true), 900);
+        assert_eq!(cold_rtds_target_idle(600, false, 1, false), 600, "kill-switch LARP_COLD_RTDS_BACKOFF=0 keeps flat 600f");
+
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::with_async_drop(&gpu.device, false).expect("textures");
+        // Create 10 standalone >= 1 MiB RTs (two 8 MiB, eight 1 MiB).
+        let mut kept = Vec::new();
+        for i in 0..10usize {
+            let s = if i < 2 { words(3, 1920, 1080, 1, 1, 28, 1, TARGET) } else { words(3, 512, 512, 1, 1, 28, 1, TARGET) };
+            kept.push(all.of(0xD321_0000 + i, &s).expect("rt"));
+        }
+        // Sweep 1 with backoff_on=true caps at <= 8 and MUST demote the 2 largest (8 MiB) targets first!
+        let f1 = all.current_frame() + 650;
+        assert_eq!(all.demote_cold_rtds_with(f1, COLD_RTDS_FRAMES, true), COLD_RTDS_MAX_DEMOTE_PER_SWEEP);
+        assert!(kept[0].residency_low.load(Acquire), "largest 8 MiB RT #0 must demote in first sweep");
+        assert!(kept[1].residency_low.load(Acquire), "largest 8 MiB RT #1 must demote in first sweep");
+
+        // Touch RT #0 -> repromotes it (`repromote_count == 1`). At +650f it must NOT re-demote (needs 1,800f!).
+        all.frame.store(f1, Relaxed);
+        all.touch(&kept[0]);
+        assert!(!kept[0].residency_low.load(Acquire));
+        assert_eq!(kept[0].repromote_count.load(Relaxed), 1);
+        let _ = all.demote_cold_rtds_with(f1 + 650, COLD_RTDS_FRAMES, true);
+        assert!(!kept[0].residency_low.load(Acquire), "repromote==1 must hold HIGH until 1,800f backoff");
+        let _ = all.demote_cold_rtds_with(f1 + 1850, COLD_RTDS_FRAMES, true);
+        assert!(kept[0].residency_low.load(Acquire), "repromote==1 may demote again once 1,800f idle elapsed");
+        // Second repromote -> permanently HIGH forever.
+        all.frame.store(f1 + 1850, Relaxed);
+        all.touch(&kept[0]);
+        assert_eq!(kept[0].repromote_count.load(Relaxed), 2);
+        let _ = all.demote_cold_rtds_with(f1 + 10_000, COLD_RTDS_FRAMES, true);
+        assert!(!kept[0].residency_low.load(Acquire), "repromote>=2 must stay permanently HIGH");
+
+        drop(kept);
+        for i in 0..10usize {
+            all.let_go(0xD321_0000 + i, 0);
+        }
         for _ in 0..(FRAMES + 1) {
             all.frame();
         }

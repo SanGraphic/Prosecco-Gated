@@ -1,22 +1,25 @@
-//! Wave D2.9 (`P5`): Transient Placed RT/DS Pool (Phase 5A) & Pass-Lifetime Alias Heap (Phase 5B).
+//! Wave D2.9 (`P5`) & Wave D3.2 (`P1`): Transient Placed RT/DS Pool (Phase 5A) & Submission-Ordered Alias Heap (AliasManager V2).
 //!
-//! Eliminates standalone per-RT/DS WDDM heap overhead and reactive `W0` demote/repromote PCIe ping-pong by:
-//! 1. **Phase 5A (`RtdsPool`):** Suballocating eligible `TARGET | DEPTH` textures (`<= 32 MiB`, single-sample) into
-//!    shared `64 MiB` `D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` heaps via
-//!    `ID3D12Device10::CreatePlacedResource2(..., InitialLayout = D3D12_BARRIER_LAYOUT_UNDEFINED)` with guaranteed
-//!    first-use compression-metadata initialization (`D3D12_TEXTURE_BARRIER_FLAG_DISCARD` or zero-clear preamble).
-//! 2. **Phase 5B (`TransientAliasHeap` + `PassTracker`):** Observing frame-pass lifetimes `[first_pass, last_pass]`
-//!    and first-access clear/discard discipline across `ALIAS_WARMUP_FRAMES` (60 frames), packing strictly disjoint
-//!    transient RT/DS targets (`last_A < first_B`) onto overlapping `64 KiB`-aligned physical offsets in shared
-//!    `64 MiB` Alias Heaps, emitting Enhanced-Barrier aliasing handoffs (`GLOBAL` flush + `UNDEFINED/DISCARD` enter)
-//!    on owner switches, and auto-promoting any texture back to dedicated storage if an unexpected pre-clear read
-//!    is ever observed.
+//! Eliminates standalone per-RT/DS WDDM heap overhead and reactive `W8` demote/repromote PCIe ping-pong by:
+//! 1. **Phase 5A (`RtdsPool`):** Suballocating eligible `< 1 MiB` `TARGET | DEPTH` textures into shared `8 MiB`
+//!    `D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` heaps via
+//!    `ID3D12Device10::CreatePlacedResource2(..., InitialLayout = D3D12_BARRIER_LAYOUT_UNDEFINED)` with zero-fence
+//!    batched `DiscardResource` initialization on `cards[0].queue`.
+//! 2. **Wave D3.2 `AliasManager V2`:** Observing exact **single-threaded GPU submission-order** lifetimes inside
+//!    `submit.rs::Submission::go()` (`cards[0]`, `!g.end`) across a bounded post-world-load window (`240` frames,
+//!    requiring `>= 180` consecutive clean frames, whole-surface clear first via `transfer.rs::clear` `pRects=None`,
+//!    full SRV/UAV/RTV/DSV/copy/bindless read tracking, permanent disqualification of async compute queues,
+//!    end-of-frame overlap, and external DLSS/NRD/RR passes), packing strictly disjoint `>= 1 MiB` non-modal
+//!    single-mip single-sample targets with a **1-list safety gap** (`a.max_last + 1 < b.min_first`) into shared
+//!    `ALLOW_ONLY_RT_DS_TEXTURES` Alias Heaps, emitting deterministic parallel-recording-safe Enhanced Barriers
+//!    aliasing flushes + `UNDEFINED/DISCARD` on whole-clear entry, and running a live submission-order overlap &
+//!    pre-clear safety guard with instant self-healing dedicated promotion (`promote_alias_fallbacks`).
 //!
 //! Kill-switches (`LARP_PC_RTDS_ALIAS`):
 //! - `0` / `off` / `false` / `no`: disabled (100% committed RT/DS parity).
-//! - default (`1` / `on` / `pool` / `pool_only` / `5a`): Phase 5A `< 1 MiB` placed RT/DS pool (`8 MiB` slabs,
-//!   zero physical offset overlap, zero Phase 5B recording hot-path locks, 100% of `>= 1 MiB` RTs individually W8-demotable).
-//! - `full` / `5b` / `alias`: opt-in Phase 5A + Phase 5B pass-lifetime aliasing with Gate-3 SRV guard & live fallback.
+//! - `pool` / `pool_only` / `5a`: Phase 5A `< 1 MiB` placed RT/DS pool only (Wave D3.1 fallback).
+//! - `v2_dry` / `dry`: runs full V2 submission-ordered observer & interval solver and logs proven MiB savings without repacking.
+//! - default (`1` / `on` / `v2` / `full` / `5b` / `alias`): Phase 5A pool + Wave D3.2 `AliasManager V2` live repacking.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
@@ -48,32 +51,110 @@ pub(crate) const RTDS_POOL_MAX_HEIGHT: u32 = 1440;
 pub(crate) const RTDS_SLAB_MAX_REPROMOTES: u8 = 2;
 /// Minimum RT/DS texture size eligible for Phase 5B pass-lifetime aliasing (1 MiB).
 pub(crate) const ALIAS_MIN_BYTES: u64 = 1 << 20;
-/// Consecutive clean frames required before proving two transient RT/DS surfaces disjoint for aliasing.
-pub(crate) const ALIAS_WARMUP_FRAMES: u32 = 60;
+/// Consecutive clean frames required before proving two transient RT/DS surfaces disjoint for aliasing (Wave D3.2 V2: 180f = 6 s).
+pub(crate) const ALIAS_WARMUP_FRAMES: u32 = 180;
+/// Frames after `frames::world_drawn()` becomes true before V2 observation starts (4 s settle after world load).
+pub(crate) const ALIAS_V2_WORLD_SETTLE_FRAMES: u64 = 120;
+/// Bounded V2 observation window (240 frames = 8 s); closes to 0 observation overhead once completed.
+pub(crate) const ALIAS_V2_OBSERVE_WINDOW: u64 = 240;
+/// Maximum V2 live repack passes per session.
+pub(crate) const ALIAS_V2_MAX_REPACKS: u64 = 2;
+/// Maximum non-modal RT/DS dimensions eligible for V2 aliasing (excludes 4K Pause/Photo modals so W8 keeps them at 0 MiB).
+pub(crate) const ALIAS_V2_MAX_WIDTH: u64 = 1920;
+pub(crate) const ALIAS_V2_MAX_HEIGHT: u32 = 1088;
 /// Minimum net VRAM saved before committing a live frame-boundary alias repack (16 MiB).
 pub(crate) const ALIAS_MIN_SAVINGS_BYTES: u64 = 16 << 20;
-/// Earliest frame to record non-aliased Phase 5B observations (skip boot/loading transitions so RTs are not falsely banned).
+/// Earliest frame to record legacy non-aliased observations.
 pub(crate) const ALIAS_OBSERVE_START_FRAME: u64 = 600;
-/// Post-boot pre-clear read strikes required before permanently excluding a non-aliased RT from Phase 5B.
-pub(crate) const ALIAS_MAX_READ_BEFORE_INIT_STRIKES: u8 = 3;
-/// Earliest frame eligible for live Phase 5B alias repacking (skip boot logo / intro loading).
+/// Pre-clear read strikes required before permanently excluding a non-aliased RT from V2 (1 = strict zero-trust).
+pub(crate) const ALIAS_MAX_READ_BEFORE_INIT_STRIKES: u8 = 1;
+/// Earliest frame eligible for live alias repacking.
 pub(crate) const ALIAS_MIN_FRAME: u64 = 600;
-/// Minimum frames between consecutive Phase 5B alias repacks (10 s at 30 FPS).
-pub(crate) const ALIAS_REPACK_COOLDOWN: u64 = 300;
+/// Minimum frames between consecutive V2 alias repacks (20 s at 30 FPS).
+pub(crate) const ALIAS_REPACK_COOLDOWN: u64 = 600;
+
+/// Event bitflags recorded per RT/DS texture in `AliasListLog` during recording and consumed in `Submission::go()`.
+pub(crate) const ALIAS_EVT_FIRST_WHOLE_CLEAR: u8 = 1 << 0;
+pub(crate) const ALIAS_EVT_WROTE: u8 = 1 << 1;
+pub(crate) const ALIAS_EVT_READ: u8 = 1 << 2;
+pub(crate) const ALIAS_EVT_EXTERNAL_PASS: u8 = 1 << 3;
+
+/// Per-command-list compact event summary captured during the bounded V2 observation window (or for live aliased IDs)
+/// and consumed strictly in serialized GPU submission order inside `submit.rs::Submission::go()`.
+pub(crate) struct AliasListLog {
+    /// True during the bounded 240-frame observation window (capture all RT/DS touches);
+    /// false afterward (fast 1-instruction Bloom filter checking ONLY live aliased texture IDs).
+    pub(crate) observe_all: bool,
+    pub(crate) aliased_bloom: u64,
+    pub(crate) events: Vec<(u32, u8)>,
+    pub(crate) stamps: HashSet<(u64, usize)>,
+    pub(crate) unbounded_bindless: bool,
+}
+
+impl AliasListLog {
+    #[inline]
+    pub(crate) fn new(observe_all: bool, aliased_bloom: u64) -> Self {
+        Self {
+            observe_all,
+            aliased_bloom,
+            events: Vec::with_capacity(if observe_all { 24 } else { 4 }),
+            stamps: HashSet::new(),
+            unbounded_bindless: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bloom_bit(tex_id: u32) -> u64 {
+        1u64 << (tex_id.wrapping_mul(0x9e37_79b9) >> 26)
+    }
+
+    #[inline]
+    pub(crate) fn wants(&self, tex_id: u32) -> bool {
+        tex_id != 0 && (self.observe_all || (self.aliased_bloom & Self::bloom_bit(tex_id)) != 0)
+    }
+
+    /// Records an unconditional whole-surface RTV/DSV clear (`pRects = None`, `whole == true`).
+    /// Sets `ALIAS_EVT_FIRST_WHOLE_CLEAR` ONLY if no prior read or non-clear write occurred on `tex_id` in this list.
+    #[inline]
+    pub(crate) fn note_whole_clear(&mut self, tex_id: u32) {
+        if !self.wants(tex_id) {
+            return;
+        }
+        if let Some((_, flags)) = self.events.iter_mut().find(|(id, _)| *id == tex_id) {
+            *flags |= ALIAS_EVT_WROTE;
+        } else {
+            self.events.push((tex_id, ALIAS_EVT_FIRST_WHOLE_CLEAR | ALIAS_EVT_WROTE));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note(&mut self, tex_id: u32, flag: u8) {
+        if !self.wants(tex_id) {
+            return;
+        }
+        if let Some((_, flags)) = self.events.iter_mut().find(|(id, _)| *id == tex_id) {
+            *flags |= flag;
+        } else {
+            self.events.push((tex_id, flag));
+        }
+    }
+}
 
 /// Active operating mode parsed once from `LARP_PC_RTDS_ALIAS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AliasMode {
     Off,
     PoolOnly,
-    Full,
+    V2Dry,
+    V2,
 }
 
 pub(crate) fn alias_mode_from(value: Option<&str>) -> AliasMode {
     match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => AliasMode::Off,
-        Some("full" | "5b" | "alias") => AliasMode::Full,
-        _ => AliasMode::PoolOnly,
+        Some("pool" | "pool_only" | "5a") => AliasMode::PoolOnly,
+        Some("v2_dry" | "dry") => AliasMode::V2Dry,
+        _ => AliasMode::V2,
     }
 }
 
@@ -127,7 +208,12 @@ pub(crate) struct AliasStats {
     pub(crate) obs_banned: u64,
     pub(crate) obs_srv_exposed: u64,
     pub(crate) obs_clean_ready: u64,
-    pub(crate) obs_non_srv_clean_bytes: u64,
+    pub(crate) obs_clean_bytes: u64,
+    pub(crate) obs_frames_done: u64,
+    pub(crate) disq_preclear: u64,
+    pub(crate) disq_queue: u64,
+    pub(crate) disq_external: u64,
+    pub(crate) bindless_lists: u64,
 }
 
 /// Process-wide lock-free counters readable from `figures.rs` and `panels/overlay`.
@@ -193,7 +279,12 @@ pub(crate) fn global_stats() -> AliasStats {
         obs_banned: 0,
         obs_srv_exposed: 0,
         obs_clean_ready: 0,
-        obs_non_srv_clean_bytes: 0,
+        obs_clean_bytes: 0,
+        obs_frames_done: 0,
+        disq_preclear: 0,
+        disq_queue: 0,
+        disq_external: 0,
+        bindless_lists: 0,
     }
 }
 
@@ -1013,8 +1104,9 @@ pub(crate) fn solve_alias_offsets(candidates: &[AliasCandidate], slab_cap: u64) 
             // A cold modal RT (idle >= 120 frames) is mutually exclusive with active cleared gameplay transients.
             return false;
         }
-        // Strict disjointness with 1-pass safety guard: require `a.last + 1 <= b.first` or `b.last + 1 <= a.first`.
-        !(a.last_pass.saturating_add(1) <= b.first_pass || b.last_pass.saturating_add(1) <= a.first_pass)
+        // Strict disjointness with 1-list safety gap: require `a.last + 1 < b.first` or `b.last + 1 < a.first`
+        // (i.e. at least 1 full command list separating the producer/reader lifetime of `a` from the clear of `b`).
+        !(a.last_pass.saturating_add(1) < b.first_pass || b.last_pass.saturating_add(1) < a.first_pass)
     };
 
     let mut slabs: Vec<VirtualSlab> = Vec::new();
@@ -1105,31 +1197,55 @@ struct AliasSlabLive {
 }
 
 struct TrackerState {
+    /// Statically eligible standalone RT/DS candidates (`>= 1 MiB`, `mips=1, depth=1, samples=1, <=1920x1088, !twin`): `tex_id -> (object, bytes)`.
+    eligible: HashMap<u32, (usize, u64)>,
+    /// Live aliased textures mapped to `(slot, object, bytes)` for real-time submission-order overlap & pre-clear verification.
+    aliased_slots: HashMap<u32, (AliasSlot, usize, u64)>,
     observations: HashMap<u32, PassObservation>,
-    /// Objects permanently excluded from aliasing (e.g. ever read before clear/discard or auto-fallback promoted).
+    /// Objects permanently excluded from aliasing (cross-frame temporal, cross-queue, external pass, or fallback promoted).
     unalias_permanent: HashSet<usize>,
-    /// Objects that triggered a live runtime pre-clear read while aliased and must be promoted to dedicated storage next frame.
+    /// Objects that triggered a live runtime pre-clear read or overlap while aliased and must promote to dedicated storage next frame.
     pending_fallback: Vec<(usize, u32)>,
-    /// Active Phase 5B alias slabs keyed by `slab_id`.
+    /// Active alias slabs keyed by `slab_id`.
     alias_slabs: HashMap<u32, AliasSlabLive>,
-    /// Cross-command-list active alias owners `(slot, tex_id)` so overlapping switches across split lists still flush + discard.
+    /// Cross-command-list active alias owners `(slot, tex_id)` for non-clear writes.
     active_alias_owners: Vec<(AliasSlot, u32)>,
     next_slab_id: u32,
+    submit_seq: u32,
+    frame_max_bindless_seq: u32,
+    world_ready_frame: Option<u64>,
+    obs_frames_done: u64,
+    dry_logged: bool,
     last_repack_frame: u64,
     repacks_done: u64,
+    disq_preclear: u64,
+    disq_queue: u64,
+    disq_external: u64,
+    bindless_lists: u64,
 }
 
 impl Default for TrackerState {
     fn default() -> Self {
         Self {
+            eligible: HashMap::new(),
+            aliased_slots: HashMap::new(),
             observations: HashMap::new(),
             unalias_permanent: HashSet::new(),
             pending_fallback: Vec::new(),
             alias_slabs: HashMap::new(),
             active_alias_owners: Vec::new(),
             next_slab_id: 1,
+            submit_seq: 0,
+            frame_max_bindless_seq: 0,
+            world_ready_frame: None,
+            obs_frames_done: 0,
+            dry_logged: false,
             last_repack_frame: 0,
             repacks_done: 0,
+            disq_preclear: 0,
+            disq_queue: 0,
+            disq_external: 0,
+            bindless_lists: 0,
         }
     }
 }
@@ -1196,7 +1312,7 @@ pub(crate) fn discard_init_on_list(list: &ID3D12GraphicsCommandList7, resource: 
     note_zero_init();
 }
 
-/// Unified Wave D2.9 `P5` coordinator owned by `Textures`.
+/// Unified Wave D2.9 (`P5`) & Wave D3.2 (`P1` AliasManager V2) coordinator owned by `Textures`.
 pub(crate) struct AliasManager {
     mode: AliasMode,
     device: ID3D12Device10,
@@ -1205,6 +1321,12 @@ pub(crate) struct AliasManager {
     pass_cursor: AtomicU32,
     current_frame: AtomicU64,
     has_pending_fallback: AtomicBool,
+    /// True ONLY during the bounded 240-frame V2 observation window after `world_drawn()`.
+    observing_v2: AtomicBool,
+    /// True whenever `state.aliased_slots` is non-empty (enables fast Bloom-filtered live safety guard).
+    has_aliased: AtomicBool,
+    /// 64-bit Bloom filter over live aliased `tex_id`s for 1-instruction filtering in `AliasListLog::wants`.
+    aliased_bloom: AtomicU64,
     /// Armed by `Submission::attach_alias()` so newly created Phase 5A placed RT/DS resources queue onto
     /// `pending_inits` and initialize in ONE zero-fence batched DIRECT list on `cards[0].queue` before execution.
     batch_init_armed: AtomicBool,
@@ -1237,6 +1359,9 @@ impl AliasManager {
             pass_cursor: AtomicU32::new(1),
             current_frame: AtomicU64::new(0),
             has_pending_fallback: AtomicBool::new(false),
+            observing_v2: AtomicBool::new(false),
+            has_aliased: AtomicBool::new(false),
+            aliased_bloom: AtomicU64::new(0),
             batch_init_armed: AtomicBool::new(false),
             has_pending_inits: AtomicBool::new(false),
             pending_inits: Mutex::new(Vec::new()),
@@ -1343,11 +1468,175 @@ impl AliasManager {
         self.mode
     }
 
-    /// True iff Phase 5B pass-lifetime aliasing is explicitly active (`LARP_PC_RTDS_ALIAS=full`).
-    /// Used by `recorder.rs`, `layouts.rs`, `views.rs`, and `textures.rs` to keep default `PoolOnly` at 0 ns hot-path cost.
+    /// True iff live V2 repacking & persistent SRV rebinding (`Views::ours_views`) is active (`AliasMode::V2`).
     #[inline]
     pub(crate) fn is_full(&self) -> bool {
-        self.mode == AliasMode::Full
+        self.mode == AliasMode::V2
+    }
+
+    /// True iff V2 submission-ordered observation is active (`AliasMode::V2` or `AliasMode::V2Dry`).
+    #[inline]
+    pub(crate) fn is_v2_mode(&self) -> bool {
+        matches!(self.mode, AliasMode::V2 | AliasMode::V2Dry)
+    }
+
+    /// Returns a fresh per-list `AliasListLog` ONLY while the bounded 240-frame V2 observation window is active
+    /// OR while live aliased textures require submission-order safety monitoring (returns `None` = 0 ns otherwise).
+    #[inline]
+    pub(crate) fn open_list_log(&self) -> Option<Box<AliasListLog>> {
+        if !self.is_v2_mode() {
+            return None;
+        }
+        let obs = self.observing_v2.load(Acquire);
+        let live = self.has_aliased.load(Acquire);
+        if !obs && !live {
+            return None;
+        }
+        Some(Box::new(AliasListLog::new(obs, self.aliased_bloom.load(Acquire))))
+    }
+
+    /// Registers a statically eligible standalone committed RT/DS texture (`>= 1 MiB`, `mips=1, depth=1, samples=1`,
+    /// `<= 1920x1088`, non-in-place, non-twin) for V2 submission-order tracking.
+    pub(crate) fn register_candidate(&self, tex_id: u32, object: usize, bytes: u64) {
+        if !self.is_v2_mode() || object == 0 || bytes < ALIAS_MIN_BYTES {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.unalias_permanent.contains(&object) {
+            st.eligible.insert(tex_id, (object, bytes));
+        }
+    }
+
+    /// Consumes a command list's `AliasListLog` in exact single-threaded GPU submission order (`Submission::go()`).
+    /// - Lists on async compute queues (`which != 0`) or end-of-frame overlap (`is_end == true`) permanently disqualify
+    ///   every referenced RT/DS candidate (preventing any cross-queue hazard).
+    /// - Lists on `cards[0]` (`which == 0 && !is_end`) advance `submit_seq`, enforce whole-clear-first on first touch,
+    ///   extend `cur_last` across EVERY write AND SRV/copy read, and track unbounded bindless tables.
+    pub(crate) fn observe_submitted_list(&self, which: usize, is_end: bool, log: &AliasListLog) {
+        if !self.is_v2_mode() || (log.events.is_empty() && !log.unbounded_bindless) {
+            return;
+        }
+        let frame = self.current_frame.load(Relaxed);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *st;
+        let off_primary_queue = which != 0 || is_end;
+        if !off_primary_queue {
+            st.submit_seq = st.submit_seq.saturating_add(1);
+            if log.unbounded_bindless {
+                st.frame_max_bindless_seq = st.submit_seq;
+                st.bindless_lists = st.bindless_lists.saturating_add(1);
+            }
+        }
+        let seq = st.submit_seq;
+        for &(tex_id, flags) in &log.events {
+            let aliased_info = st.aliased_slots.get(&tex_id).copied();
+            let (object, bytes, is_aliased) = if let Some((_, obj, b)) = aliased_info {
+                (obj, b, true)
+            } else if let Some(&(obj, b)) = st.eligible.get(&tex_id) {
+                (obj, b, false)
+            } else {
+                continue;
+            };
+
+            let disqualify_queue = off_primary_queue;
+            let disqualify_ext = (flags & ALIAS_EVT_EXTERNAL_PASS) != 0;
+            if disqualify_queue || disqualify_ext {
+                let newly_banned = st.unalias_permanent.insert(object);
+                if newly_banned {
+                    if disqualify_queue {
+                        st.disq_queue = st.disq_queue.saturating_add(1);
+                    } else {
+                        st.disq_external = st.disq_external.saturating_add(1);
+                    }
+                }
+                st.eligible.remove(&tex_id);
+                if let Some(obs) = st.observations.get_mut(&tex_id) {
+                    obs.ever_read_before_init = true;
+                }
+                if is_aliased {
+                    st.pending_fallback.push((object, tex_id));
+                    self.has_pending_fallback.store(true, Release);
+                    GLOBAL_STATS.fallback_promotions.fetch_add(1, Relaxed);
+                    tracing::warn!(
+                        tex_id,
+                        object = format_args!("{object:#x}"),
+                        which,
+                        is_end,
+                        disqualify_ext,
+                        "alias_v2_fallback: cross-queue or external-pass touch on aliased RT/DS — promoting to dedicated"
+                    );
+                }
+                continue;
+            }
+
+            if !is_aliased && st.unalias_permanent.contains(&object) {
+                continue;
+            }
+
+            let obs = st
+                .observations
+                .entry(tex_id)
+                .or_insert_with(|| PassObservation::new(object, bytes, frame));
+            obs.object = object;
+            obs.bytes = bytes;
+            obs.last_frame_seen = frame;
+            obs.aliased = is_aliased;
+            if (flags & ALIAS_EVT_READ) != 0 {
+                obs.srv_exposed = true;
+            }
+
+            if obs.cur_first == u32::MAX {
+                obs.cur_first = seq;
+                obs.cur_last = seq;
+                let cleared_first = (flags & ALIAS_EVT_FIRST_WHOLE_CLEAR) != 0;
+                obs.cur_first_was_init = cleared_first;
+                if !cleared_first {
+                    obs.cur_read_before_init = true;
+                    if is_aliased {
+                        obs.ever_read_before_init = true;
+                        st.unalias_permanent.insert(object);
+                        st.pending_fallback.push((object, tex_id));
+                        self.has_pending_fallback.store(true, Release);
+                        GLOBAL_STATS.fallback_promotions.fetch_add(1, Relaxed);
+                        tracing::warn!(
+                            tex_id,
+                            object = format_args!("{object:#x}"),
+                            seq,
+                            flags,
+                            "alias_v2_fallback: pre-clear touch on aliased RT/DS in submission order — promoting to dedicated"
+                        );
+                    } else {
+                        obs.read_before_init_strikes = obs.read_before_init_strikes.saturating_add(1);
+                        if obs.read_before_init_strikes >= ALIAS_MAX_READ_BEFORE_INIT_STRIKES {
+                            obs.ever_read_before_init = true;
+                            if st.unalias_permanent.insert(object) {
+                                st.disq_preclear = st.disq_preclear.saturating_add(1);
+                            }
+                            st.eligible.remove(&tex_id);
+                        }
+                    }
+                }
+            } else {
+                obs.cur_last = obs.cur_last.max(seq);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_observation_now(&self, now: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.world_ready_frame = Some(now.saturating_sub(ALIAS_V2_WORLD_SETTLE_FRAMES));
+        self.observing_v2.store(true, Release);
+    }
+
+    /// Rebuilds the 64-bit Bloom filter over live aliased texture IDs (must hold `state` lock).
+    fn rebuild_aliased_bloom(&self, st: &TrackerState) {
+        let mut bloom = 0u64;
+        for &id in st.aliased_slots.keys() {
+            bloom |= AliasListLog::bloom_bit(id);
+        }
+        self.aliased_bloom.store(bloom, Release);
+        self.has_aliased.store(!st.aliased_slots.is_empty(), Release);
     }
 
     /// Advances the per-frame monotonic pass index (called when binding new render targets / render passes).
@@ -1435,7 +1724,7 @@ impl AliasManager {
         is_aliased: bool,
         srv_exposed: bool,
     ) -> bool {
-        if self.mode != AliasMode::Full || bytes < ALIAS_MIN_BYTES || object == 0 {
+        if self.mode != AliasMode::V2 || bytes < ALIAS_MIN_BYTES || object == 0 {
             return false;
         }
         let frame = if frame != 0 { frame } else { self.current_frame.load(Relaxed) };
@@ -1513,14 +1802,18 @@ impl AliasManager {
         false
     }
 
-    /// Removes retired texture tracking state.
+    /// Removes retired texture tracking state and updates the live aliased Bloom filter.
     pub(crate) fn forget_texture(&self, tex_id: u32) {
         if let Ok(mut st) = self.state.try_lock() {
+            st.eligible.remove(&tex_id);
             st.observations.remove(&tex_id);
+            if st.aliased_slots.remove(&tex_id).is_some() {
+                self.rebuild_aliased_bloom(&st);
+            }
         }
     }
 
-    /// Drains any aliased objects that tripped the runtime pre-clear safety net and must revert to dedicated storage.
+    /// Drains any aliased objects that tripped the runtime pre-clear or overlap safety net and must revert to dedicated storage.
     pub(crate) fn take_pending_fallbacks(&self) -> Vec<(usize, u32)> {
         if !self.has_pending_fallback.swap(false, AcqRel) {
             return Vec::new();
@@ -1529,20 +1822,77 @@ impl AliasManager {
         std::mem::take(&mut st.pending_fallback)
     }
 
-    /// End-of-frame pass finalizer: rolls up `[cur_first, cur_last]`, resets `pass_cursor`, and returns a solved
-    /// Phase 5B repack plan once `ALIAS_WARMUP_FRAMES` clean frames prove `>= ALIAS_MIN_SAVINGS_BYTES` savings.
-    pub(crate) fn end_frame(&self, now: u64) -> Option<(Vec<PlannedPlacement>, Vec<u64>)> {
+    /// End-of-frame finalizer for Wave D3.2 `AliasManager V2`:
+    /// 1. Gates the bounded `240`-frame observation window on `world_drawn()` + `120f` settle (0 overhead after window closes).
+    /// 2. Checks all live aliased pairs on overlapping slab offsets for any runtime interval collision -> instant fallback.
+    /// 3. Conservatively extends SRV-exposed candidates across any unbounded bindless list in this frame.
+    /// 4. Solves disjoint intervals (`>= 180` clean frames, strict 1-list gap, `>= 16 MiB` saved) and either logs `alias_v2_dry`
+    ///    or returns `(placements, slab_sizes)` for live zero-stall `apply_alias_repack()`.
+    pub(crate) fn end_frame_v2(&self, now: u64, world_ready: bool) -> Option<(Vec<PlannedPlacement>, Vec<u64>)> {
         self.current_frame.store(now, Relaxed);
         self.pass_cursor.store(1, Relaxed);
-        if self.mode != AliasMode::Full {
+        if !self.is_v2_mode() {
             return None;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *st;
+        if world_ready && st.world_ready_frame.is_none() {
+            st.world_ready_frame = Some(now);
+        }
+        let ready_at = st.world_ready_frame.map(|f| f.saturating_add(ALIAS_V2_WORLD_SETTLE_FRAMES));
+        let in_window = ready_at.is_some_and(|start| now >= start)
+            && st.obs_frames_done < ALIAS_V2_OBSERVE_WINDOW
+            && st.repacks_done < ALIAS_V2_MAX_REPACKS;
+        self.observing_v2.store(in_window, Release);
+
+        let bindless_seq = std::mem::take(&mut st.frame_max_bindless_seq);
+        st.submit_seq = 0;
+
+        // 1. Live aliased overlap guard: verify no two distinct aliased textures on overlapping slab bytes touched
+        //    overlapping `[cur_first, cur_last]` intervals during this submitted frame.
+        if !st.aliased_slots.is_empty() {
+            let active_aliased: Vec<(u32, AliasSlot, usize, u32, u32)> = st
+                .aliased_slots
+                .iter()
+                .filter_map(|(&id, &(slot, obj, _))| {
+                    let obs = st.observations.get(&id)?;
+                    (obs.cur_first != u32::MAX).then_some((id, slot, obj, obs.cur_first, obs.cur_last))
+                })
+                .collect();
+            for i in 0..active_aliased.len() {
+                let (id_a, slot_a, _, fa, la) = active_aliased[i];
+                for &(id_b, slot_b, obj_b, fb, lb) in &active_aliased[i + 1..] {
+                    if slot_a.overlaps(slot_b) && !(la < fb || lb < fa) {
+                        if st.unalias_permanent.insert(obj_b) {
+                            st.pending_fallback.push((obj_b, id_b));
+                            self.has_pending_fallback.store(true, Release);
+                            GLOBAL_STATS.fallback_promotions.fetch_add(1, Relaxed);
+                            tracing::warn!(
+                                id_a,
+                                id_b,
+                                fa,
+                                la,
+                                fb,
+                                lb,
+                                "alias_v2_fallback: live submission-order interval overlap on shared alias slab — promoting id_b to dedicated"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Roll up per-frame observations.
+        if in_window {
+            st.obs_frames_done = st.obs_frames_done.saturating_add(1);
+        }
         let unalias = &st.unalias_permanent;
         let mut candidates = Vec::new();
         for (&tex_id, obs) in st.observations.iter_mut() {
             if obs.cur_first != u32::MAX {
+                if bindless_seq != 0 && obs.srv_exposed && obs.cur_first < bindless_seq {
+                    obs.cur_last = obs.cur_last.max(bindless_seq);
+                }
                 obs.frames_seen = obs.frames_seen.saturating_add(1);
                 if obs.cur_first_was_init && !obs.cur_read_before_init && !obs.ever_read_before_init {
                     obs.min_first = obs.min_first.min(obs.cur_first);
@@ -1556,11 +1906,9 @@ impl AliasManager {
                 obs.cur_first_was_init = false;
                 obs.cur_read_before_init = false;
             }
-            if obs.aliased || obs.ever_read_before_init || obs.srv_exposed || unalias.contains(&obs.object) {
+            if obs.aliased || obs.ever_read_before_init || unalias.contains(&obs.object) {
                 continue;
             }
-            // Gate 3 invariant: only alias provably non-SRV-exposed full-clear transient targets intra-frame.
-            // All `> 4 MiB` / fullscreen modal RTs stay standalone committed and demote to `0 MiB` local VRAM via W8.
             if obs.stable_clean_frames >= ALIAS_WARMUP_FRAMES && obs.min_first <= obs.max_last {
                 candidates.push(AliasCandidate {
                     tex_id,
@@ -1573,9 +1921,44 @@ impl AliasManager {
             }
         }
 
-        // Skip boot/splash screens and rate-limit subsequent live repacks (every 300 frames = 10 s) so
-        // steady gameplay never churns heaps or stacks repacks while prior textures are still retiring.
-        if now < ALIAS_MIN_FRAME
+        let obs_complete = st.obs_frames_done >= ALIAS_V2_OBSERVE_WINDOW;
+        if obs_complete {
+            self.observing_v2.store(false, Release);
+        }
+
+        // Wait until at least ALIAS_WARMUP_FRAMES (180) clean frames observed.
+        if st.obs_frames_done < u64::from(ALIAS_WARMUP_FRAMES) {
+            return None;
+        }
+
+        if self.mode == AliasMode::V2Dry {
+            if obs_complete && !st.dry_logged {
+                st.dry_logged = true;
+                let srv_cands = candidates
+                    .iter()
+                    .filter(|c| st.observations.get(&c.tex_id).is_some_and(|o| o.srv_exposed))
+                    .count();
+                let (placements, slab_sizes, logical, physical) = solve_alias_offsets(&candidates, ALIAS_SLAB_BYTES);
+                tracing::info!(
+                    candidates = candidates.len(),
+                    srv_candidates = srv_cands,
+                    placements = placements.len(),
+                    slabs = slab_sizes.len(),
+                    logical_mib = logical >> 20,
+                    physical_mib = physical >> 20,
+                    saved_mib = logical.saturating_sub(physical) >> 20,
+                    disq_preclear = st.disq_preclear,
+                    disq_queue = st.disq_queue,
+                    disq_external = st.disq_external,
+                    bindless_lists = st.bindless_lists,
+                    "PC renderer: alias_v2_dry observation window complete"
+                );
+            }
+            return None;
+        }
+
+        // Live `AliasMode::V2` repack gating.
+        if st.repacks_done >= ALIAS_V2_MAX_REPACKS
             || candidates.len() < 2
             || (st.repacks_done > 0 && now.saturating_sub(st.last_repack_frame) < ALIAS_REPACK_COOLDOWN)
         {
@@ -1588,7 +1971,14 @@ impl AliasManager {
         }
         st.last_repack_frame = now;
         st.repacks_done += 1;
+        self.observing_v2.store(false, Release);
         Some((placements, slab_sizes))
+    }
+
+    /// Backwards-compatible wrapper used by unit tests (assumes world rendering is active).
+    #[cfg(test)]
+    pub(crate) fn end_frame(&self, now: u64) -> Option<(Vec<PlannedPlacement>, Vec<u64>)> {
+        self.end_frame_v2(now, true)
     }
 
     /// Creates physical `ALLOW_ONLY_RT_DS_TEXTURES` Alias Heaps for a solved repack plan.
@@ -1670,13 +2060,21 @@ impl AliasManager {
         }
     }
 
-    /// Marks `tex_id` as aliased after a successful live repack.
-    pub(crate) fn mark_aliased(&self, old_id: u32, new_id: u32) {
+    /// Marks `new_id` as aliased on `slot` after a successful live repack and updates the live aliased Bloom filter.
+    pub(crate) fn mark_aliased(&self, old_id: u32, new_id: u32, slot: AliasSlot, object: usize, bytes: u64) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.eligible.remove(&old_id);
+        st.aliased_slots.remove(&old_id);
+        st.aliased_slots.insert(new_id, (slot, object, bytes));
         if let Some(mut obs) = st.observations.remove(&old_id) {
             obs.aliased = true;
+            obs.cur_first = u32::MAX;
+            obs.cur_last = 0;
+            obs.cur_first_was_init = false;
+            obs.cur_read_before_init = false;
             st.observations.insert(new_id, obs);
         }
+        self.rebuild_aliased_bloom(&st);
     }
 
     /// Cross-command-list overlapping owner check for Phase 5B aliased textures: returns `true` iff a different
@@ -1725,6 +2123,14 @@ impl AliasManager {
     fn release_alias_slot(&self, slot: AliasSlot) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.active_alias_owners.retain(|&(s, _)| s != slot);
+        let removed_any = {
+            let before = st.aliased_slots.len();
+            st.aliased_slots.retain(|_, (s, _, _)| *s != slot);
+            st.aliased_slots.len() != before
+        };
+        if removed_any {
+            self.rebuild_aliased_bloom(&st);
+        }
         GLOBAL_STATS.alias_textures.fetch_sub(1, Relaxed);
         GLOBAL_STATS.alias_logical.fetch_sub(slot.bytes, Relaxed);
         if let Some(slab) = st.alias_slabs.get_mut(&slot.slab_id) {
@@ -1763,8 +2169,8 @@ impl AliasManager {
         let obs_tracked = st.observations.len() as u64;
         let obs_banned = st.unalias_permanent.len() as u64;
         let obs_srv_exposed = st.observations.values().filter(|o| o.srv_exposed).count() as u64;
-        let (obs_clean_ready, obs_non_srv_clean_bytes) = st.observations.values().fold((0u64, 0u64), |(n, b), o| {
-            if !o.ever_read_before_init && !o.srv_exposed && o.stable_clean_frames >= ALIAS_WARMUP_FRAMES {
+        let (obs_clean_ready, obs_clean_bytes) = st.observations.values().fold((0u64, 0u64), |(n, b), o| {
+            if !o.ever_read_before_init && !st.unalias_permanent.contains(&o.object) && o.stable_clean_frames >= ALIAS_WARMUP_FRAMES {
                 (n + 1, b + o.bytes)
             } else {
                 (n, b)
@@ -1791,7 +2197,12 @@ impl AliasManager {
             obs_banned,
             obs_srv_exposed,
             obs_clean_ready,
-            obs_non_srv_clean_bytes,
+            obs_clean_bytes,
+            obs_frames_done: st.obs_frames_done,
+            disq_preclear: st.disq_preclear,
+            disq_queue: st.disq_queue,
+            disq_external: st.disq_external,
+            bindless_lists: st.bindless_lists,
         }
     }
 }
@@ -1841,14 +2252,18 @@ mod tests {
 
     #[test]
     fn alias_mode_env_parsing_covers_all_switches() {
-        assert_eq!(alias_mode_from(None), AliasMode::PoolOnly);
-        assert_eq!(alias_mode_from(Some("")), AliasMode::PoolOnly);
-        assert_eq!(alias_mode_from(Some("1")), AliasMode::PoolOnly);
+        assert_eq!(alias_mode_from(None), AliasMode::V2);
+        assert_eq!(alias_mode_from(Some("")), AliasMode::V2);
+        assert_eq!(alias_mode_from(Some("1")), AliasMode::V2);
+        assert_eq!(alias_mode_from(Some("v2")), AliasMode::V2);
+        assert_eq!(alias_mode_from(Some("full")), AliasMode::V2);
+        assert_eq!(alias_mode_from(Some("5b")), AliasMode::V2);
+        assert_eq!(alias_mode_from(Some("alias")), AliasMode::V2);
+        assert_eq!(alias_mode_from(Some("v2_dry")), AliasMode::V2Dry);
+        assert_eq!(alias_mode_from(Some("dry")), AliasMode::V2Dry);
         assert_eq!(alias_mode_from(Some("pool_only")), AliasMode::PoolOnly);
         assert_eq!(alias_mode_from(Some("pool")), AliasMode::PoolOnly);
-        assert_eq!(alias_mode_from(Some("full")), AliasMode::Full);
-        assert_eq!(alias_mode_from(Some("5b")), AliasMode::Full);
-        assert_eq!(alias_mode_from(Some("alias")), AliasMode::Full);
+        assert_eq!(alias_mode_from(Some("5a")), AliasMode::PoolOnly);
         assert_eq!(alias_mode_from(Some("0")), AliasMode::Off);
         assert_eq!(alias_mode_from(Some("off")), AliasMode::Off);
         assert_eq!(alias_mode_from(Some("false")), AliasMode::Off);
@@ -1886,43 +2301,94 @@ mod tests {
     }
 
     #[test]
-    fn pass_tracker_requires_60_clean_frames_and_triggers_live_unalias_fallback() {
+    fn wave_d32_alias_v2_submission_order_and_gap_solver() {
         let Some(gpu) = Gpu::get() else { return };
         let device10: ID3D12Device10 = gpu.device.cast().expect("ID3D12Device10");
-        let mgr = AliasManager::with_mode(device10, AliasMode::Full);
+        let mgr = AliasManager::with_mode(device10, AliasMode::V2);
+        mgr.start_observation_now(1000);
 
-        // 59 clean frames must NOT trigger repack yet; 60th clean frame (past ALIAS_MIN_FRAME) triggers a solved plan!
-        // Also observe a third SRV-exposed RT (`tex_id = 30`) across all 60 frames: Gate 3 MUST exclude it from candidates!
-        for i in 1..=ALIAS_WARMUP_FRAMES as u64 {
-            let f = ALIAS_MIN_FRAME + i;
-            mgr.pass_cursor.store(2, Relaxed);
-            assert!(!mgr.observe_access(10, 0x1000, 20 << 20, 1280, 720, f, true, false, false));
-            mgr.pass_cursor.store(4, Relaxed);
-            assert!(!mgr.observe_access(10, 0x1000, 20 << 20, 1280, 720, f, false, false, false));
+        // Register 5 RT/DS candidates (`20 MiB` each):
+        // - 10: whole-clear in list 1, SRV-read in list 2 -> [1, 2] (CLEAN SRV-EXPOSED TRANSIENT!)
+        // - 20: whole-clear in list 4, SRV-read in list 5 -> [4, 5] (STRICT 1-LIST GAP from 10: 2+1 < 4 -> ALIASES WITH 10!)
+        // - 30: whole-clear in list 3 (back-to-back with 10: 2+1 < 3 is FALSE -> MUST NOT alias with 10!)
+        // - 40: touched on compute queue (which=1) -> PERMANENTLY DISQUALIFIED!
+        // - 50: touched in DLSS/NRD external pass -> PERMANENTLY DISQUALIFIED!
+        // - 60: read before clear (cross-frame temporal history) -> PERMANENTLY DISQUALIFIED!
+        for &(id, obj) in &[(10, 0x1000), (20, 0x2000), (30, 0x3000), (40, 0x4000), (50, 0x5000), (60, 0x6000)] {
+            mgr.register_candidate(id, obj, 20 << 20);
+        }
 
-            mgr.pass_cursor.store(8, Relaxed);
-            assert!(!mgr.observe_access(20, 0x2000, 20 << 20, 1280, 720, f, true, false, false));
-            mgr.pass_cursor.store(10, Relaxed);
-            assert!(!mgr.observe_access(20, 0x2000, 20 << 20, 1280, 720, f, false, false, false));
+        let mut solved_plan = None;
+        for i in 1..=u64::from(ALIAS_WARMUP_FRAMES) {
+            let f = 1000 + i;
+            // List 1 (gfx): clear + write 10; temporal pre-clear read on 60
+            let mut l1 = AliasListLog::new(true, 0);
+            l1.note_whole_clear(10);
+            l1.note(60, ALIAS_EVT_READ);
+            mgr.observe_submitted_list(0, false, &l1);
+            // List 2 (gfx): SRV read 10; external pass touch on 50
+            let mut l2 = AliasListLog::new(true, 0);
+            l2.note(10, ALIAS_EVT_READ);
+            l2.note(50, ALIAS_EVT_EXTERNAL_PASS | ALIAS_EVT_READ);
+            mgr.observe_submitted_list(0, false, &l2);
+            // List 3 (gfx): clear + write 30 (only 0-list gap after 10's list 2!)
+            let mut l3 = AliasListLog::new(true, 0);
+            l3.note_whole_clear(30);
+            mgr.observe_submitted_list(0, false, &l3);
+            // List 4 (gfx): clear + write 20 (strict 1-list gap after 10's list 2!)
+            let mut l4 = AliasListLog::new(true, 0);
+            l4.note_whole_clear(20);
+            mgr.observe_submitted_list(0, false, &l4);
+            // List 5 (gfx): SRV read 20
+            let mut l5 = AliasListLog::new(true, 0);
+            l5.note(20, ALIAS_EVT_READ);
+            mgr.observe_submitted_list(0, false, &l5);
+            // Async compute list (which=1): touches 40
+            let mut lc = AliasListLog::new(true, 0);
+            lc.note_whole_clear(40);
+            mgr.observe_submitted_list(1, false, &lc);
 
-            // SRV-exposed clean RT on disjoint pass 12..=14: must NEVER be proposed for intra-frame aliasing!
-            mgr.pass_cursor.store(12, Relaxed);
-            assert!(!mgr.observe_access(30, 0x3000, 20 << 20, 1280, 720, f, true, false, true));
-
-            let plan = mgr.end_frame(f);
-            if i < ALIAS_WARMUP_FRAMES as u64 {
-                assert!(plan.is_none(), "frame {f} should still be warming up");
+            let plan = mgr.end_frame_v2(f, true);
+            if i < u64::from(ALIAS_WARMUP_FRAMES) {
+                assert!(plan.is_none(), "frame {f} must still be in 180f warmup");
             } else {
-                let (placements, slabs) = plan.expect("frame 60 should emit solved alias plan");
-                assert_eq!(placements.len(), 2, "SRV-exposed tex 30 must be excluded from alias candidates");
-                assert!(placements.iter().all(|p| p.tex_id != 30));
-                assert_eq!(slabs, vec![20 << 20]);
-                let st = mgr.alias_stats();
-                assert_eq!(st.obs_srv_exposed, 1);
-                assert_eq!(st.obs_clean_ready, 2);
-                assert_eq!(st.obs_non_srv_clean_bytes, 40 << 20);
+                solved_plan = plan;
             }
         }
+
+        let (placements, slabs) = solved_plan.expect("frame 180 must emit solved V2 alias plan");
+        assert!(placements.iter().any(|p| p.tex_id == 10), "clean SRV-exposed transient 10 MUST alias in V2");
+        assert!(placements.iter().any(|p| p.tex_id == 20), "clean disjoint SRV-exposed transient 20 MUST alias with 10");
+        assert!(placements.iter().all(|p| !matches!(p.tex_id, 40 | 50 | 60)), "disqualified targets must never alias");
+        let p10 = placements.iter().find(|p| p.tex_id == 10).unwrap();
+        let p20 = placements.iter().find(|p| p.tex_id == 20).unwrap();
+        assert_eq!(p10.slab_idx, p20.slab_idx);
+        assert_eq!(p10.offset, p20.offset, "10 [1..2] and 20 [4..5] must share physical offset");
+        if let Some(p30) = placements.iter().find(|p| p.tex_id == 30) {
+            let overlaps_10 = p30.slab_idx == p10.slab_idx && p30.offset < p10.offset + p10.bytes && p10.offset < p30.offset + p30.bytes;
+            assert!(!overlaps_10, "back-to-back 30 [3..3] must NOT overlap 10 [1..2] under strict 1-list gap");
+        }
+        assert!(slabs.iter().sum::<u64>() < placements.iter().map(|p| p.bytes).sum::<u64>());
+
+        // Mark 10 and 20 as live aliased on overlapping offset 0 -> verify Bloom filter & live overlap fallback!
+        let slot = AliasSlot { slab_id: 1, offset: 0, bytes: 20 << 20 };
+        mgr.mark_aliased(10, 110, slot, 0x1000, 20 << 20);
+        mgr.mark_aliased(20, 120, slot, 0x2000, 20 << 20);
+        let live_log = mgr.open_list_log().expect("live aliased guard log must activate");
+        assert!(!live_log.observe_all, "observation window closed after repack");
+        assert!(live_log.wants(110) && live_log.wants(120));
+
+        // Simulate a sudden runtime overlap (120 cleared in list 1 while 110 still SRV-read in list 2) -> instant fallback!
+        let mut bad1 = AliasListLog::new(false, live_log.aliased_bloom);
+        bad1.note_whole_clear(110);
+        bad1.note_whole_clear(120);
+        mgr.observe_submitted_list(0, false, &bad1);
+        let mut bad2 = AliasListLog::new(false, live_log.aliased_bloom);
+        bad2.note(110, ALIAS_EVT_READ);
+        mgr.observe_submitted_list(0, false, &bad2);
+        let _ = mgr.end_frame_v2(1200, true);
+        let fb = mgr.take_pending_fallbacks();
+        assert!(!fb.is_empty(), "live interval overlap on aliased slab must trigger immediate fallback promotion");
 
         // Verify prune_empty_slabs immediately reclaims unused slabs with zero VRAM leak!
         let unused = mgr.allocate_alias_slabs(&[16 << 20]).expect("alloc unused");
@@ -1932,24 +2398,6 @@ mod tests {
         mgr.prune_empty_slabs(&unused_ids);
         assert_eq!(mgr.alias_stats().alias_heaps, 0);
         assert_eq!(mgr.alias_stats().alias_physical_bytes, 0);
-
-        // Now simulate a sudden unexpected pre-clear read on an aliased texture -> immediate fallback trigger!
-        mgr.pass_cursor.store(3, Relaxed);
-        assert!(
-            mgr.observe_access(10, 0x1000, 16 << 20, 1280, 720, 200, false, true, false),
-            "pre-clear read on aliased texture must immediately trigger fallback"
-        );
-        let fb = mgr.take_pending_fallbacks();
-        assert_eq!(fb, vec![(0x1000, 10)]);
-        assert!(mgr.take_pending_fallbacks().is_empty());
-
-        // Late SRV exposure on an already-aliased texture also triggers immediate fallback promotion!
-        mgr.pass_cursor.store(8, Relaxed);
-        assert!(
-            mgr.observe_access(20, 0x2000, 16 << 20, 1280, 720, 201, true, true, true),
-            "late SRV exposure on aliased texture must immediately trigger dedicated fallback"
-        );
-        assert_eq!(mgr.take_pending_fallbacks(), vec![(0x2000, 20)]);
     }
 
     /// Gate 3 live RTX 4050 `TEQUILA_D3D_DEBUG=1` hardware verification:
@@ -1960,7 +2408,7 @@ mod tests {
     fn wave_d29_rtds_placed_and_aliased_barrier_roundtrip() {
         let Some(gpu) = Gpu::get() else { return };
         let device10: ID3D12Device10 = gpu.device.cast().expect("ID3D12Device10");
-        let mgr = AliasManager::with_mode(device10.clone(), AliasMode::Full);
+        let mgr = AliasManager::with_mode(device10.clone(), AliasMode::V2);
 
         let small_desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -2267,6 +2715,255 @@ mod tests {
         drop(lease_b);
         drop(lease_dst);
         drop(lease_ds);
+        let real_complaints: Vec<String> = gpu
+            .complaints()
+            .into_iter()
+            .filter(|m| !m.contains("did not pass any clear value to resource creation"))
+            .collect();
+        assert_eq!(real_complaints, Vec::<String>::new());
+    }
+
+    /// Wave D3.2 (`P1`) live RTX 4050 `TEQUILA_D3D_DEBUG=1` 4-list batched hardware verification:
+    /// Places `T_A` and `T_B` at overlapping offset 0 in 1 shared `ALLOW_ONLY_RT_DS_TEXTURES` heap:
+    /// - List 1: Clear `T_A` (`UNDEFINED -> RENDER_TARGET + DISCARD`), leave to `COMMON`
+    /// - List 2: Read `T_A` in `COMMON` layout via `CopyTextureRegion` to readback A (simulating cross-list SRV/copy read)
+    /// - List 3: Alias handoff `GLOBAL_BARRIER(ALL->ALL, COMMON->COMMON)` + `T_B: UNDEFINED -> RENDER_TARGET + DISCARD`,
+    ///           Clear `T_B` to a different color, leave to `COMMON`
+    /// - List 4: Read `T_B` in `COMMON` layout to readback B
+    /// Executes ALL 4 command lists in ONE `ExecuteCommandLists` batch, verifies BOTH bit-exact pixel outputs
+    /// (zero cross-pass overwrite, zero stale DCC metadata) AND strictly `0` D3D12 Debug Layer complaints!
+    #[test]
+    fn wave_d32_alias_v2_multi_list_srv_and_handoff() {
+        let Some(gpu) = Gpu::get() else { return };
+        let device10: ID3D12Device10 = gpu.device.cast().expect("ID3D12Device10");
+        let mgr = AliasManager::with_mode(device10.clone(), AliasMode::V2);
+
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(28), // R8G8B8A8_UNORM
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let info = unsafe { device10.GetResourceAllocationInfo2(0, 1, &desc, None) };
+        let aligned = align_up(info.SizeInBytes, info.Alignment);
+        let slabs = mgr.allocate_alias_slabs(&[aligned]).expect("alias slab");
+        let (slab_id, ref heap, _) = slabs[0];
+        let (res_a, lease_a) = mgr.create_aliased(slab_id, heap, 0, aligned, &desc, &[]).expect("A").expect("A");
+        let (res_b, lease_b) = mgr.create_aliased(slab_id, heap, 0, aligned, &desc, &[]).expect("B").expect("B");
+
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .expect("rtv heap");
+        let rtv_step = unsafe { gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        let rtv_a = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let rtv_b = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_a.ptr + rtv_step };
+        unsafe {
+            gpu.device.CreateRenderTargetView(&res_a, None, rtv_a);
+            gpu.device.CreateRenderTargetView(&res_b, None, rtv_b);
+        }
+
+        // Two readback buffers (one 256-byte aligned row each = 1024 bytes).
+        let make_rb = || -> ID3D12Resource {
+            let mut r: Option<ID3D12Resource> = None;
+            let bdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT(0),
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            unsafe {
+                gpu.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &bdesc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut r,
+                    )
+                    .expect("readback buffer");
+            }
+            r.unwrap()
+        };
+        let rb_a = make_rb();
+        let rb_b = make_rb();
+
+        let make_list = || -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList7) {
+            let alloc: ID3D12CommandAllocator = unsafe { gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.expect("alloc");
+            let list: ID3D12GraphicsCommandList7 = unsafe { gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.expect("list");
+            (alloc, list)
+        };
+        let (_a1, l1) = make_list();
+        let (_a2, l2) = make_list();
+        let (_a3, l3) = make_list();
+        let (_a4, l4) = make_list();
+
+        let copy_row0 = |list: &ID3D12GraphicsCommandList7, dst: &ID3D12Resource, src: &ID3D12Resource| {
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT(28),
+                            Width: 256,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 1024,
+                        },
+                    },
+                },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let box0 = D3D12_BOX { left: 0, top: 0, front: 0, right: 256, bottom: 1, back: 1 };
+            unsafe { list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&box0)) };
+            let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+            let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+        };
+
+        // List 1: Clear T_A with exact layouts.rs Enhanced Barriers aliasing sequence, leave to COMMON.
+        unsafe {
+            let flush = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+            let enter = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                pResource: std::mem::ManuallyDrop::new(Some(res_a.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            };
+            l1.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &flush } }]);
+            l1.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &enter } }]);
+            let _ = std::mem::ManuallyDrop::into_inner(enter.pResource);
+            l1.ClearRenderTargetView(rtv_a, &[0.25, 0.5, 0.75, 1.0], None);
+            let leave = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+                pResource: std::mem::ManuallyDrop::new(Some(res_a.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            };
+            l1.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &leave } }]);
+            let _ = std::mem::ManuallyDrop::into_inner(leave.pResource);
+            l1.Close().expect("close l1");
+        }
+
+        // List 2: Read T_A in COMMON layout (separate command list!) into readback A.
+        copy_row0(&l2, &rb_a, &res_a);
+        unsafe { l2.Close().expect("close l2") };
+
+        // List 3: Alias handoff onto T_B (exact overlapping offset 0!) -> clear to [1.0, 0.0, 0.5, 1.0] -> COMMON.
+        unsafe {
+            let flush = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+            let enter = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                pResource: std::mem::ManuallyDrop::new(Some(res_b.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            };
+            l3.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &flush } }]);
+            l3.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &enter } }]);
+            let _ = std::mem::ManuallyDrop::into_inner(enter.pResource);
+            l3.ClearRenderTargetView(rtv_b, &[1.0, 0.0, 0.5, 1.0], None);
+            let leave = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+                pResource: std::mem::ManuallyDrop::new(Some(res_b.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            };
+            l3.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &leave } }]);
+            let _ = std::mem::ManuallyDrop::into_inner(leave.pResource);
+            l3.Close().expect("close l3");
+        }
+
+        // List 4: Read T_B in COMMON layout (separate command list!) into readback B.
+        copy_row0(&l4, &rb_b, &res_b);
+        unsafe { l4.Close().expect("close l4") };
+
+        // Submit all 4 lists in ONE ExecuteCommandLists batch and wait on fence!
+        let queue: ID3D12CommandQueue = unsafe {
+            gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("queue");
+        let fence: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("fence");
+        let cmds: [Option<ID3D12CommandList>; 4] = [l1, l2, l3, l4].map(|l| Some(l.cast().expect("cmd")));
+        unsafe {
+            queue.ExecuteCommandLists(&cmds);
+            queue.Signal(&fence, 1).expect("signal");
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+        }
+
+        // Read back pixel (0,0) from BOTH buffers and assert bit-exact colors (zero cross-list corruption!).
+        let read_px0 = |rb: &ID3D12Resource| -> [u8; 4] {
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let range = D3D12_RANGE { Begin: 0, End: 16 };
+            unsafe { rb.Map(0, Some(&range), Some(&mut ptr)) }.expect("map");
+            let px = unsafe { *(ptr as *const [u8; 4]) };
+            let empty = D3D12_RANGE { Begin: 0, End: 0 };
+            unsafe { rb.Unmap(0, Some(&empty)) };
+            px
+        };
+        let px_a = read_px0(&rb_a);
+        let px_b = read_px0(&rb_b);
+        assert!(px_a[0].abs_diff(64) <= 1 && px_a[1].abs_diff(128) <= 1 && px_a[2].abs_diff(191) <= 1 && px_a[3] == 255, "T_A corrupted: {px_a:?}");
+        assert!(px_b[0] == 255 && px_b[1] == 0 && px_b[2].abs_diff(128) <= 1 && px_b[3] == 255, "T_B corrupted: {px_b:?}");
+
+        drop((res_a, res_b, rb_a, rb_b, lease_a, lease_b, slabs));
         let real_complaints: Vec<String> = gpu
             .complaints()
             .into_iter()

@@ -380,7 +380,7 @@ pub(super) fn shown() {
         tracing::info!("{past}{all}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         let kp = super::figures::kept();
         tracing::info!(
-            "vram_pools: files={} MiB (free {} MiB) drawn={} MiB buffers={} MiB (space_slack {} MiB) rays={} MiB (refits={} rebuilds={} static_saved={} MiB) stream={}/{} MiB (slack {} MiB, clamps={}) alias={} MiB (saved {} MiB, rtds_slack {} MiB)",
+            "vram_pools: files={} MiB (free {} MiB) drawn={} MiB buffers={} MiB (space_slack {} MiB) rays={} MiB (refits={} rebuilds={} static_saved={} MiB bench={} MiB) stream={}/{} MiB (slack {} MiB, clamps={}) alias={} MiB (saved {} MiB, rtds_slack {} MiB)",
             kp.files >> 20,
             kp.free >> 20,
             kp.drawn >> 20,
@@ -390,6 +390,7 @@ pub(super) fn shown() {
             kp.rt_refits,
             kp.rt_rebuilds,
             kp.rt_static_saved >> 20,
+            kp.rt_bench >> 20,
             kp.stream_used >> 20,
             kp.stream_cap >> 20,
             kp.stream_slack >> 20,

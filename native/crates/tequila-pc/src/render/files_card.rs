@@ -204,6 +204,17 @@ fn defrag_preview_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_DEFRAG_PACE_OPT"))
 }
+
+/// `LARP_PC_FILES_DEFRAG_V2=0` reverts Wave D3.2 (`P5`) over-budget free-slack tightening, slack-gated compaction budget,
+/// and pre-overflow cross-kind empty-heap draining to D3.1 defaults.
+fn defrag_v2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FILES_DEFRAG_V2"))
+}
+
+/// Free-slack threshold (`128 MiB`) above which strained over-budget defragmentation uses `MOVES_OVER` (`16, 2 MiB`)
+/// instead of `MOVES_STRAINED` (`8, 1 MiB`) while remaining 100% zero-`CreateHeap` (`make_existing()`).
+const DEFRAG_SLACK_LIFT_BYTES: u64 = 128 << 20;
 /// A heap that is not empty after so long is used again, and left alone for a while.
 const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
@@ -1000,6 +1011,24 @@ impl Card {
             drop(heaps);
             growing = Some(lock(&self.grow));
         };
+        // Wave D3.2 (`P5`): above physical VRAM (`> 5,920 MiB`), proactively release any empty heaps across ALL
+        // heap kinds off-lock BEFORE calling `CreateHeap` so WDDM immediately regains physical pages instead of
+        // hitting a 25-42 ms paging stall during `making textures`.
+        if self.options.stream && defrag_v2_on() && card::physical_overflow_bytes() > 0 {
+            let gone: Vec<_> = {
+                let mut heaps = lock(&self.heaps);
+                heaps
+                    .all
+                    .iter_mut()
+                    .flatten()
+                    .filter_map(|h| h.take_if(|h| h.empty.is_some()))
+                    .collect()
+            };
+            if !gone.is_empty() {
+                drop(gone);
+                self.drain_drops();
+            }
+        }
         let make = |properties: D3D12_HEAP_PROPERTIES| {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: size,
@@ -1170,7 +1199,7 @@ impl Card {
             // Over DXGI budget, close at most 1 heap per kind at a time so background defrag never doubles concurrent
             // `CreatePlacedResource` stalls against live texture streaming.
             let max_closing = if over_budget { 1 } else if short { 2 } else { 1 };
-            let min_free = choose_min_free(heap_cap_for(kind, over_budget, adaptive_pace_on()), all, short, over_budget);
+            let min_free = choose_min_free_v2(heap_cap_for(kind, over_budget, adaptive_pace_on()), all, short, over_budget, defrag_v2_on());
             if closing >= max_closing || free < min_free {
                 continue;
             }
@@ -1217,7 +1246,7 @@ impl Card {
             let (all, free) = heaps.iter().flatten().filter(|h| !h.beside).fold((0u64, 0u64), |(all, free), h| {
                 (all + h.bytes, free + if h.closing.is_none() { h.bytes - h.used } else { 0 })
             });
-            let min_free = choose_min_free(heap_cap_for(kind, over_budget, adaptive_pace_on()), all, short, over_budget);
+            let min_free = choose_min_free_v2(heap_cap_for(kind, over_budget, adaptive_pace_on()), all, short, over_budget, defrag_v2_on());
             if closing >= max_closing || free < min_free {
                 continue;
             }
@@ -1280,7 +1309,9 @@ impl Card {
             && over_budget
             && card::physical_overflow_bytes() < (256 << 20)
             && super::frames::is_strained();
-        let (most, mut bytes) = next_moves_limits_adaptive(short, over_budget, strained);
+        let defrag_v2 = defrag_v2_on();
+        let free_bytes = if strained && defrag_v2 { self.memory().1 } else { 0 };
+        let (most, mut bytes) = next_moves_limits_v2(short, over_budget, strained, free_bytes, defrag_v2);
         let mut moves = lock(&self.moves);
         let mut some = Vec::new();
         while some.len() < most
@@ -1894,6 +1925,14 @@ fn choose_min_free(heap_bytes: u64, all: u64, short: bool, over_budget: bool) ->
     }
 }
 
+fn choose_min_free_v2(heap_bytes: u64, all: u64, short: bool, over_budget: bool, defrag_v2: bool) -> u64 {
+    if over_budget && defrag_v2 {
+        (2 * heap_bytes).max(all / 12)
+    } else {
+        choose_min_free(heap_bytes, all, short, over_budget)
+    }
+}
+
 fn next_moves_limits(_short: bool, over_budget: bool) -> (usize, u64) {
     if over_budget { MOVES_OVER } else { MOVES_NORMAL }
 }
@@ -1903,6 +1942,14 @@ fn next_moves_limits_adaptive(short: bool, over_budget: bool, strained: bool) ->
         MOVES_STRAINED
     } else {
         next_moves_limits(short, over_budget)
+    }
+}
+
+fn next_moves_limits_v2(short: bool, over_budget: bool, strained: bool, free_bytes: u64, defrag_v2: bool) -> (usize, u64) {
+    if defrag_v2 && over_budget && strained && free_bytes >= DEFRAG_SLACK_LIFT_BYTES {
+        MOVES_OVER
+    } else {
+        next_moves_limits_adaptive(short, over_budget, strained)
     }
 }
 
@@ -3117,5 +3164,23 @@ mod tests {
             assert_eq!(card.counts.stubborn.load(Relaxed), 1);
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wave_d32_over_budget_tight_slack_and_cross_kind_drain() {
+        // 1. Over-budget free-slack threshold tightens from max(3*16=48M, all/10=110M) -> max(2*16=32M, all/12=92M).
+        let all_1108 = 1108 << 20;
+        let h16 = 16 << 20;
+        assert_eq!(choose_min_free_v2(h16, all_1108, true, true, false), all_1108 / 10);
+        assert_eq!(choose_min_free_v2(h16, all_1108, true, true, true), all_1108 / 12);
+        // On small total (200 MiB), floor drops from 3*16=48 MiB -> 2*16=32 MiB.
+        assert_eq!(choose_min_free_v2(h16, 200 << 20, true, true, false), 48 << 20);
+        assert_eq!(choose_min_free_v2(h16, 200 << 20, true, true, true), 32 << 20);
+
+        // 2. Strained over-budget defrag lifts from MOVES_STRAINED (8, 1M) -> MOVES_OVER (16, 2M) ONLY when free >= 128 MiB.
+        assert_eq!(next_moves_limits_v2(true, true, true, 127 << 20, true), MOVES_STRAINED);
+        assert_eq!(next_moves_limits_v2(true, true, true, 128 << 20, true), MOVES_OVER);
+        assert_eq!(next_moves_limits_v2(true, true, true, 166 << 20, true), MOVES_OVER);
+        assert_eq!(next_moves_limits_v2(true, true, true, 166 << 20, false), MOVES_STRAINED, "kill-switch LARP_PC_FILES_DEFRAG_V2=0 keeps MOVES_STRAINED");
     }
 }

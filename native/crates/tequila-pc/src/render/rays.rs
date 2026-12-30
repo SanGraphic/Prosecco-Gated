@@ -521,11 +521,18 @@ pub(super) fn static_blas_compact_on() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("PROSECCO_STATIC_BLAS_COMPACT"))
 }
 
+/// Kill switch for Wave D3.2 idle 0 MiB release & 8 MiB pressure floor on per-recorder RT `Bench` scratch buffers (`LARP_RT_BENCH_SHRINK=0` disables).
+pub(super) fn bench_shrink_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_RT_BENCH_SHRINK"))
+}
+
 static RT_POOL_REFITS: AtomicU64 = AtomicU64::new(0);
 static RT_POOL_FULL_REBUILDS: AtomicU64 = AtomicU64::new(0);
 static RT_POOL_STATIC_COMPACTED: AtomicU64 = AtomicU64::new(0);
 static RT_POOL_STATIC_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
 static RT_POOL_BENCH_SHRUNK_BYTES: AtomicU64 = AtomicU64::new(0);
+static RT_POOL_BENCH_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RtPoolStats {
@@ -534,6 +541,7 @@ pub(crate) struct RtPoolStats {
     pub(crate) static_compacted: u64,
     pub(crate) static_saved_bytes: u64,
     pub(crate) bench_shrunk_bytes: u64,
+    pub(crate) bench_live_bytes: u64,
 }
 
 pub(crate) fn rt_pool_stats() -> RtPoolStats {
@@ -543,6 +551,19 @@ pub(crate) fn rt_pool_stats() -> RtPoolStats {
         static_compacted: RT_POOL_STATIC_COMPACTED.load(Relaxed),
         static_saved_bytes: RT_POOL_STATIC_SAVED_BYTES.load(Relaxed),
         bench_shrunk_bytes: RT_POOL_BENCH_SHRUNK_BYTES.load(Relaxed),
+        bench_live_bytes: RT_POOL_BENCH_LIVE_BYTES.load(Relaxed),
+    }
+}
+
+pub(super) fn note_bench_alloc(bytes: u64) {
+    if bytes != 0 {
+        RT_POOL_BENCH_LIVE_BYTES.fetch_add(bytes, Relaxed);
+    }
+}
+
+pub(super) fn note_bench_free(bytes: u64) {
+    if bytes != 0 {
+        let _ = RT_POOL_BENCH_LIVE_BYTES.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(bytes)));
     }
 }
 

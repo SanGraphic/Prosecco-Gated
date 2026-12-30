@@ -698,6 +698,11 @@ impl Submission {
                                 continue;
                             }
                             self.keeps_apart(which, &mut g, &mut open);
+                            if let Some(alog) = open.alias_log.take()
+                                && let Some(alias) = self.alias.get()
+                            {
+                                alias.observe_submitted_list(which, g.end, &alog);
+                            }
                             if self.signals.optimize {
                                 touched.extend(open.touch.take());
                             }
@@ -797,6 +802,11 @@ impl Submission {
                 continue;
             }
             self.keeps_apart(which, g, &mut open);
+            if let Some(alog) = open.alias_log.take()
+                && let Some(alias) = self.alias.get()
+            {
+                alias.observe_submitted_list(which, g.end, &alog);
+            }
             labels::went("late", which, open.name, 0);
             g.group.push(Some(list.take(open.list)));
             g.batch.ran.push((open.number, open.marks));
@@ -862,7 +872,12 @@ impl Submission {
 
     /// The end of a frame begins: Ray Reconstruction runs on a queue of its own, behind all the engine's queue was given so far, and what comes behind it
     /// up to the present on the window's. If that is not to be, the engine's queue waits for it and goes on.
-    fn alone(&self, g: &mut Going, open: Open) {
+    fn alone(&self, g: &mut Going, mut open: Open) {
+        if let Some(alog) = open.alias_log.take()
+            && let Some(alias) = self.alias.get()
+        {
+            alias.observe_submitted_list(ALONE, true, &alog);
+        }
         if g.end {
             // (Two pictures in one frame.)
             self.rejoin(g);
@@ -966,6 +981,11 @@ impl Submission {
         g.signalled += 1;
         let n = g.signalled;
         for (mut open, list) in g.copies.drain(..) {
+            if let Some(alog) = open.alias_log.take()
+                && let Some(alias) = self.alias.get()
+            {
+                alias.observe_submitted_list(0, true, &alog);
+            }
             if self.signals.optimize && let Some(touched) = &mut touched {
                 touched.extend(open.touch.take());
             }
@@ -1649,7 +1669,7 @@ impl Lists for Submission {
                 (p.begun, p.since) = (true, Instant::now());
                 p.list.clone()
             };
-            let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+            let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, alias_log: None, holds: Vec::new() };
             super::trail::begins(&open, compute);
             return Ok(open);
         }
@@ -1665,7 +1685,7 @@ impl Lists for Submission {
             pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now(), ending: None, holds: Vec::new() });
             pairs.len() - 1
         };
-        let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+        let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, alias_log: None, holds: Vec::new() };
         super::trail::begins(&open, compute);
         Ok(open)
     }

@@ -801,9 +801,12 @@ pub(crate) struct Tracker {
     scratch_before: Vec<D3D12_TEXTURE_BARRIER>,
     scratch_after: Vec<D3D12_TEXTURE_BARRIER>,
     scratch_starts: Vec<usize>,
-    /// Wave D2.9 (`P5`): pass-lifetime observer & per-list alias slab active-owner tracker.
+    /// Wave D2.9 (`P5`) & D3.2 (`P1`): per-list alias slab active-owner tracker & non-clear write set.
     alias: Option<Arc<AliasManager>>,
     alias_owners: AliasOwnership,
+    /// Texture IDs that entered `Target`/`Depth`/`Written` in this list WITHOUT a whole-surface clear
+    /// (prevents a later `clear()` in the same list from falsely setting `ALIAS_EVT_FIRST_WHOLE_CLEAR`).
+    alias_non_clear_writes: Vec<u32>,
     pending_zero_init: Vec<Arc<Tex>>,
     pub(crate) counts: Counts,
 }
@@ -990,12 +993,16 @@ impl Tracker {
 
     /// Promotes a pending full-subresource `Home -> Target|Depth` barrier to `UNDEFINED + DISCARD`
     /// right before an unconditional full-subresource RTV/DSV clear.
-    pub(crate) fn discard(&mut self, tex: &Arc<Tex>, range: Range) {
+    /// Returns `true` iff `range` covers the entire texture (used by `AliasManager V2` whole-clear-first proof).
+    pub(crate) fn discard(&mut self, tex: &Arc<Tex>, range: Range) -> bool {
+        let whole = range == Range::whole(tex)
+            || (tex.depth()
+                && range.mips == [0, tex.title.mips.max(1)]
+                && range.slices == [0, tex.title.slices()]);
         if !narrow() {
-            return;
+            return whole;
         }
         let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
-        let whole = range == Range::whole(tex);
         for c in &mut self.pending.changes[self.pending.batch..] {
             if c.resource != resource || c.hands_over() || c.from != Layout::Home || !matches!(c.to, Layout::Target | Layout::Depth) {
                 continue;
@@ -1008,6 +1015,7 @@ impl Tracker {
                 c.discard = true;
             }
         }
+        whole
     }
 
     fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
@@ -1237,6 +1245,7 @@ impl Tracker {
     fn begin_list(&mut self, waited: bool, lazy: bool) {
         self.emitted = false;
         self.settled = false;
+        self.alias_non_clear_writes.clear();
         if !self.carried {
             self.alias_owners.clear();
         }
@@ -1244,6 +1253,9 @@ impl Tracker {
             for state in self.states.values_mut() {
                 for i in 0..state.now.len() {
                     state.marks(state.now[i]);
+                }
+                if state.drawn && !self.alias_non_clear_writes.contains(&state.tex.id) {
+                    self.alias_non_clear_writes.push(state.tex.id);
                 }
             }
             return;
@@ -1291,6 +1303,26 @@ impl Tracker {
         // The draw or dispatch that woke these UAVs may itself be skipped.
         if self.pending.optimize && self.defer_uavs {
             self.pending.restores_since(start);
+        }
+    }
+
+    /// Returns true if `tex_id` was already transitioned into a write layout without a whole-surface clear
+    /// earlier in the current command list (Case B intra-list draw-before-clear guard).
+    #[inline]
+    pub(crate) fn was_written_without_clear(&self, tex_id: u32) -> bool {
+        self.alias_non_clear_writes.contains(&tex_id)
+    }
+
+    /// What the list being recorded wrote or tested against so far, without clearing `drawn`/`tested` flags
+    /// (used by `AliasManager V2` at `Recorder::close()` so `overlap::Touch` keeps exact parity).
+    pub(crate) fn alias_touched(&self, mut f: impl FnMut(u32, bool)) {
+        for (id, state) in &self.states {
+            if state.drawn {
+                f(*id, true);
+            }
+            if state.tested {
+                f(*id, false);
+            }
         }
     }
 
@@ -1345,6 +1377,7 @@ impl Tracker {
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
         self.carried = false;
         self.alias_owners.clear();
+        self.alias_non_clear_writes.clear();
         self.pending_zero_init.clear();
         self.sleeping.clear();
         let written = self.written();
@@ -1372,6 +1405,7 @@ impl Tracker {
         self.pending.clear();
         self.waits.clear();
         self.alias_owners.clear();
+        self.alias_non_clear_writes.clear();
         self.pending_zero_init.clear();
     }
 
@@ -1507,19 +1541,6 @@ impl Tracker {
                     } else {
                         let _ = tex.init_to_common_sync();
                     }
-                    if let Some(alias) = &self.alias {
-                        alias.observe_access(
-                            tex.id,
-                            tex.object(),
-                            tex.bytes,
-                            tex.title.width,
-                            tex.title.height,
-                            0,
-                            false,
-                            tex.is_aliased(),
-                            tex.is_srv_exposed(),
-                        );
-                    }
                 }
             }
         }
@@ -1539,6 +1560,7 @@ impl Tracker {
         self.scratch_starts.extend_from_slice(&self.pending.before);
         self.scratch_starts.push(self.pending.batch);
         let compute = self.compute;
+        let alias_v2_mode = self.alias.as_ref().is_some_and(|a| a.is_v2_mode());
         let alias_full = self.alias.as_ref().is_some_and(|a| a.is_full());
         for n in 0..self.scratch_starts.len() {
             let from = self.scratch_starts[n];
@@ -1550,6 +1572,13 @@ impl Tracker {
             let mut need_alias_flush = false;
             for c in of {
                 let mut force_undefined = false;
+                if alias_v2_mode
+                    && matches!(c.to, Layout::Target | Layout::Depth | Layout::Written)
+                    && !(c.from == Layout::Home && matches!(c.to, Layout::Target | Layout::Depth) && c.discard)
+                    && !self.alias_non_clear_writes.contains(&c.id)
+                {
+                    self.alias_non_clear_writes.push(c.id);
+                }
                 if (alias_full || c.alias_slot.is_some())
                     && let Some(state) = self.states.get(&c.id)
                 {
@@ -1581,30 +1610,21 @@ impl Tracker {
                             && c.from == Layout::Home
                             && matches!(c.to, Layout::Target | Layout::Depth)
                         {
-                            let list_switched = self.alias_owners.activate(slot, c.id);
-                            let global_switched = self.alias.as_ref().is_some_and(|a| a.activate_alias_owner(slot, c.id));
-                            if list_switched || global_switched {
+                            if c.discard && covers_whole {
+                                // Wave D3.2 (`P1`): deterministic parallel-recording-safe Enhanced Barriers aliasing handoff!
+                                // Every aliased target enters via whole-surface clear: unconditionally emit GLOBAL sync +
+                                // UNDEFINED + DISCARD so parallel worker recording order can NEVER miss an alias owner switch.
                                 need_alias_flush = true;
                                 force_undefined = true;
-                            } else if c.discard {
-                                force_undefined = true;
+                                super::alias_heap::note_alias_barrier();
+                            } else {
+                                let list_switched = self.alias_owners.activate(slot, c.id);
+                                let global_switched = self.alias.as_ref().is_some_and(|a| a.activate_alias_owner(slot, c.id));
+                                if list_switched || global_switched {
+                                    need_alias_flush = true;
+                                    force_undefined = true;
+                                }
                             }
-                        }
-                        if alias_full
-                            && let Some(alias) = &self.alias
-                            && c.to != Layout::Home
-                        {
-                            alias.observe_access(
-                                tex.id,
-                                tex.object(),
-                                tex.bytes,
-                                tex.title.width,
-                                tex.title.height,
-                                0,
-                                is_clear_enter,
-                                tex.is_aliased(),
-                                tex.is_srv_exposed(),
-                            );
                         }
                     }
                 }

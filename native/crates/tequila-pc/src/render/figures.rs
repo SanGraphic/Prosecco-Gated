@@ -64,10 +64,11 @@ pub(crate) struct Kept {
     pub(crate) rtds_pool_slack: u64,
     pub(crate) alias_physical: u64,
     pub(crate) alias_saved: u64,
-    /// Ray-tracing refits vs full rebuilds & static compaction savings (`P6`).
+    /// Ray-tracing refits vs full rebuilds, static compaction savings, and live per-recorder `Bench` scratch bytes (`P6` / D3.2).
     pub(crate) rt_refits: u64,
     pub(crate) rt_rebuilds: u64,
     pub(crate) rt_static_saved: u64,
+    pub(crate) rt_bench: u64,
 }
 
 pub(crate) fn kept() -> Kept {
@@ -93,6 +94,7 @@ pub(crate) fn kept() -> Kept {
         rt_refits: rt.refits,
         rt_rebuilds: rt.full_rebuilds,
         rt_static_saved: rt.static_saved_bytes,
+        rt_bench: rt.bench_live_bytes,
     }
 }
 

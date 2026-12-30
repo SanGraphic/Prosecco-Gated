@@ -112,6 +112,8 @@ pub(crate) struct Open {
     pub(crate) traces: bool,
     /// What it reads and writes, while somebody asks ([`super::overlap`]).
     pub(crate) touch: Option<Box<Touch>>,
+    /// Compact submission-ordered RT/DS touch summary for Wave D3.2 `AliasManager V2` (`None` outside bounded obs window when idle).
+    pub(crate) alias_log: Option<Box<super::alias_heap::AliasListLog>>,
     /// What the card needs until it is through with the list, and nobody after that.
     pub(crate) holds: Vec<Retained>,
 }
@@ -1470,6 +1472,7 @@ impl Recorder {
                         self.known.1 = known;
                     }
                 }
+                open.alias_log = r.textures.alias().open_list_log();
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
                 unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
                 work::begins(&open);
@@ -1498,6 +1501,10 @@ impl Recorder {
         self.ring.begin(new_frame);
         if new_frame {
             (self.frame, self.piece.1) = (frame, PIECE);
+            if frame.is_multiple_of(60) {
+                // SAFETY: no command list has started recording yet; `maybe_shrink_bench()` checks `self.apart.is_empty()` and `b.used == 0`.
+                unsafe { self.shrink_idle_bench() };
+            }
         }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went || new_frame {
             self.spare_keys.extend(self.copies.drain().map(|(key, _)| key));
@@ -1551,6 +1558,18 @@ impl Recorder {
         self.end_queries(&open.list);
         // (One that goes on from another has at least to take its textures home, or to do what it did for the next.)
         let worked = self.worked || self.tracker.carried() && (!split || self.tracker.emitted());
+        if let Some(alog) = open.alias_log.as_deref_mut() {
+            self.tracker.alias_touched(|texture, written| {
+                alog.note(
+                    texture,
+                    if written {
+                        super::alias_heap::ALIAS_EVT_WROTE
+                    } else {
+                        super::alias_heap::ALIAS_EVT_READ
+                    },
+                );
+            });
+        }
         if let Some(touch) = &mut open.touch {
             self.tracker.touched(|texture, written| if written { touch.writes.push(texture) } else { touch.reads(texture, By::Test) });
         }
@@ -1705,6 +1724,11 @@ impl Recorder {
             reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
             touch.writes.extend(writes.iter().map(|t| t.id));
         }
+        if let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut()) {
+            let ext = super::alias_heap::ALIAS_EVT_EXTERNAL_PASS;
+            reads.iter().for_each(|t| alog.note(t.id, ext | super::alias_heap::ALIAS_EVT_READ));
+            writes.iter().for_each(|t| alog.note(t.id, ext | super::alias_heap::ALIAS_EVT_WROTE));
+        }
         let list = self.list();
         self.tracker.emit(&list);
         let ran = {
@@ -1755,6 +1779,10 @@ impl Recorder {
         if let Some(touch) = self.touch() {
             reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
         }
+        if let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut()) {
+            let ext = super::alias_heap::ALIAS_EVT_EXTERNAL_PASS | super::alias_heap::ALIAS_EVT_READ;
+            reads.iter().for_each(|t| alog.note(t.id, ext));
+        }
         let list = self.list();
         self.tracker.emit_for_copy(&list);
         let ran = {
@@ -1795,6 +1823,10 @@ impl Recorder {
             reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
             touch.writes.extend(writes.iter().map(|t| t.id));
         }
+        if let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut()) {
+            let ext = super::alias_heap::ALIAS_EVT_EXTERNAL_PASS | super::alias_heap::ALIAS_EVT_READ | super::alias_heap::ALIAS_EVT_WROTE;
+            textures.iter().for_each(|t| alog.note(t.id, ext));
+        }
         self.release_for_write(None);
         let list = self.list();
         self.tracker.emit(&list);
@@ -1833,6 +1865,12 @@ impl Recorder {
         touch.writes.extend(writes);
         touch.copied = copied;
         open.touch = Some(touch);
+        if let Some(mut alog) = r.textures.alias().open_list_log() {
+            let ext = super::alias_heap::ALIAS_EVT_EXTERNAL_PASS;
+            reads.iter().for_each(|&t| alog.note(t, ext | super::alias_heap::ALIAS_EVT_READ));
+            writes.iter().for_each(|&t| alog.note(t, ext | super::alias_heap::ALIAS_EVT_WROTE));
+            open.alias_log = Some(alog);
+        }
         work::begins(&open);
         if let Some(clock) = clock::running() {
             clock.mark(&mut open, clock::ASIDE, || "lists of our own".into());
@@ -1870,6 +1908,28 @@ impl Recorder {
     #[inline]
     fn has_touch(&self) -> bool {
         self.open.as_ref().is_some_and(|o| o.touch.is_some())
+    }
+
+    #[inline]
+    fn has_alias_log(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.alias_log.is_some())
+    }
+
+    #[inline]
+    fn note_alias_slot(&mut self, slot: u32, unordered: bool) {
+        let texture = self.r.views.texture_in(slot);
+        if texture != 0
+            && let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut())
+        {
+            alog.note(
+                texture,
+                if unordered {
+                    super::alias_heap::ALIAS_EVT_WROTE
+                } else {
+                    super::alias_heap::ALIAS_EVT_READ
+                },
+            );
+        }
     }
 
     #[inline]
@@ -3054,9 +3114,6 @@ impl Recorder {
                 return Ok(());
             }
         } else {
-            if r.textures.alias().is_full() {
-                r.textures.alias().advance_pass();
-            }
             self.targets_of = None;
             self.targets.room();
             self.bound.clear();
@@ -3863,10 +3920,60 @@ impl Recorder {
         at
     }
 
+    /// Records all engine texture reads inside a bound descriptor table for Wave D3.2 `AliasManager V2`,
+    /// deduplicating per `(stamp, whose)` so each table is scanned at most once per command list.
+    unsafe fn alias_looks_up(&mut self, n: usize, i: usize, whose: usize) {
+        let (stamp, run, count) = {
+            let table = &self.tables[n][i];
+            (table.stamp, table.run, table.cells.len() as u32)
+        };
+        {
+            let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut()) else { return };
+            if !alog.stamps.insert((stamp, whose)) {
+                return;
+            }
+        }
+        let r = self.shared();
+        if run != NONE {
+            // SAFETY: the caller's; a layout of the engine's.
+            let said = u32::from(unsafe { get::<u16>(self.tables[n][i].layout + 8) });
+            let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut()) else { return };
+            if said == 0 {
+                alog.unbounded_bindless = true;
+            }
+            for entry in (0..said).take_while(|entry| run + entry < TITLE) {
+                let tex = r.views.texture_in(r.views.of(run + entry));
+                if tex != 0 {
+                    alog.note(tex, super::alias_heap::ALIAS_EVT_READ);
+                }
+            }
+            return;
+        }
+        for e in 0..count {
+            // SAFETY: run == NONE above, so this is a transient table.
+            let c = unsafe { if self.v2 { self.transient_cell(n, i, e) } else { self.cell(n, i, e) } };
+            let slot = if c.slot != NONE || c.record == 0 || c.len != 0 || c.va != 0 {
+                c.slot
+            } else {
+                // SAFETY: the caller's transient cell.
+                unsafe { self.slot_of(n, i, e) }
+            };
+            if slot == NONE {
+                continue;
+            }
+            let tex = r.views.texture_in(slot);
+            if tex != 0
+                && let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut())
+            {
+                alog.note(tex, super::alias_heap::ALIAS_EVT_READ);
+            }
+        }
+    }
+
     /// Where the words of table `i` lie in the tables' buffer, for a program that wants them so.
     unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, halves: &[(u8, u32)]) -> u64 {
         let run = self.tables[n][i].run;
-        if self.r.fast_lookup && run != NONE && plan.slot_entries.is_empty() && halves.is_empty() && !self.has_touch() {
+        if self.r.fast_lookup && run != NONE && plan.slot_entries.is_empty() && halves.is_empty() && !self.has_touch() && !self.has_alias_log() {
             return Views::table(run, packed);
         }
         let r = self.shared();
@@ -3906,6 +4013,10 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.looks_up(n, i, std::ptr::from_ref(plan) as usize, program, [numbers, halves], &copies) };
             self.word_copies = copies;
+        }
+        if self.has_alias_log() {
+            // SAFETY: the caller's.
+            unsafe { self.alias_looks_up(n, i, std::ptr::from_ref(plan) as usize) };
         }
         let reusable = self.word_copies.is_empty();
         let special = if run != NONE {
@@ -4096,7 +4207,7 @@ impl Recorder {
                     && let (1, [(0, v)]) = (run.count, &run.views[..])
                     && stage.halves.binary_search(&(v.slot, v.entry)).is_err()
                     && let Some(i) = slots.table_at(v.slot)
-                    && let Some((handle, shift)) = self.single_view(n, i, v.entry, v.shift_index < 16)
+                    && let Some((handle, shift)) = self.single_view(n, i, v.entry, v.shift_index < 16, unordered)
                 {
                     if v.shift_index < 16 {
                         shifts |= shift << (2 * v.shift_index);
@@ -4192,10 +4303,16 @@ impl Recorder {
     /// An unwatched singleton still needs the upload wait and raw shift.
     /// Resolve it once without repeating the slot and format checks in run_of.
     #[inline]
-    unsafe fn single_view(&mut self, n: usize, i: usize, entry: u32, shift: bool) -> Option<(u64, u32)> {
+    unsafe fn single_view(&mut self, n: usize, i: usize, entry: u32, shift: bool, unordered: bool) -> Option<(u64, u32)> {
         let t = &self.tables[n][i];
         if t.run != NONE {
-            return Some(self.r.views.ready_view(t.place(entry)?, shift));
+            let place = t.place(entry)?;
+            let out = self.r.views.ready_view(place, shift);
+            if self.has_alias_log() {
+                let slot = self.r.views.of(place);
+                self.note_alias_slot(slot, unordered);
+            }
+            return Some(out);
         }
         if !self.v2 {
             return None;
@@ -4207,6 +4324,9 @@ impl Recorder {
             if c.slot == NONE { self.make_slot(n, i, entry, c) } else { c.slot }
         };
         self.bring(slot);
+        if self.has_alias_log() {
+            self.note_alias_slot(slot, unordered);
+        }
         let views = &self.r.views;
         Some((views.card(slot).ptr, if shift { views.shift(slot) } else { 0 }))
     }
@@ -4248,6 +4368,9 @@ impl Recorder {
                     Some(i) => {
                         let mut slot = self.slot_of(n, i, v.entry);
                         self.bring(slot);
+                        if self.has_alias_log() {
+                            self.note_alias_slot(slot, unordered);
+                        }
                         if program.is_some() {
                             let record = self.slot_record(n, i, v.entry);
                             slot = self.sees(slot, record, unordered, 0, given);
@@ -4287,6 +4410,9 @@ impl Recorder {
                     if record != 0 && r.views.twin(twin, record) {
                         slot = twin;
                     }
+                }
+                if self.has_alias_log() {
+                    self.note_alias_slot(slot, unordered);
                 }
                 if program.is_some() {
                     let record = self.slot_record(n, i, v.entry);

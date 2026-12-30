@@ -464,10 +464,17 @@ impl Recorder {
             for &view in &targets[..target_len] {
                 match self.targets.get(&r.textures, view, false) {
                     Ok((tex, t)) => {
+                        let mut whole_cleared = false;
                         for &(range, layout) in &t.bound {
                             if layout == Layout::Target {
-                                self.tracker.discard(&tex, range);
+                                whole_cleared |= self.tracker.discard(&tex, range);
                             }
+                        }
+                        if whole_cleared
+                            && !self.tracker.was_written_without_clear(tex.id)
+                            && let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut())
+                        {
+                            alog.note_whole_clear(tex.id);
                         }
                         rtv_clears[rtv_len] = (view, t.at);
                         rtv_len += 1;
@@ -487,6 +494,7 @@ impl Recorder {
                             r.counts.kept.fetch_add(1, Relaxed);
                         }
                         if what.0 != 0 {
+                            let mut whole_cleared = false;
                             for &(range, layout) in &t.bound {
                                 if layout != Layout::Depth {
                                     continue;
@@ -495,8 +503,15 @@ impl Recorder {
                                 let covers_stencil = range.planes[0] + range.planes[1] > 1;
                                 let fully_cleared = (!covers_depth || depth) && (!covers_stencil || stencil);
                                 if fully_cleared {
-                                    self.tracker.discard(&tex, range);
+                                    whole_cleared |= self.tracker.discard(&tex, range);
                                 }
+                            }
+                            if whole_cleared
+                                && (tex.planes <= 1 || (depth && stencil))
+                                && !self.tracker.was_written_without_clear(tex.id)
+                                && let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut())
+                            {
+                                alog.note_whole_clear(tex.id);
                             }
                             Some((t.at, what))
                         } else {
@@ -693,6 +708,9 @@ impl Recorder {
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         if let Some(touch) = self.touch() {
             written.iter().for_each(|t| touch.reads(t.id, By::Copy));
+        }
+        if let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut()) {
+            written.iter().for_each(|t| alog.note(t.id, super::super::alias_heap::ALIAS_EVT_READ));
         }
         self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
@@ -1219,6 +1237,9 @@ impl Recorder {
                 if let Some(touch) = self.touch() {
                     touch.reads(t.id, By::Copy);
                 }
+                if let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut()) {
+                    alog.note(t.id, super::super::alias_heap::ALIAS_EVT_READ);
+                }
             }
         }
         let list = self.list();
@@ -1231,6 +1252,9 @@ impl Recorder {
             self.tracker.wrote(t);
             if let Some(touch) = self.touch() {
                 touch.writes.push(t.id);
+            }
+            if let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut()) {
+                alog.note(t.id, super::super::alias_heap::ALIAS_EVT_WROTE);
             }
         }
     }

@@ -7,6 +7,7 @@
 //!
 //! The file is the player's: a key is only ever replaced in its line, when the player changes it here. An environment variable that says the same
 //! wins over it.
+mod capture;
 mod controller;
 mod file;
 mod held;
@@ -874,12 +875,39 @@ static BASE: OnceLock<usize> = OnceLock::new();
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
 extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
+    let want_capture = capture::enabled();
+    let mut raw_before = [0u8; BLOCK_SIZE];
+    if want_capture {
+        // SAFETY: `block` is a live `BLOCK_SIZE` (0x6F8) RAGE settings block handed to `apply`.
+        unsafe { std::ptr::copy_nonoverlapping(block, raw_before.as_mut_ptr(), BLOCK_SIZE) };
+    }
+    let mut capture_payload: Option<(PathBuf, Vec<capture::CatalogRow>)> = None;
     let told = state().as_mut().map(|s| {
         let given = s.opts.iter().any(|o| o.def.at_launch() && o.value().is_some());
         // SAFETY: the engine's settings, which it is about to copy.
         let said = unsafe { applying(s, Block(block)) };
+        if want_capture {
+            let rows = s
+                .opts
+                .iter()
+                .map(|o| {
+                    let own = o.own.map(|v| capture::format_raw_value(o.def, v));
+                    let run = o.value().map(|v| o.text(v));
+                    capture::row(o.def, own, run, o.env.is_some(), when_of(o.def))
+                })
+                .collect();
+            capture_payload = Some((s.path.clone(), rows));
+        }
         (said, s.output.filter(|_| !given))
     });
+    if let Some((settings_path, rows)) = capture_payload {
+        let mut raw_after = [0u8; BLOCK_SIZE];
+        // SAFETY: `block` is still the live `BLOCK_SIZE` RAGE settings block on this thread.
+        unsafe { std::ptr::copy_nonoverlapping(block, raw_after.as_mut_ptr(), BLOCK_SIZE) };
+        let current_at = engine::places().ok().and_then(|p| p.settings.as_ref()).map_or(0, |m| m.current_at);
+        let base = BASE.get().copied().unwrap_or(0);
+        capture::on_apply(manager, current_at, flag, &raw_before, &raw_after, &settings_path, base, rows);
+    }
     if let Some((Some(said), output)) = told {
         tracing::info!("settings: the engine's first ones: {said}");
         // (A size it kept itself is not known before.)

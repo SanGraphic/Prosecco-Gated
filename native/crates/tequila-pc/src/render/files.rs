@@ -17,7 +17,9 @@
 //! title says that it wrote one, what lies there becomes a new texture, which takes the place of the one before ([`Plain`]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(test)]
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -68,18 +70,23 @@ const KEPT_CAP_LARGE: u64 = 1536 << 20;
 /// `headroom_target` (frees up to `224 MiB` proactively without camera-turn mip thrash; collapses to `0 MiB`
 /// above `physical - 192 MiB`).
 const KEPT_SOFT_FLOOR_PRE_CLIFF: u64 = 32 << 20;
-/// Wave D3.2: GPU-only smart mip-0 pressure shedder constants (`LARP_FILES_MIP0_SHED=0` disables; `=1` forces ON).
-/// Auto-enabled on `<= 6.5 GiB` GPUs (`5,550 MiB` activate / `5,300 MiB` release on 5,920 MiB RTX 4050).
+/// Wave D3.2 / D3.1: GPU-only smart mip-0 pressure shedder constants (`LARP_FILES_MIP0_SHED=0` disables; `=1` forces ON).
+/// Auto-enabled strictly at the real PCIe cliff on `<= 6.5 GiB` GPUs (`5,856 MiB` activate / `5,680 MiB` release
+/// on 5,920 MiB RTX 4050), rate-limited to `15` frames (`0.5 s`) per pass so `worker.turn() -> trim()` can never
+/// self-trigger a feedback loop, and protecting bound handles below physical VRAM + recently promoted handles (`600 f`).
 const MIP0_SHED_MAX_VRAM: u64 = 6_656 << 20;
-const MIP0_SHED_ACTIVATE_MAX: u64 = 5_550 << 20;
-const MIP0_SHED_HEADROOM_ACTIVATE: u64 = 370 << 20;
-const MIP0_SHED_RELEASE_HYSTERESIS: u64 = 250 << 20;
-const MIP0_SHED_MIN_AGE_FRAMES: u64 = 60;
+const MIP0_SHED_ACTIVATE_MAX: u64 = 5_860 << 20;
+const MIP0_SHED_HEADROOM_ACTIVATE: u64 = 64 << 20;
+const MIP0_SHED_RELEASE_HYSTERESIS: u64 = 176 << 20;
+const MIP0_SHED_INTERVAL_FRAMES: u64 = 15;
+const MIP0_SHED_MIN_AGE_FRAMES: u64 = 300;
+const MIP0_SHED_PROMOTE_COOLDOWN_FRAMES: u64 = 600;
+const MIP0_SHED_COOLDOWN_FRAMES: u64 = 300;
 const MIP0_SHED_MIN_DIM: u32 = 1024;
 const MIP0_SHED_MIN_MIPS: u32 = 3;
 const MIP0_SHED_MIN_MIP0_BYTES: u64 = 512 << 10;
-const MIP0_SHED_MAX_PER_TURN: usize = 8;
-const MIP0_SHED_MAX_BYTES_PER_TURN: u64 = 32 << 20;
+const MIP0_SHED_MAX_PER_TURN: usize = 4;
+const MIP0_SHED_MAX_BYTES_PER_TURN: u64 = 16 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mip0ShedMode {
@@ -580,6 +587,10 @@ struct Record {
     look_at: usize,
     /// Last frame this handle was created, upgraded, published, or bound to a view slot (LRU for D3.2 mip-0 shedding).
     last_touch: u64,
+    /// Last frame RAGE explicitly promoted this handle to `mip-0` (`0` = never promoted via `set_levels`).
+    last_promoted: u64,
+    /// Last frame Wave D3.2 shed `mip-0` from this handle (`0` = never shed).
+    last_shed: u64,
     /// The finest level for the processor: its slices so far, and all of them.
     plain: BTreeMap<u32, Vec<u8>>,
     image: Option<CpuImage>,
@@ -609,6 +620,8 @@ impl Record {
             slots: Map::default(),
             look_at: 64,
             last_touch: 0,
+            last_promoted: 0,
+            last_shed: 0,
             plain: BTreeMap::new(),
             image: None,
             loaded: None,
@@ -901,8 +914,10 @@ pub(crate) struct Files {
     frame: AtomicU64,
     /// [`Books::first_left`].
     first_left: Arc<AtomicU64>,
-    /// Wave D3.2 hysteresis latch for GPU-only mip-0 pressure shedding (`5,550 -> 5,300 MiB`).
+    /// Wave D3.2 / D3.1 hysteresis latch for GPU-only mip-0 pressure shedding (`5,856 -> 5,680 MiB`).
     mip0_shed_active: AtomicBool,
+    /// Last frame a mip-0 pressure shedding pass executed (rate-limits `trim()` to once per `MIP0_SHED_INTERVAL_FRAMES`).
+    mip0_shed_last_frame: AtomicU64,
     counts: Counts,
     odd: Mutex<BTreeMap<&'static str, u64>>,
 }
@@ -1109,6 +1124,7 @@ impl Files {
             frame: AtomicU64::new(0),
             first_left,
             mip0_shed_active: AtomicBool::new(false),
+            mip0_shed_last_frame: AtomicU64::new(0),
             counts: Counts::default(),
             odd: Mutex::default(),
         }))
@@ -1725,75 +1741,108 @@ impl Files {
         }
     }
 
-    /// Wave D3.2: GPU-only smart mip-0 pressure shedder (`0` disk I/O, `0` CPU decode, strictly upholding all
+    /// Wave D3.2 / D3.1: GPU-only smart mip-0 pressure shedder (`0` disk I/O, `0` CPU decode, strictly upholding all
     /// 5 Anti-Black-Texture Invariants: zero permanent failure latch, never below `mip-1..N`, SRV swaps only
     /// after GPU copy fence completes, immediate `FRAMES = 6` old `mip-0` retirement, exact `first = 1` view words).
-    fn shed_mip0_under_pressure(&self, now: u64, max_count: usize, max_bytes: u64) -> (usize, u64) {
-        let mut books = self.books();
-        let Books { all, store, .. } = &mut *books;
-        let mut candidates: Vec<(bool, u64, u64, u64)> = Vec::new();
-        for (idx, (generation, slot)) in all.iter().enumerate() {
-            let Some(r) = slot.as_deref() else { continue };
-            if r.own.is_some()
-                || r.loaded.is_some()
-                || r.cpu_read
-                || !r.changes.is_empty()
-                || r.flying > 0
-                || !r.shown_whole
-                || now.saturating_sub(r.last_touch) < MIP0_SHED_MIN_AGE_FRAMES
-            {
-                continue;
-            }
-            let Some(old) = r.shown.as_ref() else { continue };
-            if old.base != 0 || old.held != 0 {
-                continue;
-            }
-            let Some(l) = r.layout.as_ref() else { continue };
-            if tiles::volume(l)
-                || l.desc.mips < MIP0_SHED_MIN_MIPS
-                || l.desc.width.max(l.desc.height) < MIP0_SHED_MIN_DIM
-            {
-                continue;
-            }
-            let mip0_bytes = Rows::of(l, 0, 1).bytes().saturating_mul(u64::from(tiles::slices(l)));
-            if mip0_bytes < MIP0_SHED_MIN_MIP0_BYTES {
-                continue;
-            }
-            let handle = handles::handle_of(idx as u32, *generation);
-            // Prioritize unbound (`slots.is_empty()`) handles first, then oldest LRU, then largest mip-0 bytes.
-            candidates.push((!r.slots.is_empty(), r.last_touch, mip0_bytes, handle));
+    ///
+    /// Performs `Tex::new()` (`CreatePlacedResource`) strictly OUTSIDE `self.books()` so recording threads calling
+    /// `Files::view()` never stall behind heap allocation, and protects bound handles when `allow_bound == false`
+    /// (pre-cliff `5,856..5,920 MiB`) plus handles promoted to `mip-0` within `600 f` or shed within `300 f`.
+    fn shed_mip0_under_pressure(&self, now: u64, max_count: usize, max_bytes: u64, allow_bound: bool) -> (usize, u64) {
+        struct Plan {
+            handle: u64,
+            key: Key,
+            layout: Arc<Layout>,
+            old: Arc<Tex>,
+            name_1: Option<Name>,
+            found: Option<Arc<Tex>>,
+            mip0_bytes: u64,
         }
-        if candidates.is_empty() {
+        // Phase 1: Select top `<= max_count` candidates under `self.books()` without allocating D3D12 resources.
+        let plans: Vec<Plan> = {
+            let mut books = self.books();
+            let Books { all, store, .. } = &mut *books;
+            let mut candidates: Vec<(bool, u64, u64, u64)> = Vec::new();
+            for (idx, (generation, slot)) in all.iter().enumerate() {
+                let Some(r) = slot.as_deref() else { continue };
+                let bound = !r.slots.is_empty();
+                if (bound && !allow_bound)
+                    || r.own.is_some()
+                    || r.loaded.is_some()
+                    || r.cpu_read
+                    || !r.changes.is_empty()
+                    || r.flying > 0
+                    || !r.shown_whole
+                    || now.saturating_sub(r.last_touch) < MIP0_SHED_MIN_AGE_FRAMES
+                    || (r.last_promoted != 0 && now.saturating_sub(r.last_promoted) < MIP0_SHED_PROMOTE_COOLDOWN_FRAMES)
+                    || (r.last_shed != 0 && now.saturating_sub(r.last_shed) < MIP0_SHED_COOLDOWN_FRAMES)
+                {
+                    continue;
+                }
+                let Some(old) = r.shown.as_ref() else { continue };
+                if old.base != 0 || old.held != 0 {
+                    continue;
+                }
+                let Some(l) = r.layout.as_ref() else { continue };
+                if tiles::volume(l)
+                    || l.desc.mips < MIP0_SHED_MIN_MIPS
+                    || l.desc.width.max(l.desc.height) < MIP0_SHED_MIN_DIM
+                {
+                    continue;
+                }
+                let mip0_bytes = Rows::of(l, 0, 1).bytes().saturating_mul(u64::from(tiles::slices(l)));
+                if mip0_bytes < MIP0_SHED_MIN_MIP0_BYTES {
+                    continue;
+                }
+                let handle = handles::handle_of(idx as u32, *generation);
+                // Prioritize unbound (`slots.is_empty()`) handles first, then oldest LRU, then largest mip-0 bytes.
+                candidates.push((bound, r.last_touch, mip0_bytes, handle));
+            }
+            if candidates.is_empty() {
+                return (0, 0);
+            }
+            candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
+            let mut planned = Vec::with_capacity(max_count);
+            let mut planned_bytes = 0u64;
+            for (_, _, mip0_bytes, handle) in candidates {
+                if planned.len() >= max_count || (!planned.is_empty() && planned_bytes.saturating_add(mip0_bytes) > max_bytes) {
+                    break;
+                }
+                let Some(r) = record(all, handle) else { continue };
+                let (Some(old), Some(layout)) = (r.shown.clone(), r.layout.clone()) else { continue };
+                let name_1 = r.content.map(|c| Name { path: c.path, index: c.index, first: 1 });
+                let found = name_1.and_then(|n| store.find(n, &r.key));
+                planned.push(Plan { handle, key: r.key, layout, old, name_1, found, mip0_bytes });
+                planned_bytes = planned_bytes.saturating_add(mip0_bytes);
+            }
+            planned
+        };
+        if plans.is_empty() {
             return (0, 0);
         }
-        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
-        let (mut shed_count, mut shed_bytes) = (0usize, 0u64);
-        for (_, _, mip0_bytes, handle) in candidates {
-            if shed_count >= max_count || (shed_count > 0 && shed_bytes.saturating_add(mip0_bytes) > max_bytes) {
-                break;
-            }
-            let Some(r) = record(all, handle) else { continue };
-            let (Some(old), Some(l)) = (r.shown.clone(), r.layout.clone()) else { continue };
-            let name_1 = r.content.map(|c| Name { path: c.path, index: c.index, first: 1 });
-            let found = name_1.and_then(|n| store.find(n, &r.key));
-            let tex = found.clone().unwrap_or_else(|| Tex::new(&self.card, &r.key, &l, 1));
+
+        // Phase 2: Perform D3D12 `Tex::new()` (`CreatePlacedResource`) strictly OFF-LOCK.
+        let mut prepared: Vec<(Plan, Arc<Tex>, Option<(Arc<Tex>, Vec<(u32, u32)>)>)> = Vec::with_capacity(plans.len());
+        let mut orphan_found: Vec<(Name, Arc<Tex>)> = Vec::new();
+        for plan in plans {
+            let tex = plan.found.clone().unwrap_or_else(|| Tex::new(&self.card, &plan.key, &plan.layout, 1));
             // Invariant #2 & #5: skip if block alignment forced `base == 0` (would not save mip-0 VRAM).
             if tex.base != 1 || tex.held != 1 {
-                if let (Some(n), Some(t)) = (name_1, found) {
-                    store.leave(n, &t);
+                if let (Some(n), Some(t)) = (plan.name_1, plan.found) {
+                    orphan_found.push((n, t));
                 }
                 continue;
             }
-            let kept = if found.is_some() {
+            let kept = if plan.found.is_some() {
                 None
             } else {
-                let slices = tiles::slices(&l);
-                let expected = (l.desc.mips - 1) as usize * slices as usize;
+                let slices = tiles::slices(&plan.layout);
+                let expected = (plan.layout.desc.mips - 1) as usize * slices as usize;
                 let mut parts = Vec::with_capacity(expected);
                 let mut complete = true;
-                'levels: for level in 1..l.desc.mips {
+                'levels: for level in 1..plan.layout.desc.mips {
                     for slice in 0..slices {
-                        match Card::common(&old, &tex, level, slice) {
+                        match Card::common(&plan.old, &tex, level, slice) {
                             Some(p) => parts.push(p),
                             None => {
                                 complete = false;
@@ -1805,42 +1854,87 @@ impl Files {
                 if !complete || parts.is_empty() {
                     continue;
                 }
-                Some((old.clone(), parts))
+                Some((plan.old.clone(), parts))
             };
-            let new_name = if found.is_some() {
-                name_1
-            } else {
-                name_1.filter(|&n| store.enter(n, r.key, &tex))
-            };
-            // Drop old `mip-0` from `store` without keeping it idle in `store.kept` so freed VRAM returns immediately.
-            if let (Some(old_n), Some(old_latest)) = (r.name.take(), r.latest.take()) {
-                store.leave(old_n, &old_latest);
-                if store.named.get(&old_n).is_some_and(|s| s.users == 0) {
-                    store.forget(old_n);
-                }
+            prepared.push((plan, tex, kept));
+        }
+
+        // Phase 3: Re-verify state under `self.books()` and commit GPU copy jobs.
+        let (mut shed_count, mut shed_bytes) = (0usize, 0u64);
+        let mut jobs: Vec<Job> = Vec::with_capacity(prepared.len());
+        {
+            let mut books = self.books();
+            let Books { all, store, .. } = &mut *books;
+            for (n, t) in orphan_found {
+                store.leave(n, &t);
             }
-            r.flying += 1;
-            r.last_touch = now;
-            (r.latest, r.name, r.whole) = (Some(tex.clone()), new_name, true);
-            // Note: `r.target` stays untouched so engine incremental `brings()` never desyncs; `r.shown` stays
-            // `old` until GPU copy fence lands (`Worker::land` -> `Files::publish`) guaranteeing zero black frames!
-            self.card.send(Job {
-                alias: found.is_some(),
-                whole: true,
-                handle,
-                into: tex,
-                uploads: Vec::new(),
-                kept,
-                since: Instant::now(),
-            });
-            shed_count += 1;
-            shed_bytes = shed_bytes.saturating_add(mip0_bytes);
+            for (plan, tex, kept) in prepared {
+                let still_eligible = record(all, plan.handle).is_some_and(|r| {
+                    r.own.is_none()
+                        && r.loaded.is_none()
+                        && !r.cpu_read
+                        && r.changes.is_empty()
+                        && r.flying == 0
+                        && r.shown_whole
+                        && (allow_bound || r.slots.is_empty())
+                        && r.shown.as_ref().is_some_and(|s| Arc::ptr_eq(s, &plan.old))
+                });
+                if !still_eligible {
+                    if let (Some(n), Some(t)) = (plan.name_1, plan.found) {
+                        store.leave(n, &t);
+                    }
+                    continue;
+                }
+                let r = record(all, plan.handle).expect("verified above");
+                let new_name = if plan.found.is_some() {
+                    plan.name_1
+                } else {
+                    plan.name_1.filter(|&n| store.enter(n, r.key, &tex))
+                };
+                // Drop old `mip-0` from `store` without keeping it idle in `store.kept` so freed VRAM returns immediately.
+                if let (Some(old_n), Some(old_latest)) = (r.name.take(), r.latest.take()) {
+                    store.leave(old_n, &old_latest);
+                    if store.named.get(&old_n).is_some_and(|s| s.users == 0) {
+                        store.forget(old_n);
+                    }
+                }
+                r.flying += 1;
+                r.last_touch = now;
+                r.last_shed = now;
+                (r.latest, r.name, r.whole) = (Some(tex.clone()), new_name, true);
+                // Note: `r.target` stays untouched so engine incremental `brings()` never desyncs; `r.shown` stays
+                // `old` until GPU copy fence lands (`Worker::land` -> `Files::publish`) guaranteeing zero black frames!
+                jobs.push(Job {
+                    alias: plan.found.is_some(),
+                    whole: true,
+                    handle: plan.handle,
+                    into: tex,
+                    uploads: Vec::new(),
+                    kept,
+                    since: Instant::now(),
+                });
+                shed_count += 1;
+                shed_bytes = shed_bytes.saturating_add(plan.mip0_bytes);
+            }
+        }
+        for job in jobs {
+            self.card.send(job);
         }
         if shed_count > 0 {
             self.counts.mip0_shed.fetch_add(shed_count as u64, Relaxed);
             self.counts.mip0_shed_bytes.fetch_add(shed_bytes, Relaxed);
         }
         (shed_count, shed_bytes)
+    }
+
+    /// Returns `true` and advances the frame watermark at most once per `MIP0_SHED_INTERVAL_FRAMES` frames
+    /// so `worker.turn() -> trim()` can never self-trigger a continuous copy-queue feedback loop.
+    fn try_claim_mip0_shed_slot(&self, now: u64) -> bool {
+        let last = self.mip0_shed_last_frame.load(Relaxed);
+        if last != 0 && now < last.saturating_add(MIP0_SHED_INTERVAL_FRAMES) {
+            return false;
+        }
+        self.mip0_shed_last_frame.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_ok()
     }
 
     /// Textures nobody shows go when the card has no room for them.
@@ -1860,7 +1954,11 @@ impl Files {
             );
         }
         if now_shedding {
-            let _ = self.shed_mip0_under_pressure(self.frame.load(Relaxed), MIP0_SHED_MAX_PER_TURN, MIP0_SHED_MAX_BYTES_PER_TURN);
+            let now = self.frame.load(Relaxed);
+            if self.try_claim_mip0_shed_slot(now) {
+                let allow_bound = local.physical != 0 && local.used >= local.physical;
+                let _ = self.shed_mip0_under_pressure(now, MIP0_SHED_MAX_PER_TURN, MIP0_SHED_MAX_BYTES_PER_TURN, allow_bound);
+            }
         }
         let mut retired = Vec::new();
         let mut books = self.books();
@@ -2163,8 +2261,16 @@ impl Files {
             drop(books);
             return self.stale("levels", handle);
         };
-        if first < r.target { &self.counts.grown } else { &self.counts.shrunk }.fetch_add(1, Relaxed);
-        r.last_touch = self.frame.load(Relaxed);
+        let now = self.frame.load(Relaxed);
+        if first < r.target {
+            self.counts.grown.fetch_add(1, Relaxed);
+            if first == 0 {
+                r.last_promoted = now.max(1);
+            }
+        } else {
+            self.counts.shrunk.fetch_add(1, Relaxed);
+        }
+        r.last_touch = now;
         let new = r.brings(first);
         self.open(store, r, first, new);
     }
@@ -2560,14 +2666,16 @@ mod scheduling_tests {
         use super::super::files_tiles::tests::painted;
         use super::super::card::LocalVram;
 
-        // 1. Hysteresis band (5,550 MiB activate -> 5,300 MiB release on 5,920 MiB 6 GB GPU), auto >6.5 GiB off, kill-switch off.
+        // 1. Wave D3.1 PCIe-cliff hysteresis (5,856 MiB activate -> 5,680 MiB release on 5,920 MiB 6 GB GPU):
+        // MUST stay 0% active across normal healthy gameplay (5,550..5,855 MiB!), auto >6.5 GiB off, kill-switch off.
         let phys = 5_920u64 << 20;
         let snap = |used_mb: u64| LocalVram { used: used_mb << 20, dxgi_budget: 5_152 << 20, physical: phys, headroom_target: 5_570 << 20 };
-        assert!(!mip0_shed_step(false, snap(5_549), Mip0ShedMode::Auto));
-        assert!(mip0_shed_step(false, snap(5_550), Mip0ShedMode::Auto));
-        assert!(mip0_shed_step(true, snap(5_301), Mip0ShedMode::Auto));
-        assert!(!mip0_shed_step(true, snap(5_300), Mip0ShedMode::Auto));
-        assert!(!mip0_shed_step(false, snap(5_800), Mip0ShedMode::Off));
+        assert!(!mip0_shed_step(false, snap(5_550), Mip0ShedMode::Auto));
+        assert!(!mip0_shed_step(false, snap(5_855), Mip0ShedMode::Auto));
+        assert!(mip0_shed_step(false, snap(5_856), Mip0ShedMode::Auto));
+        assert!(mip0_shed_step(true, snap(5_681), Mip0ShedMode::Auto));
+        assert!(!mip0_shed_step(true, snap(5_680), Mip0ShedMode::Auto));
+        assert!(!mip0_shed_step(false, snap(6_100), Mip0ShedMode::Off));
         assert!(!mip0_shed_step(
             false,
             LocalVram { used: 7_800 << 20, dxgi_budget: 7_200 << 20, physical: 8_192 << 20, headroom_target: 7_600 << 20 },
@@ -2579,9 +2687,16 @@ mod scheduling_tests {
             Mip0ShedMode::Force
         ));
 
-        // 2. Live RTX 4050 GPU verification of all 5 Anti-Black-Texture Invariants.
+        // 2. Live RTX 4050 GPU verification of off-lock `Tex::new()`, rate-limit slot, bound/promote guards,
+        // and all 5 Anti-Black-Texture Invariants.
         let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
         let files = Files::new(&gpu.device).unwrap();
+        // Frame-interval rate limiter prevents `worker.turn() -> trim()` self-triggering loop.
+        assert!(files.try_claim_mip0_shed_slot(100));
+        assert!(!files.try_claim_mip0_shed_slot(100));
+        assert!(!files.try_claim_mip0_shed_slot(100 + MIP0_SHED_INTERVAL_FRAMES - 1));
+        assert!(files.try_claim_mip0_shed_slot(100 + MIP0_SHED_INTERVAL_FRAMES));
+
         let key = described(3, 1024, 1024, 1, 11, 98); // 1024x1024 BC7, 11 mips (~1 MiB mip-0)
         let layout = tiles::layout(&key).unwrap();
         let (tiled, expected_mips) = painted(&layout, 42);
@@ -2613,13 +2728,25 @@ mod scheduling_tests {
         };
         assert!(old_bytes >= (1 << 20), "1024x1024 BC7 full chain should occupy >= 1 MiB, got {old_bytes}");
 
-        // Too young (< 60 frames): must NOT be shed!
-        assert_eq!(files.shed_mip0_under_pressure(MIP0_SHED_MIN_AGE_FRAMES - 1, 8, 32 << 20), (0, 0));
+        // Too young (< 300 frames): must NOT be shed!
+        assert_eq!(files.shed_mip0_under_pressure(MIP0_SHED_MIN_AGE_FRAMES - 1, 4, 16 << 20, true), (0, 0));
 
-        // At age >= 60 frames: issues GPU-only mip-0 shed job (0 disk reads, 0 CPU uploads).
+        // Bound handle below physical VRAM (`allow_bound == false`): MUST NOT be shed!
+        {
+            let mut books = files.books();
+            let r = books.get(handle).unwrap();
+            r.slots.insert(1, (1, None));
+            r.last_promoted = 100;
+        }
+        assert_eq!(files.shed_mip0_under_pressure(100 + MIP0_SHED_PROMOTE_COOLDOWN_FRAMES, 4, 16 << 20, false), (0, 0));
+        // Even with `allow_bound == true`, recently promoted (< 600 frames) MUST NOT be shed!
+        assert_eq!(files.shed_mip0_under_pressure(100 + MIP0_SHED_PROMOTE_COOLDOWN_FRAMES - 1, 4, 16 << 20, true), (0, 0));
+
+        // At age >= 300 and promotion cooldown >= 600 with `allow_bound == true`: issues GPU-only mip-0 shed job.
         let reads_before = files.counts.reads.load(Relaxed);
         let laid_before = files.counts.laid.load(Relaxed);
-        let (shed_n, shed_b) = files.shed_mip0_under_pressure(MIP0_SHED_MIN_AGE_FRAMES, 8, 32 << 20);
+        let shed_frame = 100 + MIP0_SHED_PROMOTE_COOLDOWN_FRAMES;
+        let (shed_n, shed_b) = files.shed_mip0_under_pressure(shed_frame, 4, 16 << 20, true);
         assert_eq!(shed_n, 1);
         assert!(shed_b >= (1 << 20));
         assert_eq!((files.counts.reads.load(Relaxed), files.counts.laid.load(Relaxed)), (reads_before, laid_before));
@@ -2629,6 +2756,7 @@ mod scheduling_tests {
             let mut books = files.books();
             let r = books.get(handle).unwrap();
             assert_eq!(r.flying, 1);
+            assert_eq!(r.last_shed, shed_frame);
             assert!(Arc::ptr_eq(r.shown.as_ref().unwrap(), &old_tex));
         }
 

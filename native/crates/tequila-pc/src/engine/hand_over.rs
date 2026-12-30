@@ -115,16 +115,22 @@ unsafe fn place(base: usize) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+fn hand_over_enabled_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Wave D3.1: opt-in only (`LARP_PC_HAND_OVER=1` enables). Live Wave D3 telemetry on 6C/12T Zen 4 +
+/// 6 GB RTX 4050 proved early 8-list flushes fragmented `ExecuteCommandLists` by +36..54% (20.4 -> 31.4/f)
+/// with zero CPU recording overlap benefit under 30 FPS pipelining (`rec p50 = 15.0 ms`).
 fn hand_over_enabled() -> bool {
-    !std::env::var("LARP_PC_HAND_OVER")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    hand_over_enabled_from(std::env::var("LARP_PC_HAND_OVER").ok().as_deref())
 }
 
 /// # Safety
 /// As for [`place`].
 pub(super) unsafe fn install(base: usize) {
     if !hand_over_enabled() {
-        tracing::info!("graphics batches: keeping the engine's limit (LARP_PC_HAND_OVER)");
+        tracing::info!("graphics batches: keeping the engine's limit (opt-in via LARP_PC_HAND_OVER=1)");
         return;
     }
     // SAFETY: by contract.
@@ -148,6 +154,12 @@ mod tests {
 
     #[test]
     fn startup_only_changes_the_compare_and_honours_rollback() {
+        assert!(!hand_over_enabled_from(None));
+        assert!(!hand_over_enabled_from(Some("0")));
+        assert!(!hand_over_enabled_from(Some("off")));
+        for yes in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(hand_over_enabled_from(Some(yes)), "{yes}");
+        }
         let image = Image::new(SITES);
         // SAFETY: a private copy of all the sites, still idle.
         unsafe { install(image.base) };

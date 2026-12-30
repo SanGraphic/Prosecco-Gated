@@ -45,6 +45,21 @@ const DATA_RVA_END: usize = 0x0ABC_F000;
 /// and `notify_listeners` (`0x5BF9DA0`): 24-byte nodes `{ ctx: +0x00, callback: +0x08, next: +0x10 }`.
 const LISTENER_LIST_OFFSET: usize = 0x2450;
 
+/// Wave D3.7 Capture V2.1: Retail 1.0.2.1 live float tunable table (`0x501AD40`):
+/// `*(const *const TunableEntry)(base + 0x09AA_53C0)` sorted by `u32 hash`,
+/// entry count `*(const u16)(base + 0x09AA_53C8)`.
+const TUNABLE_TABLE_PTR_RVA: usize = 0x09AA_53C0;
+const TUNABLE_TABLE_COUNT_RVA: usize = 0x09AA_53C8;
+const MAX_TUNABLE_ENTRIES: usize = 8192;
+
+/// One 8-byte entry from the live RAGE float tunable table (`bss+0x9AA53C0`).
+#[derive(Clone, Debug, PartialEq)]
+struct TunableEntry {
+    hash: u32,
+    value: f32,
+    name: Option<String>,
+}
+
 /// Direct subsystem applier RVAs invoked by `apply_system_settings (0x22434A0)` on retail 1.0.2.1.
 const APPLY_SYSTEM_CALLEES: &[usize] = &[
     0x2243_4A0, 0x554D_7D0, 0x5EA7_450, 0x5A7C_3D0, 0x2478_130, 0x0D8C_3A0,
@@ -300,6 +315,21 @@ fn rage_hash_dictionary() -> BTreeMap<u32, String> {
         "dofQuality", "anisotropicFiltering", "maxAnisotropy", "fov", "fieldOfView",
         "consolePreset", "preset", "CSettings", "CGraphicsSettings",
         "CAdvancedGraphicsSettings", "CVideoSettings",
+        // Wave D3.7 Capture V2.1: Tunable candidates for club lamps, glints, pop variety & reflected textures
+        "clubLightRange", "clubLampRange", "clubLightDistance", "clubLightRadius",
+        "clubLightFadeDistance", "interiorLightRange", "interiorLightFadeDistance",
+        "localLightRange", "localLightDistance", "localLightFadeDistance",
+        "pointLightRange", "spotLightRange", "lightRangeScale", "lightFadeScale",
+        "lightFadeDistance", "maxClubLights", "maxInteriorLights", "nightclubLightRange",
+        "glintIntensity", "glintQuality", "glintScale", "glintDistance", "glintRange",
+        "glintsEnabled", "globalGlints", "tiledLightingGlobalGlints", "specularGlints",
+        "microSpecular", "asphaltGlint", "roadGlint", "glitterDistance", "glitterIntensity",
+        "glitterScale", "glitterStrength", "lampGlitter", "streetLampGlitter",
+        "maxPedModels", "maxVehicleModels", "pedBudget", "vehicleBudget",
+        "pedMemoryBudget", "vehicleMemoryBudget", "ambientPedVariety", "ambientVehicleVariety",
+        "pedVarietyMultiplier", "vehicleVarietyMultiplier", "populationVarietyScale",
+        "reflectionMipBias", "reflectionTextureMipBias", "rtTextureMipBias", "rtAlbedoMipBias",
+        "bouncedLightDetail", "giProbeSpacing", "giUpdateRate", "cloudShadowResolution",
     ];
     let mut dict = BTreeMap::new();
     for &n in NAMES {
@@ -359,10 +389,180 @@ struct ManagerSibling {
     diffs_vs_current: Vec<(usize, u32, u32)>,
 }
 
+/// Safe single `u16` read via `VirtualQuery`.
+fn safe_read_u16(addr: usize) -> Option<u16> {
+    let b = safe_read_bytes(addr, 2)?;
+    Some(u16::from_le_bytes(b.try_into().ok()?))
+}
+
 /// Safe single `u32` read via `VirtualQuery`.
 fn safe_read_u32(addr: usize) -> Option<u32> {
     let b = safe_read_bytes(addr, 4)?;
     Some(u32::from_le_bytes(b.try_into().ok()?))
+}
+
+/// Parses raw 8-byte `{ hash: u32, value: f32 }` tunable table entries and resolves known JOAAT names.
+fn parse_tunable_entries(bytes: &[u8], dict: &BTreeMap<u32, String>) -> Vec<TunableEntry> {
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+    for chunk in bytes.chunks_exact(8) {
+        let hash = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let value = f32::from_bits(u32::from_le_bytes(chunk[4..8].try_into().unwrap()));
+        out.push(TunableEntry { hash, value, name: dict.get(&hash).cloned() });
+    }
+    out
+}
+
+/// Safely reads the live sorted RAGE float tunable table at `base + 0x09AA_53C0` (`u16` count at `+0x09AA_53C8`).
+fn capture_tunable_table(base: usize, dict: &BTreeMap<u32, String>) -> (usize, u16, Vec<TunableEntry>) {
+    if base == 0 {
+        return (0, 0, Vec::new());
+    }
+    let ptr = safe_read_usize(base + TUNABLE_TABLE_PTR_RVA).unwrap_or(0);
+    let count = safe_read_u16(base + TUNABLE_TABLE_COUNT_RVA).unwrap_or(0);
+    if ptr < 0x10000 || count == 0 {
+        return (ptr, count, Vec::new());
+    }
+    let n = usize::from(count).min(MAX_TUNABLE_ENTRIES);
+    let Some(raw) = safe_read_bytes(ptr, n * 8) else {
+        return (ptr, count, Vec::new());
+    };
+    (ptr, count, parse_tunable_entries(&raw, dict))
+}
+
+/// Captures Section 14 live snapshot of the RT/GI/SR 4-row table (`0x06B4_D760`),
+/// live RT/GI/SR globals, `vol_lighting_table` (`bss+0x0842_0D80`), and club/glint lighting globals.
+fn capture_subpass_and_lighting_snapshot(base: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if base == 0 {
+        lines.push("  (base == 0; skipped)".into());
+        return lines;
+    }
+
+    // 1. RT/GI/SR 4-row quality table (0x06B4_D760, stride 0x100)
+    lines.push("  [RT/GI/SR Quality Table @ +0x06B4_D760 (Q0..Q3)]".into());
+    for q in 0..4usize {
+        let row = 0x06B4_D760 + q * 0x100;
+        let sp = safe_read_u32(base + row).unwrap_or(0) as i32;
+        let mult = safe_read_u32(base + row + 0x04).unwrap_or(0) as i32;
+        let scale = f32::from_bits(safe_read_u32(base + row + 0x0C).unwrap_or(0));
+        let sh0 = safe_read_u32(base + row + 0x20).unwrap_or(0) as i32;
+        let sh1 = safe_read_u32(base + row + 0x24).unwrap_or(0) as i32;
+        let sh2 = safe_read_u32(base + row + 0x28).unwrap_or(0) as i32;
+        let cap1 = safe_read_u32(base + row + 0x2C).unwrap_or(0) as i32;
+        let cap2 = safe_read_u32(base + row + 0x30).unwrap_or(0) as i32;
+        let spat = safe_read_u32(base + row + 0x38).unwrap_or(0) as i32;
+        let ssr = safe_read_u32(base + row + 0x40).unwrap_or(0) as i32;
+        let hi = safe_read_bytes(base + row + 0xC2, 1).map_or(0, |b| b[0]);
+        let atlas = safe_read_u32(base + row + 0xF0).unwrap_or(0) as i32;
+        let clips = safe_read_u32(base + row + 0xF8).unwrap_or(0) as i32;
+        lines.push(format!(
+            "    Q{q} (+{row:#09x}): probes=({sp},{mult},{scale:.2}f) shifts=[{sh0},{sh1},{sh2}] caps=[{cap1},{cap2},{spat}] ssr={ssr} highlights={hi} atlas={atlas} clipmaps={clips}"
+        ));
+    }
+
+    // 2. Live RT/GI/SR runtime globals
+    lines.push("  [Live RT/GI/SR Globals]".into());
+    let gi_tier = safe_read_u32(base + 0x06B4_DEF4).unwrap_or(0) as i32;
+    let probe_clamp = safe_read_u32(base + 0x06B4_DC88).unwrap_or(0) as i32;
+    let gi_iters = safe_read_u32(base + 0x06B4_DE20).unwrap_or(0) as i32;
+    let gi_batch = safe_read_u32(base + 0x06B4_DE24).unwrap_or(0);
+    let gi_rad_budget = safe_read_u32(base + 0x06B4_DD98).unwrap_or(0);
+    let sr_upscale = safe_read_bytes(base + 0x06B4_DF58, 1).map_or(0, |b| b[0]);
+    let sr_denoise = safe_read_bytes(base + 0x06B4_DF28, 1).map_or(0, |b| b[0]);
+    let sr_spatial = safe_read_u32(base + 0x06B4_E030).unwrap_or(0) as i32;
+    let sr_cap1 = safe_read_u32(base + 0x06B4_DF18).unwrap_or(0) as i32;
+    let sr_cap2 = safe_read_u32(base + 0x06B4_DF1C).unwrap_or(0) as i32;
+    let sr_ramp = f32::from_bits(safe_read_u32(base + 0x06B4_DF48).unwrap_or(0));
+    let sr_min_blend = f32::from_bits(safe_read_u32(base + 0x06B4_DF40).unwrap_or(0));
+    lines.push(format!(
+        "    GI: tier={gi_tier} probe_clamp={probe_clamp} iters={gi_iters} batch={gi_batch} rad_budget={gi_rad_budget}"
+    ));
+    lines.push(format!(
+        "    SR: upscale={sr_upscale} denoise={sr_denoise} spatial={sr_spatial} caps=[{sr_cap1},{sr_cap2}] ramp={sr_ramp:.3} min_blend={sr_min_blend:.4}"
+    ));
+
+    // 3. vol_lighting_table (bss+0x0842_0D80, 4 rows, stride 0x28)
+    lines.push("  [vol_lighting_table @ bss+0x0842_0D80 (cloud shadows +0x00)]".into());
+    for q in 0..4usize {
+        let row = 0x0842_0D80 + q * 0x28;
+        let w0 = safe_read_u32(base + row).unwrap_or(0);
+        let w1 = safe_read_u32(base + row + 4).unwrap_or(0);
+        let w2 = safe_read_u32(base + row + 8).unwrap_or(0);
+        let w3 = safe_read_u32(base + row + 12).unwrap_or(0);
+        lines.push(format!("    Tier{q} (+{row:#09x}): [{w0}, {w1}, {w2}, {w3}]"));
+    }
+
+    // 4. Club lighting / tiled glints / 0x57849f0 candidate lighting windows
+    lines.push("  [Lighting / Glints / Club Lamp Candidate Windows]".into());
+    for (label, start_rva, dwords) in [
+        ("lighting_0x8fcfbf8", 0x08FC_FBF8usize, 8usize),
+        ("lighting_0x6ba7c84", 0x06BA_7C84usize, 19usize),
+        ("amb_table_0x87674b0", 0x0876_74B0usize, 16usize),
+        ("light_tier_0x6ade5b8", 0x06AD_E5B8usize, 4usize),
+        ("rt_0x6b4d720", 0x06B4_D720usize, 6usize),
+        ("glints_ptrs_0x8d41dc0", 0x08D4_1DC0usize, 12usize),
+        ("glints_flags_0x8d41ea0", 0x08D4_1EA0usize, 4usize),
+        ("glints_bss_0x8769bd0", 0x0876_9BD0usize, 6usize),
+    ] {
+        let mut vals = Vec::with_capacity(dwords);
+        for k in 0..dwords {
+            let rva = start_rva + k * 4;
+            let u = safe_read_u32(base + rva).unwrap_or(0);
+            let f = f32::from_bits(u);
+            if u != 0 && f.is_finite() && f.abs() >= 1e-4 && f.abs() <= 1e6 {
+                vals.push(format!("+{:#x}={u:#x}({f:.3})", k * 4));
+            } else {
+                vals.push(format!("+{:#x}={u:#x}", k * 4));
+            }
+        }
+        lines.push(format!("    {label:24} (+{start_rva:#09x}): {}", vals.join(" ")));
+    }
+    lines
+}
+
+fn format_tunables_txt(header: &str, ptr: usize, count: u16, entries: &[TunableEntry]) -> String {
+    let mut out = String::with_capacity(entries.len() * 48 + 256);
+    let named_cnt = entries.iter().filter(|e| e.name.is_some()).count();
+    let _ = writeln!(
+        out,
+        "\n=== {header} (ptr={ptr:#x}, count={count}, captured={}, named={named_cnt}) ===",
+        entries.len()
+    );
+    if entries.is_empty() {
+        let _ = writeln!(out, "  (table empty at capture instant; deferred post-load capture armed)");
+        return out;
+    }
+    for (idx, e) in entries.iter().enumerate() {
+        let name = e.name.as_deref().unwrap_or("-");
+        let bits = e.value.to_bits();
+        let f_str = if e.value.is_finite() { format!("{:.6}", e.value) } else { format!("bits:{bits:#010x}") };
+        let _ = writeln!(out, "  [{idx:4}] hash={:#010x} f32={f_str:>14} bits={bits:#010x} name={name}", e.hash);
+    }
+    out
+}
+
+fn format_tunables_json(ptr: usize, count: u16, entries: &[TunableEntry]) -> String {
+    let mut json = String::with_capacity(entries.len() * 64 + 128);
+    let _ = writeln!(json, "{{");
+    let _ = writeln!(json, "  \"table_ptr\": \"{ptr:#x}\",");
+    let _ = writeln!(json, "  \"table_count\": {count},");
+    let _ = writeln!(json, "  \"captured_count\": {},", entries.len());
+    let _ = writeln!(json, "  \"entries\": [");
+    for (idx, e) in entries.iter().enumerate() {
+        let comma = if idx + 1 < entries.len() { "," } else { "" };
+        let f_json = if e.value.is_finite() { format!("{:.6}", e.value) } else { "null".into() };
+        let name_j = e.name.as_deref().map_or_else(|| "null".into(), json_escape);
+        let _ = writeln!(
+            json,
+            "    {{\"hash\": \"{:#010x}\", \"hash_u32\": {}, \"f32\": {f_json}, \"bits\": {}, \"name\": {name_j}}}{comma}",
+            e.hash,
+            e.hash,
+            e.value.to_bits()
+        );
+    }
+    let _ = writeln!(json, "  ]");
+    let _ = writeln!(json, "}}");
+    json
 }
 
 /// Safe single `usize` read via `VirtualQuery`.
@@ -940,6 +1140,10 @@ fn build_reports(
     pre_globals: &BTreeMap<usize, u32>,
     post_globals: &BTreeMap<usize, u32>,
     rdata_tables: &BTreeMap<usize, Vec<u32>>,
+    tunable_ptr: usize,
+    tunable_count: u16,
+    tunables: &[TunableEntry],
+    subpass_lines: &[String],
 ) -> (String, String, usize) {
     let map = known_offset_map();
     let cov = covered_bytes(&map);
@@ -1168,6 +1372,18 @@ fn build_reports(
         let _ = writeln!(txt, "{l}");
     }
 
+    txt.push_str(&format_tunables_txt(
+        "13. LIVE RAGE FLOAT TUNABLE TABLE (bss+0x9aa53c0, Capture V2.1)",
+        tunable_ptr,
+        tunable_count,
+        tunables,
+    ));
+
+    let _ = writeln!(txt, "\n=== 14. LIVE RT/GI/SR, VOL_LIGHTING & CLUB/GLINT SNAPSHOT (Capture V2.1) ===");
+    for l in subpass_lines {
+        let _ = writeln!(txt, "{l}");
+    }
+
     // Compact valid JSON payload for automated Wave D3.6 codegen/verification
     let _ = writeln!(json, "{{");
     let _ = writeln!(json, "  \"block_size\": {BLOCK_SIZE},");
@@ -1201,6 +1417,20 @@ fn build_reports(
             json_escape(format_when(r.when)),
             r.at_launch,
             r.env_active
+        );
+    }
+    let _ = writeln!(json, "  ],");
+    let _ = writeln!(json, "  \"tunable_table_ptr\": \"{tunable_ptr:#x}\",");
+    let _ = writeln!(json, "  \"tunable_table_count\": {tunable_count},");
+    let _ = writeln!(json, "  \"tunables\": [");
+    for (idx, e) in tunables.iter().enumerate() {
+        let comma = if idx + 1 < tunables.len() { "," } else { "" };
+        let f_json = if e.value.is_finite() { format!("{:.6}", e.value) } else { "null".into() };
+        let name_j = e.name.as_deref().map_or_else(|| "null".into(), json_escape);
+        let _ = writeln!(
+            json,
+            "    {{\"hash\": \"{:#010x}\", \"f32\": {f_json}, \"name\": {name_j}}}{comma}",
+            e.hash
         );
     }
     let _ = writeln!(json, "  ],");
@@ -1284,9 +1514,13 @@ pub(super) fn finish_post_apply(
         let dict = rage_hash_dictionary();
         let par_lines = capture_parmember_windows(base, &dict);
         let live_par_lines = capture_live_parstructures(before, base);
+        let (tun_ptr, tun_cnt, tun_entries) = capture_tunable_table(base, &dict);
+        let subpass_lines = capture_subpass_and_lighting_snapshot(base);
         let before_copy = *before;
         let after_copy = *after;
         let sp = settings_path.to_path_buf();
+        let out_tunables_json = out_dir.join("rage_tunables_capture.json");
+        let mirror_tunables_json = mirror_dir.as_ref().map(|d| d.join("rage_tunables_capture.json"));
         let _ = std::thread::Builder::new().name("rage-cvar-capture".into()).spawn(move || {
             let dxgi = capture_dxgi_inventory();
             let audio = capture_audio_inventory();
@@ -1307,6 +1541,10 @@ pub(super) fn finish_post_apply(
                 &pre.pre_values,
                 &post_globals,
                 &pre.rdata_tables,
+                tun_ptr,
+                tun_cnt,
+                &tun_entries,
+                &subpass_lines,
             );
             let _ = std::fs::create_dir_all(out_txt.parent().unwrap_or_else(|| Path::new(".")));
             let res_primary = (std::fs::write(&out_txt, &txt), std::fs::write(&out_json, &json));
@@ -1315,9 +1553,16 @@ pub(super) fn finish_post_apply(
                 let _ = std::fs::write(mt, &txt);
                 let _ = std::fs::write(mj, &json);
             }
+            if !tun_entries.is_empty() {
+                let tjson = format_tunables_json(tun_ptr, tun_cnt, &tun_entries);
+                let _ = std::fs::write(&out_tunables_json, &tjson);
+                if let Some(mtj) = &mirror_tunables_json {
+                    let _ = std::fs::write(mtj, &tjson);
+                }
+            }
             match res_primary {
                 (Ok(()), Ok(())) => tracing::info!(
-                    "RAGE_CVAR_CAPTURE_V2 wrote {} and {} (block={}B unmapped_nonzero={} siblings={} listeners={} watched_globals={} catalog={})",
+                    "RAGE_CVAR_CAPTURE_V2_1 wrote {} and {} (block={}B unmapped_nonzero={} siblings={} listeners={} watched_globals={} tunables={} catalog={})",
                     out_txt.display(),
                     out_json.display(),
                     BLOCK_SIZE,
@@ -1325,9 +1570,58 @@ pub(super) fn finish_post_apply(
                     siblings.len(),
                     pre.listeners.len(),
                     post_globals.len(),
+                    tun_entries.len(),
                     catalog.len()
                 ),
-                (a, b) => tracing::warn!("RAGE_CVAR_CAPTURE_V2 write failed: txt={a:?} json={b:?}"),
+                (a, b) => tracing::warn!("RAGE_CVAR_CAPTURE_V2_1 write failed: txt={a:?} json={b:?}"),
+            }
+
+            // Deferred post-boot capture: `bss+0x9AA53C0` tunables & `.bss` lighting tables
+            // are often populated after archive mount (several seconds after boot apply #1).
+            if tun_entries.is_empty() && base != 0 {
+                for _ in 0..45 {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let count_now = safe_read_u16(base + TUNABLE_TABLE_COUNT_RVA).unwrap_or(0);
+                    if count_now > 0 {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        let (dp, dc, dentries) = capture_tunable_table(base, &dict);
+                        if !dentries.is_empty() {
+                            let dsub = capture_subpass_and_lighting_snapshot(base);
+                            let mut append = format_tunables_txt(
+                                "13B. DEFERRED LIVE RAGE FLOAT TUNABLE TABLE (bss+0x9aa53c0, post-mount)",
+                                dp,
+                                dc,
+                                &dentries,
+                            );
+                            let _ = writeln!(append, "\n=== 14B. POST-MOUNT LIVE RT/GI/SR, VOL_LIGHTING & CLUB/GLINT SNAPSHOT ===");
+                            for l in &dsub {
+                                let _ = writeln!(append, "{l}");
+                            }
+                            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&out_txt) {
+                                let _ = f.write_all(append.as_bytes());
+                            }
+                            if let Some(mt) = &mirror_txt
+                                && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(mt)
+                            {
+                                let _ = f.write_all(append.as_bytes());
+                            }
+                            let tjson = format_tunables_json(dp, dc, &dentries);
+                            let _ = std::fs::write(&out_tunables_json, &tjson);
+                            if let Some(mtj) = &mirror_tunables_json {
+                                let _ = std::fs::write(mtj, &tjson);
+                            }
+                            let named = dentries.iter().filter(|e| e.name.is_some()).count();
+                            tracing::info!(
+                                "RAGE_CVAR_CAPTURE_V2_1_TUNABLES captured {} live tunables ({} named) from bss+0x9aa53c0 (ptr={:#x}) -> {}",
+                                dentries.len(),
+                                named,
+                                dp,
+                                out_tunables_json.display()
+                            );
+                            break;
+                        }
+                    }
+                }
             }
         });
         return;
@@ -1497,6 +1791,10 @@ mod tests {
             &pre_g,
             &post_g,
             &BTreeMap::new(),
+            0,
+            0,
+            &[],
+            &[],
         );
         assert_eq!(unmapped_cnt, 3);
         assert!(txt.contains("0x4a4: hex=0x00000002"));
@@ -1537,5 +1835,33 @@ mod tests {
         let (offs, dglob, _rtabs) = scan_code_references(&code, 0x0100_0000);
         assert!(offs.contains(&0x4A8), "expected GI offset 0x4A8 in {offs:?}");
         assert!(dglob.contains(&0x0700_0000), "expected .data global 0x07000000 in {dglob:?}");
+    }
+
+    #[test]
+    fn wave_d37_capture_v21_parses_live_tunable_table_and_formats_json() {
+        let dict = rage_hash_dictionary();
+        let h_club = joaat32("clubLightRange");
+        let h_glint = joaat32("glintIntensity");
+        let h_unknown = 0xDEAD_BEEFu32;
+        let mut raw = Vec::new();
+        for (h, v) in [(h_club, 24.5f32), (h_glint, 0.75f32), (h_unknown, 1.25f32)] {
+            raw.extend_from_slice(&h.to_le_bytes());
+            raw.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        let entries = parse_tunable_entries(&raw, &dict);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name.as_deref(), Some("clubLightRange"));
+        assert!((entries[0].value - 24.5).abs() < 1e-6);
+        assert_eq!(entries[1].name.as_deref(), Some("glintIntensity"));
+        assert_eq!(entries[2].name, None);
+
+        let txt = format_tunables_txt("13. TEST", 0x1234_0000, 3, &entries);
+        assert!(txt.contains("captured=3, named=2"));
+        assert!(txt.contains("name=clubLightRange"));
+        assert!(txt.contains("24.500000"));
+        let json = format_tunables_json(0x1234_0000, 3, &entries);
+        assert!(json.contains("\"table_count\": 3"));
+        assert!(json.contains("\"clubLightRange\""));
+        assert!(json.contains("0xdeadbeef"));
     }
 }

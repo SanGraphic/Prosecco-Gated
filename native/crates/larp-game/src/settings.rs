@@ -222,6 +222,25 @@ pub enum Ours {
     ControllerBackend,
     /// 1:1 raw WM_INPUT mouse aiming (`0` off, `1` on).
     RawMouseInput,
+    // ---- Wave D3.7: 9 Assembly-Verified Graphics Sub-Pass Controls ----
+    /// Sun shadow cascade resolution (`1` = 1280 Series S, `0` = 1536, `2` = 2048, `3` = 4096).
+    SunShadowResolution,
+    /// Ray-traced GI screen probe & radiance clipmap resolution (`0` low .. `3` ultra).
+    GiResolution,
+    /// Ray-traced GI radiance cache refresh rate (`0` every frame, `1` 50%, `2` 25%, `3` fast).
+    GiUpdateRate,
+    /// Volumetric cloud shadow map width/height (`512`, `768`, `1536`, `2048`).
+    CloudShadows,
+    /// Render RT reflections at full internal resolution (`0` half-res stock, `1` full-res).
+    FullResReflections,
+    /// Local light specular highlights inside RT reflections (`0` off, `1` on; live `+0xC2`).
+    HighlightsInReflections,
+    /// RT reflection spatial/temporal denoiser tier (`0` low, `1` medium, `2` high stock, `3` off).
+    RtDenoiserQuality,
+    /// Honest 2-tier glass blur & refraction (`0` low/blur off, `2` high/blur on -> `0x4F4`).
+    GlassBlurRefraction,
+    /// Water wake & tessellation distance (`-1` 64m, `0` 128m, `1` 192m, `2` 256m, `3` 256m ultra).
+    WakeDistance,
 }
 
 impl Target {
@@ -357,6 +376,12 @@ impl Ours {
             Ours::AnisoScope => "smart",
             Ours::AudioOutput => "default",
             Ours::ShaderCacheAction | Ours::ImportProfile => "keep",
+            Ours::SunShadowResolution => "1280",
+            Ours::GiResolution => "medium",
+            Ours::GiUpdateRate => "every frame",
+            Ours::CloudShadows => "512",
+            Ours::RtDenoiserQuality | Ours::GlassBlurRefraction => "high",
+            Ours::WakeDistance => "128m",
             Ours::Pace
             | Ours::PauseIdle
             | Ours::SkipIntro
@@ -366,7 +391,9 @@ impl Ours {
             | Ours::Vsync
             | Ours::RawShadows
             | Ours::SkippedDrawLogging
-            | Ours::HudOverlay => "off",
+            | Ours::HudOverlay
+            | Ours::FullResReflections
+            | Ours::HighlightsInReflections => "off",
         }
     }
 }
@@ -767,6 +794,16 @@ pub fn is_rage_pass_cvar(key: &str) -> bool {
 /// Wave D3.6: Keys routed to the dedicated F10 `"Advanced Options"` tab (all newly decoded
 /// RAGE `0x6F8` `CSettings` fields + engine/memory/display/HUD/input/diagnostics controls).
 pub const ADVANCED_OPTIONS_KEYS: &[&str] = &[
+    // Wave D3.7: 9 Assembly-Verified Graphics Sub-Pass Controls
+    "sun_shadow_resolution",
+    "bounced_light_detail",
+    "gi_update_rate",
+    "cloud_shadows",
+    "full_res_reflections",
+    "highlights_in_reflections",
+    "rt_denoiser_quality",
+    "glass_blur_refraction",
+    "wake_distance",
     // Decoded RAGE CSettings graphics & sub-pass fields
     "ambient_lighting_quality",
     "hair_quality",
@@ -2485,6 +2522,88 @@ pub const SETTINGS: &[Setting] = &[
         When::Now,
         None,
     ),
+    // ---- Wave D3.7: 9 Assembly-Verified Graphics Sub-Pass Controls (b99f876b) ----
+    ours(
+        "sun_shadow_resolution",
+        "Sun shadow resolution",
+        "Sun shadow cascade map resolution (1280 Series S / 1536 / 2048 / 4096).",
+        Ours::SunShadowResolution,
+        &[c("1280", 1.0), c("1536", 0.0), c("2048", 2.0), c("4096", 3.0)],
+        When::Reset,
+        Some("LARP_SUN_SHADOW_RES"),
+    ),
+    ours(
+        "bounced_light_detail",
+        "GI resolution",
+        "Ray-traced GI screen probe density & radiance clipmaps (bounced light).",
+        Ours::GiResolution,
+        QUALITY,
+        When::Start("GI screen-probe and radiance clipmap buffers are sized at startup"),
+        Some("LARP_GI_RESOLUTION"),
+    ),
+    ours(
+        "gi_update_rate",
+        "GI update rate",
+        "Radiance cache GI probe refresh rate (every frame, 50%, 25%, or fast).",
+        Ours::GiUpdateRate,
+        &[c("every frame", 0.0), c("reduced 50%", 1.0), c("reduced 25%", 2.0), c("fast", 3.0)],
+        When::Now,
+        Some("LARP_GI_UPDATE_RATE"),
+    ),
+    ours(
+        "cloud_shadows",
+        "Cloud shadows",
+        "Volumetric cloud shadow map size (512 Series S / 768 / 1536 / 2048).",
+        Ours::CloudShadows,
+        &[c("512", 512.0), c("768", 768.0), c("1536", 1536.0), c("2048", 2048.0)],
+        When::Start("cloud shadow maps are allocated when volumetric lighting initializes"),
+        Some("LARP_CLOUD_SHADOWS"),
+    ),
+    ours(
+        "full_res_reflections",
+        "Full-res reflections",
+        "Renders RT reflections at full internal res instead of half resolution.",
+        Ours::FullResReflections,
+        SWITCH,
+        When::Start("reflection render targets and tile lists are sized at startup"),
+        Some("LARP_FULL_RES_REFLECTIONS"),
+    ),
+    ours(
+        "highlights_in_reflections",
+        "Highlights in reflections",
+        "Enables bright local specular highlights inside RT reflections (live).",
+        Ours::HighlightsInReflections,
+        SWITCH,
+        When::Now,
+        Some("LARP_REFLECTION_HIGHLIGHTS"),
+    ),
+    ours(
+        "rt_denoiser_quality",
+        "RT denoiser quality",
+        "Spatial/temporal RT reflection denoiser (auto-yields to DLSS RR).",
+        Ours::RtDenoiserQuality,
+        &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("off", 3.0)],
+        When::Now,
+        Some("LARP_RT_DENOISER"),
+    ),
+    ours(
+        "glass_blur_refraction",
+        "Glass blur & refraction",
+        "Toggles RAGE's 2-tier glass blur & refraction pass (0=off, 2=on).",
+        Ours::GlassBlurRefraction,
+        &[c("low", 0.0), c("high", 2.0)],
+        When::Now,
+        Some("LARP_GLASS_BLUR"),
+    ),
+    ours(
+        "wake_distance",
+        "Wake distance",
+        "Water wake & tessellation distance (64m / 128m default / 192m / 256m).",
+        Ours::WakeDistance,
+        &[c("64m", -1.0), c("128m", 0.0), c("192m", 1.0), c("256m", 2.0), c("256m ultra", 3.0)],
+        When::Now,
+        Some("LARP_WAKE_DISTANCE"),
+    ),
 ];
 
 #[cfg(test)]
@@ -2669,7 +2788,7 @@ mod tests {
 
     #[test]
     fn wave_d36_advanced_options_all_decoded_fields_and_controls_are_valid() {
-        assert_eq!(ADVANCED_OPTIONS_KEYS.len(), 52);
+        assert_eq!(ADVANCED_OPTIONS_KEYS.len(), 61);
         let mut field_offsets = std::collections::BTreeSet::new();
         for s in SETTINGS {
             if let Target::Field { at, .. } = s.target {
@@ -2688,5 +2807,32 @@ mod tests {
                 assert_eq!(s.target.layer_default(), None, "{key} must preserve native title default");
             }
         }
+    }
+
+    #[test]
+    fn wave_d37_all_9_subpass_knobs_have_exact_retail_values() {
+        let find = |k: &str| SETTINGS[TEQUILAS..].iter().find(|s| s.key == k).unwrap_or_else(|| panic!("{k} missing"));
+        // 1. Sun shadow resolution matches retail rdata+0x63deff8 = [1536, 1280, 2048, 4096].
+        let sun = find("sun_shadow_resolution");
+        let sun_pairs: Vec<_> = sun.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(sun_pairs, vec![("1280", 1.0), ("1536", 0.0), ("2048", 2.0), ("4096", 3.0)]);
+        assert_eq!(sun.when, When::Reset);
+        // 2. GI resolution (bounced_light_detail).
+        assert_eq!(find("bounced_light_detail").choices.len(), 4);
+        // 3. GI update rate (live).
+        assert_eq!(find("gi_update_rate").when, When::Now);
+        // 4. Cloud shadows (512/768/1536/2048).
+        let clouds: Vec<_> = find("cloud_shadows").choices.iter().map(|c| c.value).collect();
+        assert_eq!(clouds, vec![512.0, 768.0, 1536.0, 2048.0]);
+        // 5-7. Reflections & denoiser.
+        assert_eq!(find("full_res_reflections").choices, SWITCH);
+        assert_eq!(find("highlights_in_reflections").when, When::Now);
+        assert_eq!(find("rt_denoiser_quality").when, When::Now);
+        // 8. Glass blur (strictly 2-tier 0 / 2).
+        let glass: Vec<_> = find("glass_blur_refraction").choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(glass, vec![("low", 0.0), ("high", 2.0)]);
+        // 9. Wake distance (-1..=3).
+        let wake: Vec<_> = find("wake_distance").choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(wake, vec![("64m", -1.0), ("128m", 0.0), ("192m", 1.0), ("256m", 2.0), ("256m ultra", 3.0)]);
     }
 }

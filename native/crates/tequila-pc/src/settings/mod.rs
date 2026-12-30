@@ -208,6 +208,54 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             "sdl" => Some(3.0),
             _ => None,
         },
+        Target::Ours(Ours::SunShadowResolution) => match word.as_str() {
+            "1280" => Some(1.0),
+            "1536" => Some(0.0),
+            "2048" => Some(2.0),
+            "4096" => Some(3.0),
+            _ => None,
+        },
+        Target::Ours(Ours::GiResolution) => match word.as_str() {
+            "low" | "0" => Some(0.0),
+            "medium" | "med" | "1" => Some(1.0),
+            "high" | "2" => Some(2.0),
+            "ultra" | "3" => Some(3.0),
+            _ => None,
+        },
+        Target::Ours(Ours::GiUpdateRate) => match word.as_str() {
+            "every frame" | "every_frame" | "full" | "100%" | "0" => Some(0.0),
+            "reduced 50%" | "reduced_50" | "50%" | "half" | "1" => Some(1.0),
+            "reduced 25%" | "reduced_25" | "25%" | "quarter" | "2" => Some(2.0),
+            "fast" | "150%" | "3" => Some(3.0),
+            _ => None,
+        },
+        Target::Ours(Ours::CloudShadows) => match word.as_str() {
+            "512" | "low" => Some(512.0),
+            "768" | "medium" | "med" => Some(768.0),
+            "1536" | "high" => Some(1536.0),
+            "2048" | "ultra" => Some(2048.0),
+            _ => None,
+        },
+        Target::Ours(Ours::RtDenoiserQuality) => match word.as_str() {
+            "low" | "fast" | "0" => Some(0.0),
+            "medium" | "med" | "crisp" | "1" => Some(1.0),
+            "high" | "stock" | "2" => Some(2.0),
+            "off" | "raw" | "3" => Some(3.0),
+            _ => None,
+        },
+        Target::Ours(Ours::GlassBlurRefraction) => match word.as_str() {
+            "low" | "off" | "0" | "false" => Some(0.0),
+            "high" | "on" | "1" | "2" | "true" => Some(2.0),
+            _ => None,
+        },
+        Target::Ours(Ours::WakeDistance) => match word.as_str() {
+            "64m" | "64" | "-1" => Some(-1.0),
+            "128m" | "128" | "0" => Some(0.0),
+            "192m" | "192" | "1" => Some(1.0),
+            "256m" | "256" | "2" => Some(2.0),
+            "256m ultra" | "256m_ultra" | "ultra" | "3" => Some(3.0),
+            _ => None,
+        },
         Target::Ours(Ours::Pace) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
         Target::Ours(Ours::PreloadWorkers) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
         Target::Ours(Ours::PauseIdle) if text.parse::<u32>().is_ok() => text.parse().ok(),
@@ -621,7 +669,21 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::AudioOutput => tequila_sound::set_output_device(value.unwrap_or(0.0) as u32),
         Ours::ControllerBackend => tequila_input::set_controller_backend(value.unwrap_or(0.0) as u32),
         Ours::RawMouseInput => tequila_input::set_raw_mouse(value != Some(0.0)),
-        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::OutputResolution | Ours::Vsync | Ours::ImportProfile => {}
+        Ours::GiResolution => engine::subpass::set_gi_resolution(value.map(|v| v.round() as u32)),
+        Ours::GiUpdateRate => engine::ultra::set_f10_gi_update_rate(value.map(|v| v.round() as u32)),
+        Ours::CloudShadows => engine::subpass::set_cloud_shadows(value.map(|v| v.round() as u32)),
+        Ours::FullResReflections => engine::subpass::set_full_res_reflections(value.map(|v| v != 0.0)),
+        Ours::HighlightsInReflections => engine::subpass::set_highlights_in_reflections(value.map(|v| v != 0.0)),
+        Ours::RtDenoiserQuality => engine::ultra::set_f10_rt_denoiser(value.map(|v| v.round() as u32)),
+        Ours::SunShadowResolution
+        | Ours::GlassBlurRefraction
+        | Ours::WakeDistance
+        | Ours::ScreenshotFolder
+        | Ours::AspectRatio
+        | Ours::Supersampling
+        | Ours::OutputResolution
+        | Ours::Vsync
+        | Ours::ImportProfile => {}
     }
 }
 
@@ -800,6 +862,15 @@ fn apply_profile_action(action: usize) -> Result<(), String> {
             ("water_refraction_quality", "default"),
             ("vram_budget_cap", "default"),
             ("stream_pool_budget", "default"),
+            ("sun_shadow_resolution", "default"),
+            ("bounced_light_detail", "default"),
+            ("gi_update_rate", "default"),
+            ("cloud_shadows", "default"),
+            ("full_res_reflections", "default"),
+            ("highlights_in_reflections", "default"),
+            ("rt_denoiser_quality", "default"),
+            ("glass_blur_refraction", "default"),
+            ("wake_distance", "default"),
         ],
         _ => &[],
     };
@@ -855,6 +926,15 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     tell(o);
     if def.target == Target::Ours(Ours::Vsync) {
         s.changed.push("sync_interval");
+        CHANGED.store(true, Release);
+    } else if def.target == Target::Ours(Ours::SunShadowResolution) {
+        s.changed.push("directional_shadow_quality");
+        CHANGED.store(true, Release);
+    } else if def.target == Target::Ours(Ours::GlassBlurRefraction) {
+        s.changed.push("alpha_transmission");
+        CHANGED.store(true, Release);
+    } else if def.target == Target::Ours(Ours::WakeDistance) {
+        s.changed.push("water_tessellation_quality");
         CHANGED.store(true, Release);
     } else if def.target.in_block() || def.target == Target::Upscaler {
         s.changed.push(def.key);
@@ -987,6 +1067,9 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let vsync_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::Vsync)).and_then(Opt::value);
+    let sun_res_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::SunShadowResolution)).and_then(Opt::value);
+    let glass_blur_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::GlassBlurRefraction)).and_then(Opt::value);
+    let wake_dist_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::WakeDistance)).and_then(Opt::value);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
@@ -997,10 +1080,16 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                 continue;
             }
             let own = *o.own.get_or_insert(was);
-            let requested = if o.def.key == "sync_interval" && o.value().is_none() {
-                vsync_override
-            } else {
+            let requested = if o.value().is_some() {
                 o.value()
+            } else {
+                match o.def.key {
+                    "sync_interval" => vsync_override,
+                    "directional_shadow_quality" => sun_res_override,
+                    "alpha_transmission" => glass_blur_override,
+                    "water_tessellation_quality" => wake_dist_override,
+                    _ => None,
+                }
             };
             let now = counts(o.def.key, requested, own).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
@@ -1116,6 +1205,9 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
             }
         }
     }
+    // Ensure Wave D3.7 sub-pass tables (`0x06B4_D760` & `.bss 0x0842_0D80`) are synchronized
+    // after CRT static init and right before RAGE runs `original()` (`VOL_INIT` / RT init).
+    engine::subpass::apply_before_settings_commit();
     // SAFETY: the engine's function, with its own arguments.
     let result = unsafe {
         let original: extern "system" fn(usize, *mut u8, u32) -> u64 = std::mem::transmute(ORIGINAL.load(Relaxed));
@@ -1149,15 +1241,24 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     let larger = changed.contains(&"upscaler");
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let vsync_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::Vsync)).and_then(Opt::value);
+    let sun_res_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::SunShadowResolution)).and_then(Opt::value);
+    let glass_blur_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::GlassBlurRefraction)).and_then(Opt::value);
+    let wake_dist_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::WakeDistance)).and_then(Opt::value);
     tell_distance(&s.opts, scale);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key)) || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
-        let requested = if key == "sync_interval" && o.value().is_none() {
-            vsync_override
-        } else {
+        let requested = if o.value().is_some() {
             o.value()
+        } else {
+            match key {
+                "sync_interval" => vsync_override,
+                "directional_shadow_quality" => sun_res_override,
+                "alpha_transmission" => glass_blur_override,
+                "water_tessellation_quality" => wake_dist_override,
+                _ => None,
+            }
         };
         let v = counts(key, requested, own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
@@ -1530,9 +1631,69 @@ mod tests {
             ("pause_idle", "90", Some(90.0)),
             ("dsp_gain", "150%", Some(1.5)),
             ("skip_intro", "all", Some(2.0)),
+            ("sun_shadow_resolution", "1280", Some(1.0)),
+            ("sun_shadow_resolution", "1536", Some(0.0)),
+            ("sun_shadow_resolution", "2048", Some(2.0)),
+            ("sun_shadow_resolution", "4096", Some(3.0)),
+            ("bounced_light_detail", "low", Some(0.0)),
+            ("bounced_light_detail", "ultra", Some(3.0)),
+            ("gi_update_rate", "50%", Some(1.0)),
+            ("gi_update_rate", "reduced 25%", Some(2.0)),
+            ("gi_update_rate", "fast", Some(3.0)),
+            ("cloud_shadows", "512", Some(512.0)),
+            ("cloud_shadows", "high", Some(1536.0)),
+            ("cloud_shadows", "2048", Some(2048.0)),
+            ("full_res_reflections", "on", Some(1.0)),
+            ("highlights_in_reflections", "on", Some(1.0)),
+            ("rt_denoiser_quality", "fast", Some(0.0)),
+            ("rt_denoiser_quality", "crisp", Some(1.0)),
+            ("rt_denoiser_quality", "raw", Some(3.0)),
+            ("glass_blur_refraction", "off", Some(0.0)),
+            ("glass_blur_refraction", "high", Some(2.0)),
+            ("wake_distance", "64m", Some(-1.0)),
+            ("wake_distance", "128m", Some(0.0)),
+            ("wake_distance", "256m ultra", Some(3.0)),
         ];
         for (key, text, want) in all {
             assert_eq!(meant(setting(key), text), want, "{key}={text}");
+        }
+    }
+
+    #[test]
+    fn wave_d37_block_bridged_knobs_write_exact_retail_csettings_fields() {
+        let mut all = opts("sun_shadow_resolution = 1536\nglass_blur_refraction = low\nwake_distance = 64m\n");
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let block = Block(bytes.as_mut_ptr());
+        // Seed Series S defaults: 0x4A0=1 (1280), 0x4F4=2 (high), 0x60C=0 (128m).
+        unsafe {
+            block.put(0x4A0, Kind::I32, 1.0);
+            block.put(0x4F4, Kind::I32, 2.0);
+            block.put(0x60C, Kind::I32, 0.0);
+        }
+        let mut s = State {
+            path: PathBuf::new(),
+            unread: None,
+            turned_off: None,
+            opts: all,
+            output: Some((1920, 1080)),
+            changed: Vec::new(),
+        };
+        unsafe {
+            applying(&mut s, block);
+            assert_eq!(block.get(0x4A0, Kind::I32), 0.0, "1536 must map to retail tier 0");
+            assert_eq!(block.get(0x4F4, Kind::I32), 0.0, "glass blur low must map to 0");
+            assert_eq!(block.get(0x60C, Kind::I32), -1.0, "wake 64m must map to -1");
+        }
+        // Live update via changing(): switch to 4096 / high / 256m ultra.
+        opt(&mut s.opts, "sun_shadow_resolution").select(Some(3)); // 4096 -> 3.0
+        opt(&mut s.opts, "glass_blur_refraction").select(Some(1)); // high -> 2.0
+        opt(&mut s.opts, "wake_distance").select(Some(4));         // 256m ultra -> 3.0
+        s.changed = vec!["directional_shadow_quality", "alpha_transmission", "water_tessellation_quality"];
+        unsafe {
+            changing(&mut s, block);
+            assert_eq!(block.get(0x4A0, Kind::I32), 3.0, "4096 must map to retail tier 3");
+            assert_eq!(block.get(0x4F4, Kind::I32), 2.0, "glass blur high must map to retail own 2");
+            assert_eq!(block.get(0x60C, Kind::I32), 3.0, "wake 256m ultra must map to 3");
         }
     }
 

@@ -75,11 +75,14 @@ const SR_SPATIAL: usize = 0x06B4_E030;
 const GI_SCREEN_WEIGHT: usize = 0x06B4_DC94;
 const GI_SCREEN_HYST: usize = 0x06B4_DC98;
 const GI_HYST1: usize = 0x06B4_DD94;
+const GI_RAD_BUDGET: usize = 0x06B4_DD98;
 const GI_HYST2: usize = 0x06B4_DD9C;
 const GI_ITERS: usize = 0x06B4_DE20;
 const GI_BATCH: usize = 0x06B4_DE24;
 const GI_HYST3: usize = 0x06B4_DE28;
+const STOCK_GI_ITERS: i32 = 1;
 const STOCK_GI_BATCH: u32 = 8;
+const STOCK_GI_RAD_BUDGET: u32 = 128;
 // RT local shadows.
 const LS_BLEND: usize = 0x06B5_31DC;
 const LS_BASE1: usize = 0x06B5_321C;
@@ -257,6 +260,168 @@ static DOUBLE_FREES: AtomicU32 = AtomicU32::new(0);
 static SPACING_DRIFT: AtomicU32 = AtomicU32::new(0);
 static SPACING_SAID: AtomicBool = AtomicBool::new(false);
 
+// Wave D3.7 F10 live RT denoiser & GI update rate controls (`u32::MAX` = default/stock).
+const F10_UNSET: u32 = u32::MAX;
+static F10_RT_DENOISER: AtomicU32 = AtomicU32::new(F10_UNSET);
+static F10_GI_RATE: AtomicU32 = AtomicU32::new(F10_UNSET);
+static F10_DENOISER_TOUCHED: AtomicBool = AtomicBool::new(false);
+static F10_GI_RATE_TOUCHED: AtomicBool = AtomicBool::new(false);
+static STOCK_SR_DENOISER: Mutex<Option<SrDenoiserState>> = Mutex::new(None);
+static STOCK_GI_RATE: Mutex<Option<(i32, u32, u32)>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SrDenoiserState {
+    denoise: u8,
+    spatial: i32,
+    cap1: i32,
+    cap2: i32,
+    ramp: f32,
+    min_blend: f32,
+    min_alpha2: [f32; 2],
+}
+
+/// Verified F10 `rt_denoiser_quality` tiers:
+/// `0` = Low (Fast), `1` = Medium (Crisp), `2` = High (Stock Default), `3` = Off (Raw).
+const fn f10_denoiser_state(tier: u32) -> SrDenoiserState {
+    match tier {
+        0 => SrDenoiserState {
+            denoise: 1,
+            spatial: 1,
+            cap1: 1,
+            cap2: 1,
+            ramp: 2.0,
+            min_blend: 0.25,
+            min_alpha2: [0.075, 0.15],
+        },
+        1 => SrDenoiserState {
+            denoise: 1,
+            spatial: 2,
+            cap1: 2,
+            cap2: 2,
+            ramp: 3.0,
+            min_blend: 0.15,
+            min_alpha2: [0.05, 0.10],
+        },
+        3 => SrDenoiserState {
+            denoise: 0,
+            spatial: 0,
+            cap1: 1,
+            cap2: 1,
+            ramp: 1.5,
+            min_blend: 0.30,
+            min_alpha2: [0.10, 0.20],
+        },
+        _ => SrDenoiserState {
+            denoise: 1,
+            spatial: 4,
+            cap1: 2,
+            cap2: 2,
+            ramp: 8.0,
+            min_blend: 0.05,
+            min_alpha2: STOCK_MIN_ALPHA2,
+        },
+    }
+}
+
+/// Verified F10 `gi_update_rate` tiers `(iters, batch, rad_budget)`:
+/// `0` = Every frame (stock 1/8/128), `1` = Reduced 50% (1/4/64),
+/// `2` = Reduced 25% (1/2/32), `3` = Fast (1/12/128).
+const fn f10_gi_rate_params(tier: u32) -> (i32, u32, u32) {
+    match tier {
+        1 => (1, 4, 64),
+        2 => (1, 2, 32),
+        3 => (1, 12, 128),
+        _ => (STOCK_GI_ITERS, STOCK_GI_BATCH, STOCK_GI_RAD_BUDGET),
+    }
+}
+
+/// Sets live F10 `rt_denoiser_quality` (`None` = default/stock, `0` = low, `1` = medium, `2` = high, `3` = off).
+pub(crate) fn set_f10_rt_denoiser(tier: Option<u32>) {
+    let val = tier.map_or(F10_UNSET, |t| t.min(3));
+    F10_RT_DENOISER.store(val, Relaxed);
+    let base = BASE.load(Relaxed);
+    if base != 0 && !TUNING.load(Relaxed) {
+        unsafe { apply_f10_rt_knobs(base) };
+        if Q3_READY.load(Relaxed) {
+            unsafe { write_q3_caps(base) };
+        }
+        tracing::info!(rt_denoiser = ?tier, "Wave D3.7: live F10 rt_denoiser_quality applied");
+    }
+}
+
+/// Sets live F10 `gi_update_rate` (`None` = default/stock, `0` = every frame, `1` = reduced 50%, `2` = reduced 25%, `3` = fast).
+pub(crate) fn set_f10_gi_update_rate(tier: Option<u32>) {
+    let val = tier.map_or(F10_UNSET, |t| t.min(3));
+    F10_GI_RATE.store(val, Relaxed);
+    let base = BASE.load(Relaxed);
+    if base != 0 && !TUNING.load(Relaxed) {
+        unsafe { apply_f10_rt_knobs(base) };
+        tracing::info!(gi_update_rate = ?tier, "Wave D3.7: live F10 gi_update_rate applied");
+    }
+}
+
+unsafe fn read_sr_denoiser_state(base: usize) -> SrDenoiserState {
+    unsafe {
+        SrDenoiserState {
+            denoise: read(base, SR_DENOISE),
+            spatial: read(base, SR_SPATIAL),
+            cap1: read(base, SR_CAP1),
+            cap2: read(base, SR_CAP2),
+            ramp: read(base, SR_RAMP),
+            min_blend: read(base, SR_MIN_BLEND),
+            min_alpha2: read(base, SR_MIN_ALPHA2),
+        }
+    }
+}
+
+unsafe fn write_sr_denoiser_state(base: usize, s: SrDenoiserState, rr_filters_off: bool) {
+    unsafe {
+        write(base, SR_DENOISE, s.denoise);
+        // Ray Reconstruction owns the spatial filter switch whenever active.
+        if !rr_filters_off {
+            write(base, SR_SPATIAL, s.spatial);
+        }
+        write(base, SR_CAP1, s.cap1);
+        write(base, SR_CAP2, s.cap2);
+        write(base, SR_RAMP, s.ramp);
+        write(base, SR_MIN_BLEND, s.min_blend);
+        write(base, SR_MIN_ALPHA2, s.min_alpha2);
+    }
+}
+
+unsafe fn apply_f10_rt_knobs(base: usize) {
+    let denoiser_opt = F10_RT_DENOISER.load(Relaxed);
+    if denoiser_opt != F10_UNSET {
+        F10_DENOISER_TOUCHED.store(true, Relaxed);
+        let rr_off = unsafe { filters_off(base) };
+        unsafe { write_sr_denoiser_state(base, f10_denoiser_state(denoiser_opt), rr_off) };
+    } else if F10_DENOISER_TOUCHED.swap(false, Relaxed) {
+        if let Some(stock) = *STOCK_SR_DENOISER.lock().unwrap_or_else(|e| e.into_inner()) {
+            let rr_off = unsafe { filters_off(base) };
+            unsafe { write_sr_denoiser_state(base, stock, rr_off) };
+        }
+    }
+
+    let gi_opt = F10_GI_RATE.load(Relaxed);
+    if gi_opt != F10_UNSET {
+        F10_GI_RATE_TOUCHED.store(true, Relaxed);
+        let (iters, batch, rad_budget) = f10_gi_rate_params(gi_opt);
+        unsafe {
+            write(base, GI_ITERS, iters);
+            write(base, GI_BATCH, batch);
+            write(base, GI_RAD_BUDGET, rad_budget);
+        }
+    } else if F10_GI_RATE_TOUCHED.swap(false, Relaxed) {
+        if let Some((iters, batch, rad_budget)) = *STOCK_GI_RATE.lock().unwrap_or_else(|e| e.into_inner()) {
+            unsafe {
+                write(base, GI_ITERS, iters);
+                write(base, GI_BATCH, batch);
+                write(base, GI_RAD_BUDGET, rad_budget);
+            }
+        }
+    }
+}
+
 fn at<T: Copy>(base: usize, rva: usize) -> *mut T {
     (base + rva) as *mut T
 }
@@ -389,7 +554,14 @@ unsafe fn sync_upscale(base: usize) {
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
             let tier: i32 = read(base, GI_TIER);
-            write(base, SR_UPSCALE, u8::from(tier != 3));
+            let want_upscale = if super::subpass::full_res_reflections_active() {
+                false
+            } else if super::subpass::half_res_reflections_forced() {
+                true
+            } else {
+                tier != 3
+            };
+            write(base, SR_UPSCALE, u8::from(want_upscale));
         }
     }
 }
@@ -452,6 +624,7 @@ pub(super) fn prepare_sr_reset() {
         if Q3_READY.load(Relaxed) {
             write_q3_row(base);
         }
+        super::subpass::apply_rt_table();
         sync_upscale(base);
     }
 }
@@ -482,6 +655,10 @@ unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
 /// Installs always-on Q3 guards, SR_RESET/SR_DESTROY hooks, and optional Experimental RT / live preset.
 pub(super) fn install(base: usize) {
     BASE.store(base, Relaxed);
+    *STOCK_SR_DENOISER.lock().unwrap_or_else(|e| e.into_inner()) = Some(unsafe { read_sr_denoiser_state(base) });
+    *STOCK_GI_RATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(unsafe {
+        (read(base, GI_ITERS), read(base, GI_BATCH), read(base, GI_RAD_BUDGET))
+    });
     let guarded = unsafe { guard_q3(base) };
     let upscale = unsafe { read::<u8>(base, SR_UPSCALE) };
     UPSCALE_OK.store(upscale == 1, Relaxed);
@@ -513,6 +690,7 @@ pub(super) fn install(base: usize) {
         tracing::info!("Prosecco GI budget: trial requires a live RT preset; using the ordinary radiance cache batch");
     }
     if m == 0 && !q2plus {
+        unsafe { apply_f10_rt_knobs(base) };
         tracing::info!(guarded, "RT Ultra: always-on Q3 guards active; experimental RT and live denoiser preset off");
         return;
     }
@@ -549,6 +727,8 @@ pub(super) fn install(base: usize) {
     if m != 0 {
         TUNING.store(true, Relaxed);
         tracing::info!(preset = NAMES[m as usize], "RT Ultra: live denoiser preset enabled (LARP_RT_ULTRA)");
+    } else {
+        unsafe { apply_f10_rt_knobs(base) };
     }
 }
 
@@ -577,7 +757,10 @@ fn gi_budget_tune(mut t: Tune, wanted: bool, beer_armed: bool) -> Tune {
 fn denoise_active_now() -> bool {
     // A reset must use the preset applied to the globals, even during SR fallback.
     // (And Max Ray Tracing leaves the passes that smooth out.)
-    mode() != 3 && WROTE.load(Relaxed) != 3 && !crate::render::raw::armed()
+    mode() != 3
+        && WROTE.load(Relaxed) != 3
+        && F10_RT_DENOISER.load(Relaxed) != 3
+        && !crate::render::raw::armed()
 }
 
 #[cfg(test)]
@@ -667,6 +850,7 @@ pub(super) fn frame() {
             tracing::info!(n, "RT Ultra: patched degenerate ultra reflection vector to finite range");
         }
         sync_upscale(base);
+        super::subpass::tick();
         let drift = probe_spacing_drift(base);
         if spacing_strike(drift.is_some(), &SPACING_DRIFT, &SPACING_SAID)
             && let Some((tier, row, live)) = drift
@@ -680,6 +864,7 @@ pub(super) fn frame() {
         }
     }
     if !TUNING.load(Relaxed) {
+        unsafe { apply_f10_rt_knobs(base) };
         return;
     }
     let (which, usual) = tune_for_mode(mode());
@@ -919,6 +1104,65 @@ mod tests {
                 write_globals(base, &stock);
                 assert_eq!(read_stock_globals(base), stock);
             }
+        }
+    }
+
+    #[test]
+    fn wave_d37_f10_rt_denoiser_and_gi_update_rate_apply_yield_and_revert() {
+        // Backing spanning GI_RAD_BUDGET (0x06B4_DD98) through SR_SPATIAL (0x06B4_E030).
+        let span_start = GI_RAD_BUDGET;
+        let span_words = (SR_SPATIAL - span_start) / 4 + 2;
+        let mut mem = vec![0u32; span_words];
+        let base = mem.as_mut_ptr() as usize - span_start;
+
+        // Populate retail stock values.
+        let stock_den = f10_denoiser_state(2);
+        unsafe {
+            write_sr_denoiser_state(base, stock_den, false);
+            write(base, GI_ITERS, STOCK_GI_ITERS);
+            write(base, GI_BATCH, STOCK_GI_BATCH);
+            write(base, GI_RAD_BUDGET, STOCK_GI_RAD_BUDGET);
+        }
+        *STOCK_SR_DENOISER.lock().unwrap_or_else(|e| e.into_inner()) = Some(stock_den);
+        *STOCK_GI_RATE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((STOCK_GI_ITERS, STOCK_GI_BATCH, STOCK_GI_RAD_BUDGET));
+
+        // 1. Apply Low (Fast) denoiser & Reduced 50% GI rate.
+        F10_RT_DENOISER.store(0, Relaxed);
+        F10_GI_RATE.store(1, Relaxed);
+        unsafe { apply_f10_rt_knobs(base) };
+        unsafe {
+            assert_eq!(read::<u8>(base, SR_DENOISE), 1);
+            assert_eq!(read::<i32>(base, SR_SPATIAL), 1);
+            assert_eq!(read::<i32>(base, SR_CAP1), 1);
+            assert_eq!(read::<f32>(base, SR_RAMP), 2.0);
+            assert_eq!(read::<f32>(base, SR_MIN_BLEND), 0.25);
+            assert_eq!(read::<i32>(base, GI_ITERS), 1);
+            assert_eq!(read::<u32>(base, GI_BATCH), 4);
+            assert_eq!(read::<u32>(base, GI_RAD_BUDGET), 64);
+        }
+
+        // 2. Ray Reconstruction (rr_filters_off=true) leaves SR_SPATIAL untouched.
+        unsafe { write(base, SR_SPATIAL, 0i32) };
+        unsafe { write_sr_denoiser_state(base, f10_denoiser_state(1), true) };
+        unsafe {
+            assert_eq!(read::<i32>(base, SR_SPATIAL), 0, "RR must retain control of SR_SPATIAL");
+            assert_eq!(read::<f32>(base, SR_RAMP), 3.0);
+        }
+
+        // 3. Off (Raw) denoiser marks denoise_active_now() == false.
+        F10_RT_DENOISER.store(3, Relaxed);
+        assert!(!denoise_active_now());
+
+        // 4. Reverting both to default restores exact retail stock.
+        F10_RT_DENOISER.store(F10_UNSET, Relaxed);
+        F10_GI_RATE.store(F10_UNSET, Relaxed);
+        unsafe { apply_f10_rt_knobs(base) };
+        unsafe {
+            assert_eq!(read_sr_denoiser_state(base), stock_den);
+            assert_eq!(read::<i32>(base, GI_ITERS), STOCK_GI_ITERS);
+            assert_eq!(read::<u32>(base, GI_BATCH), STOCK_GI_BATCH);
+            assert_eq!(read::<u32>(base, GI_RAD_BUDGET), STOCK_GI_RAD_BUDGET);
         }
     }
 }

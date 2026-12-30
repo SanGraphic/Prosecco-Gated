@@ -51,6 +51,9 @@ pub(crate) fn default_baseline(key: &str) -> &'static str {
         "frame_generator" => "dlss",
         "neural_rendering_scale" | "draw_scale" | "crowd_density" | "traffic_density" => "100%",
         "resolution" => "1920x1080",
+        "sun_shadow_resolution" => "1280",
+        "cloud_shadows" => "512",
+        "wake_distance" => "128m",
         _ => "off",
     }
 }
@@ -68,6 +71,10 @@ const TRACKED_KEYS: &[&str] = &[
     "texture_detail",
     "global_illumination_quality",
     "bounced_light_detail",
+    "sun_shadow_resolution",
+    "cloud_shadows",
+    "full_res_reflections",
+    "wake_distance",
     "ambient_lighting_quality",
     "hair_quality",
     "particle_lighting_quality",
@@ -317,6 +324,32 @@ fn cost_mib(key: &str, raw_value: &str, resolution: [u32; 2]) -> Option<i32> {
             let base = [40.0, 75.0, 120.0, 175.0][t];
             Some((base * res_scale).round() as i32)
         }
+        "sun_shadow_resolution" => match eff {
+            "1280" => Some(96),
+            "1536" => Some(130),
+            "2048" => Some(226),
+            "4096" => Some(386),
+            _ => None,
+        },
+        "cloud_shadows" => match eff {
+            "512" | "low" => Some(8),
+            "768" | "medium" => Some(18),
+            "1536" | "high" => Some(52),
+            "2048" | "ultra" => Some(88),
+            _ => None,
+        },
+        "full_res_reflections" => {
+            let on = switch_on(raw_value, false)?;
+            Some(if on { (115.0 * res_scale).round() as i32 } else { 0 })
+        }
+        "wake_distance" => match eff {
+            "64m" => Some(-12),
+            "128m" => Some(0),
+            "192m" => Some(18),
+            "256m" => Some(42),
+            "256m ultra" => Some(48),
+            _ => None,
+        },
         "ambient_lighting_quality" => {
             let t = quality_tier(raw_value, "medium")?;
             let base = [15.0, 35.0, 60.0, 95.0][t];
@@ -602,5 +635,13 @@ mod tests {
         assert_eq!(with_fg - base_1080, 290);
         let with_shadow_drop = estimated_total_mib(r1080, |k| (k == "directional_shadow_quality").then(|| "low".into()));
         assert_eq!(base_1080 - with_shadow_drop, 64);
+
+        // Wave D3.7 sub-pass VRAM delta calibration.
+        assert_eq!(delta_mib("sun_shadow_resolution", "1280", "2048", r1080), Some(130));
+        assert_eq!(delta_mib("sun_shadow_resolution", "1280", "1536", r1080), Some(34));
+        assert_eq!(delta_mib("cloud_shadows", "512", "1536", r1080), Some(44));
+        assert_eq!(delta_mib("full_res_reflections", "off", "on", r1080), Some(115));
+        assert_eq!(delta_mib("wake_distance", "128m", "64m", r1080), Some(-12));
+        assert_eq!(delta_mib("wake_distance", "128m", "256m", r1080), Some(42));
     }
 }

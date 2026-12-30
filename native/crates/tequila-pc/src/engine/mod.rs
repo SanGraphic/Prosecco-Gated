@@ -65,6 +65,7 @@ mod shared_shader;
 mod small;
 mod spins;
 mod split;
+pub(crate) mod subpass;
 mod tables;
 mod textures;
 pub mod threads;
@@ -193,6 +194,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     }
     cutscene_bars::install(base);
     ultra::install(base);
+    subpass::install(crate::title::BUILD, base);
     hair::install(base, image::BYTES);
     // SAFETY: by contract.
     unsafe { tree_quality::install(crate::title::BUILD, base) }?;

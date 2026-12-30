@@ -177,10 +177,48 @@ fn text(o: &Shown, pick: Pick) -> String {
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
         Some(i) if o.def.key == "directional_shadow_quality" => match o.def.choices[i].text {
-            "low" => "low (1280)".into(),
-            "medium" => "medium (1536)".into(),
+            // Retail rdata+0x63deff8 = [1536, 1280, 2048, 4096] (tier 1 is Series S 1280 default).
+            "low" => "low (1536)".into(),
+            "medium" => "medium (1280)".into(),
             "high" => "high (2048)".into(),
             "ultra" => "ultra (4096)".into(),
+            other => other.into(),
+        },
+        Some(i) if o.def.key == "sun_shadow_resolution" => match o.def.choices[i].text {
+            "1280" => "1280 (Series S)".into(),
+            other => other.into(),
+        },
+        Some(i) if o.def.key == "cloud_shadows" => match o.def.choices[i].text {
+            "512" => "512 (low)".into(),
+            "768" => "768 (medium)".into(),
+            "1536" => "1536 (high)".into(),
+            "2048" => "2048 (ultra)".into(),
+            other => other.into(),
+        },
+        Some(i) if o.def.key == "rt_denoiser_quality" => match o.def.choices[i].text {
+            "low" => "low (fast)".into(),
+            "medium" => "medium (crisp)".into(),
+            "high" => "high (stock)".into(),
+            "off" => "off (raw)".into(),
+            other => other.into(),
+        },
+        Some(i) if o.def.key == "glass_blur_refraction" => match o.def.choices[i].text {
+            "low" => "low (blur off)".into(),
+            "high" => "high (blur on)".into(),
+            other => other.into(),
+        },
+        Some(i) if o.def.key == "alpha_transmission" => match o.def.choices[i].text {
+            "low" => "low (blur off)".into(),
+            "medium" => "medium (blur on)".into(),
+            "high" => "high (blur on)".into(),
+            "ultra" => "ultra (clamped)".into(),
+            other => other.into(),
+        },
+        Some(i) if o.def.key == "water_tessellation_quality" => match o.def.choices[i].text {
+            "low" => "low (128m)".into(),
+            "medium" => "medium (192m)".into(),
+            "high" => "high (256m)".into(),
+            "ultra" => "ultra (256m+)".into(),
             other => other.into(),
         },
         Some(i) if o.def.key == "lens_flares_screen_res_div_exponent" => match o.def.choices[i].text {
@@ -858,6 +896,9 @@ mod tests {
         // Friendly hint formatting on partial UX upgrades preserves underlying choice keys.
         let dir_shadow = SETTINGS.iter().find(|s| s.key == "directional_shadow_quality").unwrap();
         let shown = Shown { def: dir_shadow, usual: "medium".into(), pick: Some(2), running: Some(2), fixed: None };
+        assert_eq!(text(&shown, Some(0)), "low (1536)");
+        assert_eq!(text(&shown, Some(1)), "medium (1280)");
         assert_eq!(text(&shown, Some(2)), "high (2048)");
+        assert_eq!(text(&shown, Some(3)), "ultra (4096)");
     }
 }

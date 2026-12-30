@@ -70,14 +70,15 @@ const KEPT_CAP_LARGE: u64 = 1536 << 20;
 /// `headroom_target` (frees up to `224 MiB` proactively without camera-turn mip thrash; collapses to `0 MiB`
 /// above `physical - 192 MiB`).
 const KEPT_SOFT_FLOOR_PRE_CLIFF: u64 = 32 << 20;
-/// Wave D3.2 / D3.1: GPU-only smart mip-0 pressure shedder constants (`LARP_FILES_MIP0_SHED=0` disables; `=1` forces ON).
-/// Auto-enabled strictly at the real PCIe cliff on `<= 6.5 GiB` GPUs (`5,856 MiB` activate / `5,680 MiB` release
-/// on 5,920 MiB RTX 4050), rate-limited to `15` frames (`0.5 s`) per pass so `worker.turn() -> trim()` can never
-/// self-trigger a feedback loop, and protecting bound handles below physical VRAM + recently promoted handles (`600 f`).
+/// Wave D3.1 / D3.5: GPU-only smart mip-0 pressure shedder constants (`LARP_FILES_MIP0_SHED=0` disables; `=1` forces ON).
+/// Auto-enabled strictly before the 5.85 GiB PCIe cliff on `<= 6.5 GiB` GPUs (`5,760 MiB` activate / `5,600 MiB` release
+/// on 5,920 MiB RTX 4050 — keeping healthy `<= 5,759 MiB` gameplay 0% active while preventing Q3/Q4 VRAM from hovering
+/// right on the `5,856+ MiB` WDDM spill line), rate-limited to `15` frames (`0.5 s`) per pass so `worker.turn() -> trim()`
+/// can never self-trigger a feedback loop, and protecting bound handles below physical VRAM + recently promoted handles (`600 f`).
 const MIP0_SHED_MAX_VRAM: u64 = 6_656 << 20;
-const MIP0_SHED_ACTIVATE_MAX: u64 = 5_860 << 20;
-const MIP0_SHED_HEADROOM_ACTIVATE: u64 = 64 << 20;
-const MIP0_SHED_RELEASE_HYSTERESIS: u64 = 176 << 20;
+const MIP0_SHED_ACTIVATE_MAX: u64 = 5_760 << 20;
+const MIP0_SHED_HEADROOM_ACTIVATE: u64 = 160 << 20;
+const MIP0_SHED_RELEASE_HYSTERESIS: u64 = 160 << 20;
 const MIP0_SHED_INTERVAL_FRAMES: u64 = 15;
 const MIP0_SHED_MIN_AGE_FRAMES: u64 = 300;
 const MIP0_SHED_PROMOTE_COOLDOWN_FRAMES: u64 = 600;
@@ -2666,15 +2667,15 @@ mod scheduling_tests {
         use super::super::files_tiles::tests::painted;
         use super::super::card::LocalVram;
 
-        // 1. Wave D3.1 PCIe-cliff hysteresis (5,856 MiB activate -> 5,680 MiB release on 5,920 MiB 6 GB GPU):
-        // MUST stay 0% active across normal healthy gameplay (5,550..5,855 MiB!), auto >6.5 GiB off, kill-switch off.
+        // 1. Wave D3.5 pre-cliff hysteresis (5,760 MiB activate -> 5,600 MiB release on 5,920 MiB 6 GB GPU):
+        // MUST stay 0% active across normal healthy gameplay (5,550..5,759 MiB!), auto >6.5 GiB off, kill-switch off.
         let phys = 5_920u64 << 20;
         let snap = |used_mb: u64| LocalVram { used: used_mb << 20, dxgi_budget: 5_152 << 20, physical: phys, headroom_target: 5_570 << 20 };
         assert!(!mip0_shed_step(false, snap(5_550), Mip0ShedMode::Auto));
-        assert!(!mip0_shed_step(false, snap(5_855), Mip0ShedMode::Auto));
-        assert!(mip0_shed_step(false, snap(5_856), Mip0ShedMode::Auto));
-        assert!(mip0_shed_step(true, snap(5_681), Mip0ShedMode::Auto));
-        assert!(!mip0_shed_step(true, snap(5_680), Mip0ShedMode::Auto));
+        assert!(!mip0_shed_step(false, snap(5_759), Mip0ShedMode::Auto));
+        assert!(mip0_shed_step(false, snap(5_760), Mip0ShedMode::Auto));
+        assert!(mip0_shed_step(true, snap(5_601), Mip0ShedMode::Auto));
+        assert!(!mip0_shed_step(true, snap(5_600), Mip0ShedMode::Auto));
         assert!(!mip0_shed_step(false, snap(6_100), Mip0ShedMode::Off));
         assert!(!mip0_shed_step(
             false,

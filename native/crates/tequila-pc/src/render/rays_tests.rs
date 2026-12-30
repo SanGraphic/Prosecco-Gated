@@ -447,3 +447,22 @@ fn narrowed_as_barriers_are_d3d12_valid_on_direct_and_compute_lists() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
+#[test]
+fn wave_d35_hf29_fast_trace_vs_fast_build_prebuild_and_d3d12_validity() {
+    assert_eq!(hf29_smart_flags_with(true, BOTTOM, 0xb, false, true, true), ALLOW_UPDATE | FAST_TRACE);
+    assert_eq!(hf29_smart_flags_with(true, BOTTOM, 0xb, true, true, true), ALLOW_UPDATE | FAST_TRACE | PERFORM_UPDATE);
+    assert_eq!(hf29_smart_flags_with(true, BOTTOM, 0xb, false, true, false), ALLOW_UPDATE | FAST_BUILD);
+    assert_eq!(hf29_smart_flags_with(true, BOTTOM, 0xb, true, true, false), ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE);
+    let Some((gpu, r)) = rays() else { return };
+    for tris in [100u32, 1000, 5000, 20_000] {
+        let g = triangles([NUMBERS_16, FLOATS_3], [tris * 3, tris + 2], 0x10, 0x20, 12);
+        let of = Inputs::new(BOTTOM, 0, 1, 0);
+        let s_0x9 = r.raw_sizes_with_flags(&of, &[g], ALLOW_UPDATE | FAST_BUILD);
+        let s_0x5 = r.raw_sizes_with_flags(&of, &[g], ALLOW_UPDATE | FAST_TRACE);
+        assert!(s_0x5[0] > 0 && s_0x5[1] > 0 && s_0x5[2] > 0);
+        assert!(s_0x9[0] > 0 && s_0x9[1] > 0 && s_0x9[2] > 0);
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}

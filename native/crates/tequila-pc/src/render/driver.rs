@@ -47,29 +47,36 @@ pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
     }
 }
 
-/// Asks that the driver compile no program anew beside the game: on NVIDIA's cards its threads for that take a part of three to six processors where the
-/// processor is the limit. `LARP_D3D_BG_WORK=0`: with every card; `1`: with none; `fixed`: it does not even measure them. Windows does that only where the
-/// PC is set up for developers, and all goes on as before where it is not. From Tequila's `host.rs` (GPL-3.0-or-later), there after larp-more-better v0.6.3.
+/// Asks that the driver compile no program anew beside the game (and on NVIDIA default / `fixed`, also disables
+/// runtime system profiling instrumentation via `DISABLE_PROFILING_BY_SYSTEM` so we never pay profiling hooks for
+/// disabled background recompiles): `LARP_D3D_BG_WORK=0`: background-work-only disable (`DISABLE_BACKGROUND_WORK`);
+/// `1`: driver default allowed; `fixed`: `DISABLE_PROFILING_BY_SYSTEM` on any GPU. Windows permits this only in
+/// developer mode, and all goes on as before where it is not. From Tequila's `host.rs` (GPL-3.0-or-later).
 pub(super) fn leaves_programs(device: &ID3D12Device, vendor: u32) {
     let asked = std::env::var("LARP_D3D_BG_WORK").ok();
     let Some(how) = left_alone(vendor == super::driver_profile::NVIDIA, asked.as_deref()) else { return };
     // SAFETY: a plain call; there is nothing to signal.
     let done = device.cast::<ID3D12Device6>().and_then(|d| unsafe { d.SetBackgroundProcessingMode(how, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) });
+    let kind = if how == D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM {
+        "no background compiles or system profiling"
+    } else {
+        "no background compiles"
+    };
     match done {
-        Ok(()) => tracing::info!("PC renderer: the driver compiles no programs anew beside the game (LARP_D3D_BG_WORK=1 lets it)"),
+        Ok(()) => tracing::info!("PC renderer: the driver compiles no programs anew beside the game ({kind}; LARP_D3D_BG_WORK=1 lets it)"),
         Err(why) => tracing::info!("PC renderer: the driver may compile programs anew beside the game: Windows forbids it only in developer mode ({why})"),
     }
 }
 
 fn left_alone(nvidia: bool, asked: Option<&str>) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
     let asked = asked.map(|v| v.trim().to_ascii_lowercase());
-    let off = match asked.as_deref() {
-        Some("1" | "on" | "true" | "yes") => false,
-        Some("0" | "off" | "false" | "no") => true,
-        _ => nvidia,
-    };
-    let fixed = asked.as_deref() == Some("fixed");
-    off.then_some(if fixed { D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM } else { D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK })
+    match asked.as_deref() {
+        Some("1" | "on" | "true" | "yes") => None,
+        Some("0" | "off" | "false" | "no") => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK),
+        Some("fixed") => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM),
+        _ if nvidia => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM),
+        _ => None,
+    }
 }
 
 /// Tells the driver that nothing it has found out about the programs while they ran is of use any more. By that it compiles some of them again, on two
@@ -428,12 +435,13 @@ mod tests {
     #[test]
     fn nvidias_driver_is_asked_to_leave_the_programs() {
         let (none, fixed) = (Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM));
-        assert_eq!([None, Some("1"), Some("0"), Some("fixed")].map(|said| left_alone(true, said)), [none, None, none, fixed]);
-        assert_eq!([None, Some("1"), Some(" Off "), Some("fixed")].map(|said| left_alone(false, said)), [None, None, none, None]);
-        // Whatever Windows says to it, the device goes on.
+        assert_eq!([None, Some("1"), Some("0"), Some("fixed")].map(|said| left_alone(true, said)), [fixed, None, none, fixed]);
+        assert_eq!([None, Some("1"), Some(" Off "), Some("fixed")].map(|said| left_alone(false, said)), [None, None, none, fixed]);
+        // Whatever Windows says to it, the device goes on cleanly with zero D3D12 debug complaints.
         let Some(gpu) = Gpu::get() else { return };
         leaves_programs(&gpu.device, crate::render::driver_profile::NVIDIA);
         assert_eq!(learnt_nothing(&gpu.device), Ok(()));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]

@@ -42,6 +42,17 @@ fn field_reclaim_on() -> bool {
     })
 }
 
+/// `LARP_FIELD_LOW_BLOCK=0`: reverts `Field` allocation to global best-fit across all backed blocks.
+/// Default ON minimizes the highest touched 2 MiB block first (`blocks_of(at, bytes).end`), then tightest-fit
+/// within that block, so high-address tail blocks drain to `pieces == 0` and unmap back to Windows cleanly.
+fn low_block_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FIELD_LOW_BLOCK")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 fn keep_frames_for(short: bool, over_budget: bool, reclaim: bool) -> u64 {
     if !reclaim {
         KEPT
@@ -114,13 +125,33 @@ fn blocks_of(at: u64, bytes: u64) -> std::ops::Range<usize> {
 }
 
 impl Books {
-    /// Addresses for a piece: the tightest place that is long enough and has memory already, else the first one.
+    /// Addresses for a piece: under Wave D3.5 (`LARP_FIELD_LOW_BLOCK=1`, default) minimizes the highest backed
+    /// 2 MiB block touched (`blocks_of(at, bytes).end`) and tie-breaks by tightest fit within that block so tail
+    /// blocks drain to `pieces == 0` instead of staying pinned by scattered small holes; else legacy global best-fit.
     fn addresses(&mut self, bytes: u64) -> Option<u64> {
+        self.addresses_with(bytes, low_block_on())
+    }
+
+    fn addresses_with(&mut self, bytes: u64, low_block: bool) -> Option<u64> {
         let fits = |(_, len): &(&u64, &u64)| **len >= bytes;
         let ready = |(at, _): &(&u64, &u64)| self.blocks.get(blocks_of(**at, bytes)).is_some_and(|b| b.iter().all(|b| b.heap.is_some()));
         // (Some thousands at the most, and few are taken in a frame.)
         let mut first = None;
-        let found = self.free.iter().filter(fits).inspect(|&place| _ = first.get_or_insert(place)).filter(ready).min_by_key(|(at, len)| (**len, **at));
+        let found = if low_block {
+            self.free
+                .iter()
+                .filter(fits)
+                .inspect(|&place| _ = first.get_or_insert(place))
+                .filter(ready)
+                .min_by_key(|(at, len)| (blocks_of(**at, bytes).end, **len, **at))
+        } else {
+            self.free
+                .iter()
+                .filter(fits)
+                .inspect(|&place| _ = first.get_or_insert(place))
+                .filter(ready)
+                .min_by_key(|(at, len)| (**len, **at))
+        };
         let (&at, &len) = found.or(first)?;
         self.free.remove(&at);
         if len > bytes {
@@ -567,6 +598,52 @@ mod tests {
         // Both `a` (64 KiB) and `b` (16 KiB) lie inside the backed first block; 8 KiB chooses `b` instead of splitting `a`.
         assert_eq!(f.take(8192).unwrap(), b);
         assert_eq!(f.take(65_536).unwrap(), a);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn wave_d35_low_block_first_packs_front_and_reclaims_tail_blocks() {
+        let Some(gpu) = Gpu::get() else { return };
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 16 << 20, false).expect("a field");
+        // Occupy block 0 with a 64 KiB chunk + tail fill, then allocate into block 1 with a 16 KiB chunk + tail fill.
+        let b0_hole = f.take(65_536).unwrap();
+        let _b0_fill = f.take(BLOCK - 65_536).unwrap();
+        let b1_hole = f.take(16_384).unwrap();
+        let b1_tail = f.take(16_384).unwrap();
+        assert_eq!(blocks_of(b0_hole, 65_536), 0..1);
+        assert_eq!(blocks_of(b1_hole, 16_384), 1..2);
+        assert_eq!(f.bytes().1, 2 * BLOCK);
+        // Free the 64 KiB hole in block 0 and the 16 KiB hole in block 1.
+        f.leave(b0_hole, 65_536, 1);
+        f.leave(b1_hole, 16_384, 1);
+        f.frame(1 + FRAMES);
+
+        // Under global best-fit (`low_block = false`), 8 KiB picks the tighter 16 KiB hole in block 1, pinning block 1!
+        {
+            let mut books = f.lock();
+            let legacy_at = books.addresses_with(8192, false).unwrap();
+            assert_eq!(legacy_at, b1_hole, "legacy global best-fit picks tighter tail block 1 hole");
+            books.join(legacy_at, 8192);
+            // Under Wave D3.5 (`low_block = true`), 8 KiB strictly prefers block 0 over block 1 even though block 1 is tighter!
+            let low_at = books.addresses_with(8192, true).unwrap();
+            assert_eq!(low_at, b0_hole, "low-block-first must pack block 0 ahead of tail block 1");
+            books.join(low_at, 8192);
+        }
+
+        // Now take 8 KiB via public `take()` under default ON (or respect LARP_FIELD_LOW_BLOCK=0) and free `b1_tail`.
+        let chosen = f.take(8192).unwrap();
+        f.leave(b1_tail, 16_384, 20);
+        // First tick retires `b1_tail` from `leaving` into `empty` (`since = 20 + FRAMES`); second tick ages it past `KEPT_OVER`.
+        f.frame_with_pressure(20 + FRAMES, true, true, true);
+        f.frame_with_pressure(20 + FRAMES + KEPT_OVER, true, true, true);
+        if low_block_on() {
+            assert_eq!(chosen, b0_hole, "default ON must keep tail block 1 unpinned");
+            assert_eq!(f.bytes().1, BLOCK, "tail block 1 must drain and reclaim back to 1 backed block");
+        } else {
+            assert_eq!(chosen, b1_hole, "LARP_FIELD_LOW_BLOCK=0 reverts to global best-fit");
+            assert_eq!(f.bytes().1, 2 * BLOCK, "global best-fit pins tail block 1");
+        }
+        f.mapper.settle();
         assert!(gpu.complaints().is_empty());
     }
 }

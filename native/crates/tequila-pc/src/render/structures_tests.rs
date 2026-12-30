@@ -334,7 +334,8 @@ fn wave_d29_hf29_smart_refit_and_static_file_compaction() {
     assert_eq!(s.hits()[0], hit(10000, 5.0, 1, 0.0));
     if guarded && smart {
         let initial = s.d.r.rays.at(dyn_va).unwrap().1.unwrap();
-        assert_eq!(initial.flags, ALLOW_UPDATE | 8);
+        let expected_flags = if crate::render::rays::hf29_fast_trace_on() { ALLOW_UPDATE | 4 } else { ALLOW_UPDATE | 8 };
+        assert_eq!(initial.flags, expected_flags);
         assert_eq!(initial.refit_streak, 0);
 
         let period = crate::render::rays::hf29_refit_period();
@@ -681,6 +682,57 @@ fn dynamic_packed_blas_reuses_unpacked_indices_and_update_scratch() {
     let got = s.hits();
     assert_eq!((got[0], got[1]), (hit(40000, 9.0, 2, 0.0), hit(40001, 10.0, 2, 2.0)));
 
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// Verifies Wave D3.5 tightly-sized `0xb` fallback (`0x5 -> 0x9`) preserves exact build-time flags on initial
+/// build AND every subsequent `PERFORM_UPDATE` refit (`0x29`) with zero D3D12 Debug Layer complaints.
+#[test]
+fn wave_d35_tight_room_falls_back_from_fast_trace_to_fast_build_cleanly() {
+    let Some(mut s) = Scene::new() else { return };
+    let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let (plain, numbers) = (HIGH + 0x100, HIGH + 0x400);
+    s.d.write(plain, &floats(&corners(0.0, 5.0)));
+    s.d.write(numbers, &[1 << 16, 2]);
+    let one = s.geometry([57, 6], [3, 3], 0, numbers, plain, 12);
+    let dyn_flags = ALLOW_UPDATE | ALLOW_COMPACTION | 8;
+    let guarded = s.d.r.rays.guarded(&Inputs::new(1, dyn_flags, 1, 0));
+    if !guarded || !crate::render::rays::smart_refit_on() || !crate::render::rays::hf29_fast_trace_on() {
+        return;
+    }
+    let list = s.d.m.take(56);
+    put(list, one);
+    let of = Inputs::new(1, dyn_flags, 1, list as u64);
+    let geoms = [crate::render::rays::Geometry(one)];
+    let s_0x9 = s.d.r.rays.raw_sizes_with_flags(&of, &geoms, ALLOW_UPDATE | 8);
+    let s_0x5 = s.d.r.rays.raw_sizes_with_flags(&of, &geoms, ALLOW_UPDATE | 4);
+    let rec = s.d.m.take(0x40);
+    put(rec + 0x20, 0usize);
+    put(rec + 0x28, of);
+    put(rec, s_0x9);
+    let va = s.d.r.rays.take(s_0x9[0]).expect("tight 0x9-sized slot");
+    // SAFETY: valid test record and destination VA.
+    unsafe { s.d.rec.build(&[rec], &[va], &[0]) };
+    s.top(&[(0.0, 1, va)]);
+    assert_eq!(s.hits()[0], hit(10000, 5.0, 1, 0.0));
+    let built = s.d.r.rays.at(va).unwrap().1.unwrap();
+    if s_0x5[0] > s_0x9[0] {
+        assert_eq!(built.flags, ALLOW_UPDATE | 8, "tight room must fall back from 0x5 to 0x9");
+    }
+    // Subsequent refits MUST keep matching `0x29` flags without D3D12 Debug Layer mismatch!
+    for step in 1..=3u16 {
+        let z = 5.0 + 0.5 * f32::from(step);
+        s.d.rec.end();
+        s.d.write(plain, &floats(&corners(0.0, z)));
+        // SAFETY: valid synchronized update.
+        unsafe { s.d.rec.build(&[rec], &[va], &[1]) };
+        s.top(&[(0.0, 1, va)]);
+        assert_eq!(s.hits()[0], hit(10000, z, 1, 0.0));
+        let updated = s.d.r.rays.at(va).unwrap().1.unwrap();
+        assert_eq!(updated.flags, built.flags);
+        assert_eq!(updated.refit_streak, step);
+    }
     s.d.rec.segment();
     s.d.quiet();
 }

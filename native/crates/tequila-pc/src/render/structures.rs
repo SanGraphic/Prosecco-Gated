@@ -2,7 +2,7 @@
 use super::super::fast::Map;
 pub(crate) use super::super::rays::rt_pool_stats;
 pub(super) use super::super::rays::structures_opt;
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, FAST_TRACE, Geometry, Inputs, MAX_GEOMETRIES, NOWHERE, PACKED_HEAD, Prebuild, Program as Step, SMALL_HEAD, TOP};
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, FAST_BUILD, FAST_TRACE, Geometry, Inputs, MAX_GEOMETRIES, NOWHERE, PACKED_HEAD, PERFORM_UPDATE, Prebuild, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
 
@@ -1247,6 +1247,12 @@ impl Recorder {
                 .checked_next_multiple_of(256)
                 .ok_or("V72_HF29 invalid scratch size")?;
             let result_floor = before.map_or(room, |b| b.compact_floor.max(room));
+            // Preserve exact build-time flags on refit if the initial build fell back from `0x5` to `0x9`.
+            if let Some(prev) = before
+                && prev.flags != initial_flags
+            {
+                flags_override = Some(prev.flags | PERFORM_UPDATE);
+            }
             ([result_floor, notes, cached_scratch], cached_scratch, true, notes)
         } else {
             // (Asked now: what the engine was told once may have been for fewer instances.)
@@ -1256,6 +1262,21 @@ impl Recorder {
             } else {
                 ask()
             };
+            // Wave D3.5 safety fallback: if a tightly-sized engine-dealt `0xb` slot has `room < sizes_0x5[0]`
+            // under `FAST_TRACE | ALLOW_UPDATE` (`0x5`), fall back cleanly to `FAST_BUILD | ALLOW_UPDATE` (`0x9`).
+            if guarded && smart_refit && initial_flags == (ALLOW_UPDATE | FAST_TRACE) && sizes[0] > room {
+                let fb_flags = ALLOW_UPDATE | FAST_BUILD;
+                let fb_sizes = if structures_opt() {
+                    let ask_fb = || all.sizes_with_flags(&job.of, geometries, fb_flags);
+                    self.spare.sizes.get(self.spare.opt2, job.of.kind, fb_flags, job.of.count, geometries, sum, ask_fb)
+                } else {
+                    all.sizes_with_flags(&job.of, geometries, fb_flags)
+                };
+                if fb_sizes[0] <= room {
+                    sizes = fb_sizes;
+                    flags_override = Some(fb_flags);
+                }
+            }
             if static_file {
                 let compact_flags = FAST_TRACE | ALLOW_COMPACTION;
                 let compact_sizes = if compact_flags == initial_flags {
@@ -1283,6 +1304,15 @@ impl Recorder {
                 room,
                 sizes,
             )?;
+            if again {
+                if let Some(prev) = before
+                    && prev.flags != initial_flags
+                {
+                    flags_override = Some(prev.flags | PERFORM_UPDATE);
+                } else if let Some(ov) = flags_override {
+                    flags_override = Some(ov | PERFORM_UPDATE);
+                }
+            }
             (sizes, if top { 0 } else { sizes[2] }, again, notes)
         };
 
@@ -1377,7 +1407,7 @@ impl Recorder {
             static_compact,
         };
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let built_flags = flags_override.unwrap_or(initial_flags);
+        let built_flags = flags_override.map_or(initial_flags, |f| f & !PERFORM_UPDATE);
         let new_refit_streak = if !top && again { refit_streak.saturating_add(1) } else { 0 };
         let is = Built {
             flags: built_flags,
@@ -2094,18 +2124,21 @@ mod d29_tests {
 
     #[test]
     fn wave_d29_hf29_smart_refit_period_and_killswitch() {
-        // 1. Initial build strips ALLOW_COMPACTION (`0xb -> 0x9`), refit produces `0x29`.
-        assert_eq!(rays::hf29_smart_flags(true, 1, 0xb, false, true), 0x9);
-        assert_eq!(rays::hf29_smart_flags(true, 1, 0xb, true, true), 0x29);
-        // 2. Kill-switch (`PROSECCO_HF29_SMART_REFIT=0` -> smart=false) reverts 100% to D2.8 (`0xb` / `0x29`).
-        assert_eq!(rays::hf29_smart_flags(true, 1, 0xb, false, false), 0xb);
-        assert_eq!(rays::hf29_smart_flags(true, 1, 0xb, true, false), 0x29);
+        // 1. Wave D3.5 default (`fast_trace=true`): strips ALLOW_COMPACTION & promotes `FAST_BUILD -> FAST_TRACE` (`0xb -> 0x5` / `0x25`).
+        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, false, true, true), 0x5);
+        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, true, true, true), 0x25);
+        // 2. `PROSECCO_HF29_FAST_TRACE=0` (`fast_trace=false`): keeps `0xb -> 0x9` / `0x29`.
+        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, false, true, false), 0x9);
+        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, true, true, false), 0x29);
+        // 3. Kill-switch (`PROSECCO_HF29_SMART_REFIT=0` -> smart=false) reverts 100% to D2.8 (`0xb` / `0x29`).
+        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, false, false, true), 0xb);
+        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, true, false, true), 0x29);
 
         let sizes = [8192, 4097, 1536];
-        let period = 64u16;
-        // 3. Refits 1..=64 succeed with `again = true` and update scratch, 65th forces clean full rebuild (`again = false`).
+        let period = 16u16;
+        // 4. Refits 1..=16 succeed with `again = true` and update scratch, 17th forces clean full rebuild (`again = false`).
         let mut streak = 0u16;
-        for step in 1..=64 {
+        for step in 1..=16 {
             assert_eq!(
                 hf29_smart_plan(true, true, true, true, false, streak, period, 8192, sizes),
                 Ok((true, 1536)),
@@ -2113,11 +2146,11 @@ mod d29_tests {
             );
             streak += 1;
         }
-        assert_eq!(streak, 64);
+        assert_eq!(streak, 16);
         assert_eq!(
             hf29_smart_plan(true, true, true, true, false, streak, period, 8192, sizes),
             Ok((false, 4352)),
-            "65th update must trigger periodic clean full rebuild"
+            "17th update must trigger periodic clean full rebuild"
         );
 
         // 4. Topology mismatch forces clean full rebuild even at streak=0.

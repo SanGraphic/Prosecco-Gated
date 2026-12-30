@@ -153,9 +153,9 @@ pub(crate) enum AliasMode {
 pub(crate) fn alias_mode_from(value: Option<&str>) -> AliasMode {
     match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => AliasMode::Off,
-        Some("pool" | "pool_only" | "5a") => AliasMode::PoolOnly,
+        Some("dry" | "v2_dry" | "v2dry" | "observe") => AliasMode::V2Dry,
         Some("1" | "on" | "v2" | "full" | "5b" | "alias") => AliasMode::V2,
-        _ => AliasMode::V2Dry,
+        _ => AliasMode::PoolOnly,
     }
 }
 
@@ -2270,10 +2270,11 @@ mod tests {
 
     #[test]
     fn alias_mode_env_parsing_covers_all_switches() {
-        assert_eq!(alias_mode_from(None), AliasMode::V2Dry);
-        assert_eq!(alias_mode_from(Some("")), AliasMode::V2Dry);
+        assert_eq!(alias_mode_from(None), AliasMode::PoolOnly);
+        assert_eq!(alias_mode_from(Some("")), AliasMode::PoolOnly);
         assert_eq!(alias_mode_from(Some("v2_dry")), AliasMode::V2Dry);
         assert_eq!(alias_mode_from(Some("dry")), AliasMode::V2Dry);
+        assert_eq!(alias_mode_from(Some("observe")), AliasMode::V2Dry);
         assert_eq!(alias_mode_from(Some("1")), AliasMode::V2);
         assert_eq!(alias_mode_from(Some("on")), AliasMode::V2);
         assert_eq!(alias_mode_from(Some("v2")), AliasMode::V2);

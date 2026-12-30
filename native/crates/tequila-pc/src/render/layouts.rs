@@ -1250,11 +1250,12 @@ impl Tracker {
             self.alias_owners.clear();
         }
         if self.carried {
+            let alias_v2_mode = self.alias.as_ref().is_some_and(|a| a.is_v2_mode());
             for state in self.states.values_mut() {
                 for i in 0..state.now.len() {
                     state.marks(state.now[i]);
                 }
-                if state.drawn && !self.alias_non_clear_writes.contains(&state.tex.id) {
+                if alias_v2_mode && state.drawn && !self.alias_non_clear_writes.contains(&state.tex.id) {
                     self.alias_non_clear_writes.push(state.tex.id);
                 }
             }

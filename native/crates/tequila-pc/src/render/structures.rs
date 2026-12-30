@@ -6,10 +6,14 @@ use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, FAST_TRACE
 use super::super::records;
 use super::*;
 
-/// Room for builds to work in, at first. A build that needs more gets it.
+/// Steady high-watermark ceiling for per-recorder RT `Bench` buffers (`32 MiB`).
+/// Only freak single-build spikes strictly above `BENCH` decay back down under default zero-churn mode.
 const BENCH: u64 = 32 << 20;
-/// Lower scratch floor used under elevated VRAM pressure (`> 5,000 MiB` or within `900 MiB` of physical VRAM)
-/// when `LARP_RT_BENCH_SHRINK` is active (Wave D3.3: tightened `8 MiB -> 4 MiB` so 10 active workers stay `<= 40 MiB`).
+/// Wave D3.4 zero-churn initial per-recorder RT `Bench` size (`16 MiB`, kill-switch `LARP_RT_BENCH_INIT_16=0` -> `32 MiB`).
+/// Low/medium workers stay permanently at `16 MiB` (saving `~64–96 MiB` vs `32 MiB`); heavy workers grow monotonically
+/// once to `32 MiB` and never oscillate (`0` runtime shrink/grow `CreateCommittedResource` churn).
+const BENCH_INIT: u64 = 16 << 20;
+/// Lower scratch floor used ONLY when opt-in `LARP_RT_BENCH_SHRINK=1` is explicitly enabled under VRAM pressure.
 const BENCH_PRESSURE_FLOOR: u64 = 4 << 20;
 /// Active low-demand shrink window under pressure (`60` frames = 2 s at 30 FPS).
 const BENCH_ACTIVE_SHRINK_FRAMES: usize = 60;
@@ -1129,13 +1133,17 @@ impl Recorder {
     }
 
     fn maybe_shrink_bench(&mut self) {
-        if !self.apart.is_empty() || self.bench.as_ref().is_none_or(|b| b.used != 0) {
+        let shrink_v2 = rays::bench_shrink_on();
+        // Wave D3.4 default zero-churn fast path: when opt-in shrinking is OFF, `16 MiB` and `32 MiB` benches
+        // stay monotonic permanently (0 reallocations, 0 VidMm teardown churn); only freak `> 32 MiB` spikes decay.
+        if !self.apart.is_empty()
+            || self.bench.as_ref().is_none_or(|b| b.used != 0 || (!shrink_v2 && b.bytes <= BENCH))
+        {
             return;
         }
         let frame_now = self.shared().rays.frame_now();
         let pressure = local_vram_pressure_elevated();
         let over_phys = crate::render::card::physical_overflow_bytes() > 0;
-        let shrink_v2 = rays::bench_shrink_on();
         let floor = if shrink_v2 { BENCH_PRESSURE_FLOOR } else { BENCH };
         let action = {
             let Some(b) = self.bench.as_mut() else { return };
@@ -1579,8 +1587,11 @@ impl Recorder {
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let base = if rays::bench_shrink_on() && local_vram_pressure_elevated() {
+            let shrink_v2 = rays::bench_shrink_on();
+            let base = if shrink_v2 && local_vram_pressure_elevated() {
                 BENCH_PRESSURE_FLOOR
+            } else if rays::bench_init_16_on() {
+                BENCH_INIT
             } else {
                 BENCH
             };
@@ -1589,7 +1600,7 @@ impl Recorder {
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
             let now = r.rays.frame_now();
-            let floor = if rays::bench_shrink_on() { BENCH_PRESSURE_FLOOR } else { BENCH };
+            let floor = if shrink_v2 { BENCH_PRESSURE_FLOOR } else { BENCH };
             let window = match self.bench.take() {
                 Some(old) => {
                     let mut w = old.window;
@@ -2214,5 +2225,37 @@ mod d29_tests {
             mid.advance_frame_with(f, retained, BENCH_PRESSURE_FLOOR);
         }
         assert_eq!(mid.shrink_action(retained, true, false, true), BenchAction::Shrink(8 << 20));
+    }
+
+    #[test]
+    fn wave_d34_bench_opt_in_shrink_and_monotonic_16m_init() {
+        // 1. `LARP_RT_BENCH_SHRINK` is strictly opt-in OFF by default (zero runtime realloc churn).
+        assert!(!rays::bench_shrink_from(None));
+        assert!(!rays::bench_shrink_from(Some("")));
+        assert!(!rays::bench_shrink_from(Some("0")));
+        assert!(!rays::bench_shrink_from(Some("off")));
+        assert!(rays::bench_shrink_from(Some("1")));
+        assert!(rays::bench_shrink_from(Some("on")));
+        assert!(rays::bench_shrink_from(Some("true")));
+        assert!(rays::bench_shrink_from(Some("yes")));
+        assert_eq!(BENCH_INIT, 16 << 20);
+
+        // 2. With shrink_v2=false (default), neither 16 MiB nor 32 MiB EVER shrinks or releases under any VRAM pressure.
+        let mut w16 = BenchWindow::new(0);
+        for f in 1..=600 {
+            w16.advance_frame_with(f, BENCH_INIT, BENCH);
+            assert_eq!(w16.shrink_action(BENCH_INIT, true, true, false), BenchAction::Keep);
+        }
+        let mut w32 = BenchWindow::new(0);
+        for f in 1..=600 {
+            w32.advance_frame_with(f, BENCH, BENCH);
+            assert_eq!(w32.shrink_action(BENCH, true, true, false), BenchAction::Keep);
+        }
+        // 3. Only freak > 32 MiB spikes (e.g. 64 MiB) still decay once back to 32 MiB after 300 excess frames.
+        let mut w64 = BenchWindow::new(0);
+        for f in 1..=300 {
+            w64.advance_frame_with(f, 64 << 20, BENCH);
+        }
+        assert_eq!(w64.shrink_action(64 << 20, true, true, false), BenchAction::Shrink(BENCH));
     }
 }

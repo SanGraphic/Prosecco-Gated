@@ -124,22 +124,36 @@ const POST_BOOT_MODAL_MIN_BYTES: u64 = 4 << 20;
 const COLD_RTDS_MIN_BYTES: u64 = 1 << 20;
 const COLD_RTDS_SWEEP_PERIOD: u64 = 60;
 const COLD_RTDS_MAX_REPROMOTES: u8 = 2;
-/// Wave D3.2 (`P4`): 3x exponential idle backoff after the first repromote (`600f -> 1,800f`, modal `300f -> 900f`)
-/// plus largest-first per-sweep burst cap (`<= 8` targets/sweep) to break 30-target WDDM ping-pong bursts.
+/// Wave D3.2/D3.4 (`P4`): size-tiered cold RT/DS policy + 3x exponential idle backoff + per-sweep burst cap (`<= 8`).
+/// - Modal (`>= 16 MiB` or `>= 2560x1440`): `300f` (10 s) -> `900f` after 1st repromote, max `2` repromotes.
+/// - Medium (`4–16 MiB`): `900f` (30 s, or `600f` over physical VRAM) -> `3x` backoff, max `2` repromotes.
+/// - Small (`1–4 MiB`): `1,800f` (60 s) -> permanent `HIGH` after `1` repromote (kills `+28 dem / +24 prom` bursts!).
+/// - Over-budget trigger margin (`128 MiB`): skips false-trigger sweeps barely above DXGI budget (`5,159–5,261 MB`).
+const COLD_RTDS_MED_MIN_BYTES: u64 = 4 << 20;
+const COLD_RTDS_MED_FRAMES: u64 = 900;
+const COLD_RTDS_SMALL_FRAMES: u64 = 1800;
+const COLD_RTDS_SMALL_MAX_REPROMOTES: u8 = 1;
+const COLD_RTDS_MIN_OVER_BUDGET: u64 = 128 << 20;
 const COLD_RTDS_REPROMOTE_BACKOFF_MULT: u64 = 3;
 const COLD_RTDS_MAX_DEMOTE_PER_SWEEP: usize = 8;
 
-/// Wave D3.2/D3.3 (`P3`): Bounded standalone committed RT/DS recycle cache (`1–16 MiB` single-sample retired targets)
-/// eliminating repeated mid-play `CreateCommittedResource3` stalls (e.g. `1920x1088` 8 MiB film RTs hitting 12–45 ms).
+/// Wave D3.2/D3.3/D3.4 (`P3`): 3-tier pressure-aware standalone committed RT/DS recycle cache (`1–16 MiB` single-sample
+/// retired targets) eliminating repeated mid-play `CreateCommittedResource3` stalls (`1920x1088` 8 MiB film RTs, etc.):
+/// - Healthy (`<= physical VRAM`): `6` entries / `32 MiB` / `3` per key / `3,600f` (`120 s` TTL).
+/// - Mild over-physical (`<= +128 MiB`): `2` entries / `20 MiB` (holds a full double-buffered pair of `1920x1088` film
+///   RTs without mutual eviction) / `2` per key / `1,200f` (`40 s` TTL).
+/// - Severe over-physical (`> +128 MiB`, i.e. `> 6,048 MiB` on 6 GB): immediate async drain to `0 MiB`.
 const RECYCLE_MIN_BYTES: u64 = 1 << 20;
 const RECYCLE_MAX_BYTES_ONE: u64 = 16 << 20;
-const RECYCLE_CAP_ENTRIES: usize = 4;
+const RECYCLE_CAP_ENTRIES: usize = 6;
 const RECYCLE_CAP_BYTES: u64 = 32 << 20;
-const RECYCLE_MAX_PER_KEY: usize = 2;
-const RECYCLE_TTL_FRAMES: u64 = 360;
+const RECYCLE_MAX_PER_KEY: usize = 3;
+const RECYCLE_TTL_FRAMES: u64 = 3600;
 const RECYCLE_CAP_ENTRIES_OVER: usize = 2;
-const RECYCLE_CAP_BYTES_OVER: u64 = 16 << 20;
-const RECYCLE_TTL_FRAMES_OVER: u64 = 180;
+const RECYCLE_CAP_BYTES_OVER: u64 = 20 << 20;
+const RECYCLE_MAX_PER_KEY_OVER: usize = 2;
+const RECYCLE_TTL_FRAMES_OVER: u64 = 1200;
+const RECYCLE_DRAIN_OVER_PHYS: u64 = 128 << 20;
 
 #[inline]
 fn cold_rtds_idle_frames(phys_overflow_bytes: u64) -> u64 {
@@ -147,13 +161,45 @@ fn cold_rtds_idle_frames(phys_overflow_bytes: u64) -> u64 {
 }
 
 #[inline]
-fn cold_rtds_target_idle(base_idle: u64, is_modal: bool, repromotes: u8, backoff_on: bool) -> u64 {
-    let first = if is_modal { base_idle.min(COLD_MODAL_RTDS_FRAMES) } else { base_idle };
-    if backoff_on && repromotes == 1 {
-        first.saturating_mul(COLD_RTDS_REPROMOTE_BACKOFF_MULT)
+fn cold_rtds_pressure_due(over_budget_bytes: u64, phys_overflow_bytes: u64, backoff_on: bool) -> bool {
+    if backoff_on {
+        phys_overflow_bytes > 0 || over_budget_bytes >= COLD_RTDS_MIN_OVER_BUDGET
     } else {
-        first
+        over_budget_bytes > 0
     }
+}
+
+#[inline]
+fn cold_rtds_tier_idle(
+    base_idle: u64,
+    bytes: u64,
+    is_modal: bool,
+    over_phys: bool,
+    repromotes: u8,
+    backoff_on: bool,
+) -> Option<u64> {
+    if !backoff_on {
+        return (repromotes < COLD_RTDS_MAX_REPROMOTES)
+            .then(|| if is_modal { base_idle.min(COLD_MODAL_RTDS_FRAMES) } else { base_idle });
+    }
+    if is_modal {
+        if repromotes >= COLD_RTDS_MAX_REPROMOTES {
+            return None;
+        }
+        let first = base_idle.min(COLD_MODAL_RTDS_FRAMES);
+        return Some(if repromotes == 1 { first.saturating_mul(COLD_RTDS_REPROMOTE_BACKOFF_MULT) } else { first });
+    }
+    if bytes < COLD_RTDS_MED_MIN_BYTES {
+        if repromotes >= COLD_RTDS_SMALL_MAX_REPROMOTES {
+            return None;
+        }
+        return Some(base_idle.max(COLD_RTDS_SMALL_FRAMES));
+    }
+    if repromotes >= COLD_RTDS_MAX_REPROMOTES {
+        return None;
+    }
+    let first = if over_phys { base_idle } else { base_idle.max(COLD_RTDS_MED_FRAMES) };
+    Some(if repromotes == 1 { first.saturating_mul(COLD_RTDS_REPROMOTE_BACKOFF_MULT) } else { first })
 }
 
 /// Kill-switch for Wave D3.2 W8 cold RT/DS 3x backoff & per-sweep burst cap (`LARP_COLD_RTDS_BACKOFF=0` disables).
@@ -1445,11 +1491,13 @@ unsafe impl Sync for CommittedRecycleCache {}
 
 impl CommittedRecycleCache {
     #[inline]
-    fn limits(over_phys: bool) -> (usize, u64, u64) {
-        if over_phys {
-            (RECYCLE_CAP_ENTRIES_OVER, RECYCLE_CAP_BYTES_OVER, RECYCLE_TTL_FRAMES_OVER)
+    fn limits(phys_overflow_bytes: u64) -> (usize, u64, u64, usize) {
+        if phys_overflow_bytes > RECYCLE_DRAIN_OVER_PHYS {
+            (0, 0, 0, 0)
+        } else if phys_overflow_bytes > 0 {
+            (RECYCLE_CAP_ENTRIES_OVER, RECYCLE_CAP_BYTES_OVER, RECYCLE_TTL_FRAMES_OVER, RECYCLE_MAX_PER_KEY_OVER)
         } else {
-            (RECYCLE_CAP_ENTRIES, RECYCLE_CAP_BYTES, RECYCLE_TTL_FRAMES)
+            (RECYCLE_CAP_ENTRIES, RECYCLE_CAP_BYTES, RECYCLE_TTL_FRAMES, RECYCLE_MAX_PER_KEY)
         }
     }
 
@@ -1461,15 +1509,22 @@ impl CommittedRecycleCache {
         Some((entry.resource, entry.bytes))
     }
 
-    fn try_park(&self, key: RecycleKey, resource: ID3D12Resource, bytes: u64, frame: u64, over_phys: bool) -> (bool, Vec<ID3D12Resource>) {
-        let (max_entries, max_bytes, _) = Self::limits(over_phys);
-        if bytes > max_bytes || max_entries == 0 {
+    fn try_park(
+        &self,
+        key: RecycleKey,
+        resource: ID3D12Resource,
+        bytes: u64,
+        frame: u64,
+        phys_overflow_bytes: u64,
+    ) -> (bool, Vec<ID3D12Resource>) {
+        let (max_entries, max_bytes, _, max_per_key) = Self::limits(phys_overflow_bytes);
+        if bytes > max_bytes || max_entries == 0 || max_per_key == 0 {
             return (false, vec![resource]);
         }
         let mut evicted = Vec::new();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let same_key = inner.entries.iter().filter(|e| e.key == key).count();
-        if same_key >= RECYCLE_MAX_PER_KEY
+        if same_key >= max_per_key
             && let Some(idx) = inner.entries.iter().position(|e| e.key == key)
             && let Some(old) = inner.entries.remove(idx)
         {
@@ -1486,12 +1541,16 @@ impl CommittedRecycleCache {
         (true, evicted)
     }
 
-    fn sweep(&self, frame: u64, over_phys: bool) -> Vec<ID3D12Resource> {
-        let (max_entries, max_bytes, ttl) = Self::limits(over_phys);
+    fn sweep(&self, frame: u64, phys_overflow_bytes: u64) -> Vec<ID3D12Resource> {
+        let (max_entries, max_bytes, ttl, _) = Self::limits(phys_overflow_bytes);
         let mut evicted = Vec::new();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.entries.is_empty() {
             return evicted;
+        }
+        if max_entries == 0 || max_bytes == 0 {
+            inner.total_bytes = 0;
+            return inner.entries.drain(..).map(|e| e.resource).collect();
         }
         let mut kept = VecDeque::with_capacity(inner.entries.len());
         let mut bytes = 0u64;
@@ -1551,8 +1610,8 @@ impl RecycleSink {
             return vec![resource];
         }
         let now = self.frame.load(Relaxed);
-        let over_phys = card::physical_overflow_bytes() > 0;
-        let (parked, evicted) = self.recycle.try_park(key, resource, bytes, now, over_phys);
+        let phys_overflow = card::physical_overflow_bytes();
+        let (parked, evicted) = self.recycle.try_park(key, resource, bytes, now, phys_overflow);
         if parked {
             self.parked_rtds.fetch_add(1, Relaxed);
         }
@@ -2079,7 +2138,24 @@ impl Textures {
                     if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
                         casts = Cow::Borrowed(&[]);
                         used = family(format);
-                        made = create(used, flags, &[]);
+                        if rtds_recycle_on()
+                            && title.mips != 0
+                            && info.SizeInBytes >= RECYCLE_MIN_BYTES
+                            && info.SizeInBytes <= RECYCLE_MAX_BYTES_ONE
+                            && let Some((r, b)) = self.recycle_sink.recycle.try_take(RecycleKey {
+                                title,
+                                used_format: used,
+                                flags,
+                                has_casts: false,
+                            })
+                        {
+                            self.counts.recycled_rtds.fetch_add(1, Relaxed);
+                            placed_bytes = b;
+                            from_recycle = true;
+                            made = Ok(Some(r));
+                        } else {
+                            made = create(used, flags, &[]);
+                        }
                     }
                     match made {
                         Ok(Some(r)) => r,
@@ -2789,32 +2865,33 @@ impl Textures {
         }
     }
 
-    /// Demotes standalone committed RT/DS targets (`>= COLD_RTDS_MIN_BYTES`) untouched for at least `min_idle_frames`
-    /// from `HIGH` to `MINIMUM` priority so WDDM evicts cold targets (e.g. closed 4K pause-map / cutscene / photo RTs)
-    /// ahead of `LOW`-priority streamed world textures and active `HIGH` render targets.
-    /// Targets re-promoted once back off 3x (`600f -> 1,800f`, modal `300f -> 900f`) under `LARP_COLD_RTDS_BACKOFF`
-    /// and are skipped permanently after `>= COLD_RTDS_MAX_REPROMOTES` repromotes; sweeps cap at the `8` largest targets.
+    /// Demotes cold standalone committed RT/DS targets (`>= COLD_RTDS_MIN_BYTES`) from `HIGH` to `MINIMUM` priority
+    /// using Wave D3.4 size-tiered idle windows & repromote limits (`LARP_COLD_RTDS_BACKOFF=0` reverts to flat 600f):
+    /// - Modal (`>= 16 MiB` or `>= 2560x1440`): `300f -> 900f` (3x backoff), max `2` repromotes.
+    /// - Medium (`4–16 MiB`): `900f` (`600f` over physical) `-> 2,700f` (`1,800f`), max `2` repromotes.
+    /// - Small (`1–4 MiB`): `1,800f`, permanent `HIGH` after `1` repromote; sweeps cap at `<= 8` largest targets.
     fn demote_cold_rtds(&self, now: u64, min_idle_frames: u64) -> usize {
-        self.demote_cold_rtds_with(now, min_idle_frames, cold_rtds_backoff_on())
+        self.demote_cold_rtds_with(now, min_idle_frames, card::physical_overflow_bytes() > 0, cold_rtds_backoff_on())
     }
 
-    fn demote_cold_rtds_with(&self, now: u64, min_idle_frames: u64, backoff_on: bool) -> usize {
+    fn demote_cold_rtds_with(&self, now: u64, min_idle_frames: u64, over_phys: bool, backoff_on: bool) -> usize {
         let mut candidates: Vec<(Arc<Tex>, u64)> = {
             let live = self.live.read().unwrap_or_else(|e| e.into_inner());
             live.by_object
                 .values()
                 .filter_map(|t| {
+                    if t._placed.is_some()
+                        || t._rtds_lease.is_some()
+                        || t.flags & (TARGET | DEPTH) == 0
+                        || t.bytes < COLD_RTDS_MIN_BYTES
+                        || t.residency_low.load(Relaxed)
+                    {
+                        return None;
+                    }
                     let repromotes = t.repromote_count.load(Relaxed);
                     let is_modal = t.bytes >= COLD_MODAL_MIN_BYTES || t.title.width >= 2560 || t.title.height >= 1440;
-                    let needed = cold_rtds_target_idle(min_idle_frames, is_modal, repromotes, backoff_on);
-                    (t._placed.is_none()
-                        && t._rtds_lease.is_none()
-                        && t.flags & (TARGET | DEPTH) != 0
-                        && t.bytes >= COLD_RTDS_MIN_BYTES
-                        && !t.residency_low.load(Relaxed)
-                        && repromotes < COLD_RTDS_MAX_REPROMOTES
-                        && now.saturating_sub(t.last_used.load(Relaxed)) >= needed)
-                        .then(|| (t.clone(), needed))
+                    let needed = cold_rtds_tier_idle(min_idle_frames, t.bytes, is_modal, over_phys, repromotes, backoff_on)?;
+                    (now.saturating_sub(t.last_used.load(Relaxed)) >= needed).then(|| (t.clone(), needed))
                 })
                 .collect()
         };
@@ -2914,7 +2991,7 @@ impl Textures {
             let min_age = if card::short() { Duration::from_millis(1500) } else { Duration::from_secs(5) };
             let (rtds_gone, _) = self.alias.take_trimmed_empties(min_age, 1);
             gone.extend(rtds_gone);
-            let recycle_evicted = self.recycle_sink.recycle.sweep(now, card::physical_overflow_bytes() > 0);
+            let recycle_evicted = self.recycle_sink.recycle.sweep(now, card::physical_overflow_bytes());
             if let Some(drops) = &self.drops {
                 drops.release_heaps(gone);
                 drops.release_plain(recycle_evicted);
@@ -2937,12 +3014,13 @@ impl Textures {
                 self.apply_alias_repack(&placements, &slab_sizes);
             }
         }
+        let phys_overflow = card::physical_overflow_bytes();
         if cold_rtds_demote_on()
             && card::residency_priority_on()
             && now.is_multiple_of(COLD_RTDS_SWEEP_PERIOD)
-            && card::over_budget_bytes() > 0
+            && cold_rtds_pressure_due(card::over_budget_bytes(), phys_overflow, cold_rtds_backoff_on())
         {
-            let min_idle = cold_rtds_idle_frames(card::physical_overflow_bytes());
+            let min_idle = cold_rtds_idle_frames(phys_overflow);
             self.demote_cold_rtds(now, min_idle);
             self.alias.demote_cold_slabs(now, min_idle);
         }
@@ -3524,7 +3602,8 @@ mod tests {
         let cold_rt = all.of(0xC002, &cold_rt_shape).expect("cold rt");
         let hot_rt = all.of(0xC003, &hot_rt_shape).expect("hot rt");
         assert!(cold_rt.bytes >= COLD_RTDS_MIN_BYTES && !cold_rt.residency_low.load(Relaxed));
-        all.frame.fetch_add(COLD_RTDS_FRAMES + 10, Relaxed);
+        let first_idle = cold_rtds_tier_idle(COLD_RTDS_FRAMES, cold_rt.bytes, false, false, 0, cold_rtds_backoff_on()).unwrap();
+        all.frame.fetch_add(first_idle + 10, Relaxed);
         let now_after = all.current_frame();
         // Touch `hot_rt` via `get()` so only `cold_rt` is stale.
         assert!(all.get(0xC003).is_some());
@@ -3539,18 +3618,18 @@ mod tests {
         assert!(!cold_rt.residency_low.load(Acquire), "reused cold_rt must atomically promote back to HIGH");
         assert_eq!(all.counts.promoted_rtds.load(Relaxed), 1);
         assert_eq!(cold_rt.repromote_count.load(Relaxed), 1);
-        // Wave D2.7.0 hysteresis + Wave D3.2 Pillar 4 (`3×` exponential backoff on 1st repromote):
-        // when `LARP_COLD_RTDS_BACKOFF` is enabled, a 2nd demote requires `3 * COLD_RTDS_FRAMES` (1,800f);
+        // Wave D2.7.0 hysteresis + Wave D3.2/D3.4 Pillar 4 (`3×` exponential backoff on 1st repromote):
+        // when `LARP_COLD_RTDS_BACKOFF` is enabled, a 2nd demote requires `3 * first_idle` (2,700f for medium under phys);
         // after 2 repromotes (`COLD_RTDS_MAX_REPROMOTES`), the periodically-touched RT becomes permanently exempt.
-        let second_idle = cold_rtds_target_idle(COLD_RTDS_FRAMES, false, 1, cold_rtds_backoff_on());
+        let second_idle = cold_rtds_tier_idle(COLD_RTDS_FRAMES, cold_rt.bytes, false, false, 1, cold_rtds_backoff_on()).unwrap();
         if cold_rtds_backoff_on() {
-            all.frame.fetch_add(COLD_RTDS_FRAMES + 10, Relaxed);
+            all.frame.fetch_add(first_idle + 10, Relaxed);
             let now_mid = all.current_frame();
             assert!(all.get(0xC003).is_some());
-            assert_eq!(all.demote_cold_rtds(now_mid, COLD_RTDS_FRAMES), 0, "D3.2 3x backoff must prevent premature 2nd demote at 610f");
-            all.frame.fetch_add(second_idle - COLD_RTDS_FRAMES, Relaxed);
+            assert_eq!(all.demote_cold_rtds(now_mid, COLD_RTDS_FRAMES), 0, "D3.4 3x backoff must prevent premature 2nd demote");
+            all.frame.fetch_add(second_idle - first_idle, Relaxed);
         } else {
-            all.frame.fetch_add(COLD_RTDS_FRAMES + 10, Relaxed);
+            all.frame.fetch_add(first_idle + 10, Relaxed);
         }
         let now2 = all.current_frame();
         assert!(all.get(0xC003).is_some());
@@ -3779,25 +3858,26 @@ mod tests {
 
         let Some(gpu) = Gpu::get() else { return };
         let all = Textures::with_async_drop(&gpu.device, true).unwrap();
-        // 1. Standalone 2x MSAA committed RT target demotes after 600 idle frames when over physical, promotes on touch,
-        // and becomes permanently immune after 2 repromotes (Wave D2.8a: reverted 300 -> 600 to prevent repromote churn).
+        // 1. Standalone 2x MSAA committed RT target (`4 MiB`, medium tier) demotes after 600 idle frames when over physical,
+        // promotes on touch, backs off 3x (1,800f), and becomes permanently immune after 2 repromotes.
         let rt_desc = words(3, 1024, 512, 1, 1, 28, 2, TARGET);
-        let rt = all.of(0x9001, &rt_desc).expect("2 MiB RT");
-        assert!(rt._placed.is_none() && rt.bytes >= COLD_RTDS_MIN_BYTES);
+        let rt = all.of(0x9001, &rt_desc).expect("4 MiB RT");
+        assert!(rt._placed.is_none() && rt.bytes >= COLD_RTDS_MED_MIN_BYTES);
         let over_idle = cold_rtds_idle_frames(16 << 20);
-        let second_idle = cold_rtds_target_idle(over_idle, false, 1, cold_rtds_backoff_on());
-        assert_eq!(all.demote_cold_rtds(310, over_idle), 0, "must not demote prematurely at 310 f");
+        let backoff = cold_rtds_backoff_on();
+        let second_idle = cold_rtds_tier_idle(over_idle, rt.bytes, false, true, 1, backoff).unwrap();
+        assert_eq!(all.demote_cold_rtds_with(310, over_idle, true, backoff), 0, "must not demote prematurely at 310 f");
         let now = 610u64;
-        assert_eq!(all.demote_cold_rtds(now, over_idle), 1, "must demote at 610 f over physical");
+        assert_eq!(all.demote_cold_rtds_with(now, over_idle, true, backoff), 1, "must demote at 610 f over physical");
         all.touch(&rt);
         assert_eq!(rt.repromote_count.load(Relaxed), 1);
-        if cold_rtds_backoff_on() {
-            assert_eq!(all.demote_cold_rtds(now + 700, over_idle), 0, "D3.2 3x backoff must prevent 2nd demote at 1310 f");
+        if backoff {
+            assert_eq!(all.demote_cold_rtds_with(now + 700, over_idle, true, backoff), 0, "D3.4 3x backoff must prevent 2nd demote at 1310 f");
         }
-        assert_eq!(all.demote_cold_rtds(second_idle + 100, over_idle), 1);
+        assert_eq!(all.demote_cold_rtds_with(second_idle + 100, over_idle, true, backoff), 1);
         all.touch(&rt);
         assert_eq!(rt.repromote_count.load(Relaxed), 2);
-        assert_eq!(all.demote_cold_rtds(second_idle + 1400, over_idle), 0, "2x repromote immunity must hold");
+        assert_eq!(all.demote_cold_rtds_with(second_idle + 1400, over_idle, true, backoff), 0, "2x repromote immunity must hold");
         drop(rt);
 
         // 2. Clean retirement (no external holder) leaves `retained_retired_epoch() == 0`.
@@ -4016,6 +4096,43 @@ mod tests {
                 all.frame();
             }
             assert_eq!(all.recycle_sink.recycle.stats().0, 0, "> 16 MiB modal RT must never park in CommittedRecycleCache");
+
+            // 6. Wave D3.4 3-tier recycle policy:
+            //    - Under mild over-phys (`<= 128 MiB`, 20 MiB cap, 1,200f TTL): TWO 1920x1088 film RTs (~8.5 MiB each)
+            //      BOTH stay resident without mutual eviction and survive 600f (20 s) between cutscenes!
+            //    - Under severe over-phys (`> 128 MiB`): immediate async drain to `0 MiB`!
+            let pair_a = all.of(0xD320_0010, &rt_8m).expect("film rt A");
+            let pair_b = all.of(0xD320_0011, &rt_8m).expect("film rt B");
+            let raw_a = pair_a.resource.as_raw() as usize;
+            let raw_b = pair_b.resource.as_raw() as usize;
+            drop((pair_a, pair_b));
+            all.let_go(0xD320_0010, 0);
+            all.let_go(0xD320_0011, 0);
+            for _ in 0..FRAMES {
+                all.frame();
+            }
+            assert_eq!(all.recycle_sink.recycle.stats().0, 2, "pair of 1920x1088 film RTs must BOTH park");
+            let cur_f = all.current_frame();
+            let ev_mild = all.recycle_sink.recycle.sweep(cur_f + 600, 64 << 20);
+            assert!(ev_mild.is_empty(), "mild over-phys (64 MiB <= 128 MiB) must keep BOTH 1920x1088 RTs past 600f");
+            assert_eq!(all.recycle_sink.recycle.stats().0, 2);
+            // Re-creating both MUST hit both handles cleanly!
+            let hit1 = all.of(0xD320_0012, &rt_8m).expect("film hit 1");
+            let hit2 = all.of(0xD320_0013, &rt_8m).expect("film hit 2");
+            let hit_set = [hit1.resource.as_raw() as usize, hit2.resource.as_raw() as usize];
+            assert!(hit_set.contains(&raw_a) && hit_set.contains(&raw_b), "both recycled film RTs must hit");
+            drop((hit1, hit2));
+            all.let_go(0xD320_0012, 0);
+            all.let_go(0xD320_0013, 0);
+            for _ in 0..FRAMES {
+                all.frame();
+            }
+            assert_eq!(all.recycle_sink.recycle.stats().0, 2);
+            // Severe over-phys (`> 128 MiB`) MUST immediately drain cache to `0 MiB`!
+            let ev_severe = all.recycle_sink.recycle.sweep(all.current_frame(), RECYCLE_DRAIN_OVER_PHYS + (1 << 20));
+            assert_eq!(ev_severe.len(), 2, "severe over-phys (> 128 MiB) must immediately drain all parked RTs");
+            assert_eq!(all.recycle_sink.recycle.stats(), (0, 0));
+            drop(ev_severe);
         } else {
             assert_eq!(all.recycle_sink.recycle.stats().0, 0, "LARP_PC_RTDS_RECYCLE=0 must park nothing");
         }
@@ -4025,46 +4142,79 @@ mod tests {
         assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
     }
 
-    /// Wave D3.2 (`P4`): verifies W8 cold RT/DS 3x exponential backoff on `repromote_count == 1`, permanent `HIGH`
-    /// at `>= 2`, and largest-first `<= 8` per-sweep burst cap.
+    /// Wave D3.2/D3.4 (`P4`): verifies W8 size-tiered idle windows (modal `300f/900f`, medium `900f(600f over phys)/3x`,
+    /// small `1,800f` + permanent `HIGH` after `1` repromote), `128 MiB` over-budget trigger margin,
+    /// largest-first `<= 8` per-sweep burst cap, and kill-switch (`LARP_COLD_RTDS_BACKOFF=0`).
     #[test]
     fn wave_d32_cold_rtds_backoff_and_sweep_cap() {
-        // Pure threshold unit check.
-        assert_eq!(cold_rtds_target_idle(600, false, 0, true), 600);
-        assert_eq!(cold_rtds_target_idle(600, false, 1, true), 1800);
-        assert_eq!(cold_rtds_target_idle(600, true, 0, true), 300);
-        assert_eq!(cold_rtds_target_idle(600, true, 1, true), 900);
-        assert_eq!(cold_rtds_target_idle(600, false, 1, false), 600, "kill-switch LARP_COLD_RTDS_BACKOFF=0 keeps flat 600f");
+        // 1. Pure Wave D3.4 tier & pressure gate unit checks.
+        assert!(!cold_rtds_pressure_due(64 << 20, 0, true), "< 128 MiB over-budget must not false-trigger W8");
+        assert!(cold_rtds_pressure_due(128 << 20, 0, true), ">= 128 MiB over-budget triggers W8");
+        assert!(cold_rtds_pressure_due(0, 1 << 20, true), "any physical overflow triggers W8");
+        assert!(cold_rtds_pressure_due(1 << 20, 0, false), "kill-switch LARP_COLD_RTDS_BACKOFF=0 keeps > 0 trigger");
+
+        // Modal (`>= 16 MiB` or `>= 2560x1440`): 300f -> 900f -> None
+        assert_eq!(cold_rtds_tier_idle(600, 32 << 20, true, false, 0, true), Some(300));
+        assert_eq!(cold_rtds_tier_idle(600, 32 << 20, true, false, 1, true), Some(900));
+        assert_eq!(cold_rtds_tier_idle(600, 32 << 20, true, false, 2, true), None);
+        // Medium (`4–16 MiB`): 900f under phys / 600f over phys -> 3x backoff -> None
+        assert_eq!(cold_rtds_tier_idle(600, 8 << 20, false, false, 0, true), Some(900));
+        assert_eq!(cold_rtds_tier_idle(600, 8 << 20, false, false, 1, true), Some(2700));
+        assert_eq!(cold_rtds_tier_idle(600, 8 << 20, false, true, 0, true), Some(600));
+        assert_eq!(cold_rtds_tier_idle(600, 8 << 20, false, true, 1, true), Some(1800));
+        assert_eq!(cold_rtds_tier_idle(600, 8 << 20, false, true, 2, true), None);
+        // Small (`1–4 MiB`): 1,800f idle, permanent HIGH after 1 repromote!
+        assert_eq!(cold_rtds_tier_idle(600, 2 << 20, false, false, 0, true), Some(1800));
+        assert_eq!(cold_rtds_tier_idle(600, 2 << 20, false, true, 0, true), Some(1800));
+        assert_eq!(cold_rtds_tier_idle(600, 2 << 20, false, true, 1, true), None);
+        // Kill-switch (`LARP_COLD_RTDS_BACKOFF=0`) keeps flat 600f & max 2 repromotes.
+        assert_eq!(cold_rtds_tier_idle(600, 2 << 20, false, false, 1, false), Some(600));
+        assert_eq!(cold_rtds_tier_idle(600, 2 << 20, false, false, 2, false), None);
 
         let Some(gpu) = Gpu::get() else { return };
         let all = Textures::with_async_drop(&gpu.device, false).expect("textures");
-        // Create 10 standalone >= 1 MiB RTs (two 8 MiB, eight 1 MiB).
+        // Create 10 standalone >= 1 MiB RTs: two 8 MiB (medium), eight 1 MiB (small).
         let mut kept = Vec::new();
         for i in 0..10usize {
             let s = if i < 2 { words(3, 1920, 1080, 1, 1, 28, 1, TARGET) } else { words(3, 512, 512, 1, 1, 28, 1, TARGET) };
             kept.push(all.of(0xD321_0000 + i, &s).expect("rt"));
         }
-        // Sweep 1 with backoff_on=true caps at <= 8 and MUST demote the 2 largest (8 MiB) targets first!
-        let f1 = all.current_frame() + 650;
-        assert_eq!(all.demote_cold_rtds_with(f1, COLD_RTDS_FRAMES, true), COLD_RTDS_MAX_DEMOTE_PER_SWEEP);
-        assert!(kept[0].residency_low.load(Acquire), "largest 8 MiB RT #0 must demote in first sweep");
-        assert!(kept[1].residency_low.load(Acquire), "largest 8 MiB RT #1 must demote in first sweep");
+        // At +650f (under phys): neither 8 MiB (needs 900f) nor 1 MiB (needs 1,800f) demotes!
+        let f0 = all.current_frame();
+        assert_eq!(all.demote_cold_rtds_with(f0 + 650, COLD_RTDS_FRAMES, false, true), 0, "under-phys 8 MiB needs 900f, 1 MiB needs 1800f");
+        // At +650f (over phys): the 2 medium 8 MiB RTs demote (600f), while all 8 tiny 1 MiB RTs stay HIGH (need 1,800f)!
+        assert_eq!(all.demote_cold_rtds_with(f0 + 650, COLD_RTDS_FRAMES, true, true), 2, "over-phys 650f must demote only the 2 medium 8 MiB RTs");
+        assert!(kept[0].residency_low.load(Acquire) && kept[1].residency_low.load(Acquire));
+        assert!(kept[2..].iter().all(|t| !t.residency_low.load(Acquire)), "1 MiB small RTs must NOT demote at 650f");
 
-        // Touch RT #0 -> repromotes it (`repromote_count == 1`). At +650f it must NOT re-demote (needs 1,800f!).
-        all.frame.store(f1, Relaxed);
+        // Touch medium RT #0 -> repromotes it (`repromote_count == 1`). At +650f over phys it must NOT re-demote (needs 1,800f!).
+        all.frame.store(f0 + 650, Relaxed);
         all.touch(&kept[0]);
         assert!(!kept[0].residency_low.load(Acquire));
         assert_eq!(kept[0].repromote_count.load(Relaxed), 1);
-        let _ = all.demote_cold_rtds_with(f1 + 650, COLD_RTDS_FRAMES, true);
-        assert!(!kept[0].residency_low.load(Acquire), "repromote==1 must hold HIGH until 1,800f backoff");
-        let _ = all.demote_cold_rtds_with(f1 + 1850, COLD_RTDS_FRAMES, true);
-        assert!(kept[0].residency_low.load(Acquire), "repromote==1 may demote again once 1,800f idle elapsed");
-        // Second repromote -> permanently HIGH forever.
-        all.frame.store(f1 + 1850, Relaxed);
+        let _ = all.demote_cold_rtds_with(f0 + 650 + 650, COLD_RTDS_FRAMES, true, true);
+        assert!(!kept[0].residency_low.load(Acquire), "medium repromote==1 must hold HIGH until 1,800f backoff");
+
+        // At +1,850f from creation: all 8 tiny 1 MiB RTs become eligible (capped at <= 8/sweep), and after 1 touch stay HIGH forever!
+        let f_small = f0 + 1850;
+        let dem_small = all.demote_cold_rtds_with(f_small, COLD_RTDS_FRAMES, false, true);
+        assert_eq!(dem_small, COLD_RTDS_MAX_DEMOTE_PER_SWEEP, "sweep burst cap <= 8 must hold");
+        assert!(kept[2].residency_low.load(Acquire), "1 MiB RT may demote after full 1,800f idle");
+        all.frame.store(f_small, Relaxed);
+        all.touch(&kept[2]);
+        assert_eq!(kept[2].repromote_count.load(Relaxed), 1);
+        let _ = all.demote_cold_rtds_with(f_small + 10_000, COLD_RTDS_FRAMES, true, true);
+        assert!(!kept[2].residency_low.load(Acquire), "small 1–4 MiB RT must lock permanently HIGH after 1 repromote");
+
+        // Medium RT #0 demotes after 1,800f over phys, then 2nd repromote locks it permanently HIGH.
+        let f_med2 = f0 + 650 + 1850;
+        let _ = all.demote_cold_rtds_with(f_med2, COLD_RTDS_FRAMES, true, true);
+        assert!(kept[0].residency_low.load(Acquire), "medium repromote==1 demotes again after 1,800f over phys");
+        all.frame.store(f_med2, Relaxed);
         all.touch(&kept[0]);
         assert_eq!(kept[0].repromote_count.load(Relaxed), 2);
-        let _ = all.demote_cold_rtds_with(f1 + 10_000, COLD_RTDS_FRAMES, true);
-        assert!(!kept[0].residency_low.load(Acquire), "repromote>=2 must stay permanently HIGH");
+        let _ = all.demote_cold_rtds_with(f_med2 + 10_000, COLD_RTDS_FRAMES, true, true);
+        assert!(!kept[0].residency_low.load(Acquire), "medium repromote>=2 must stay permanently HIGH");
 
         drop(kept);
         for i in 0..10usize {

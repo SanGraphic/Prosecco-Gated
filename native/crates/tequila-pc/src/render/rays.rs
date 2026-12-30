@@ -521,10 +521,24 @@ pub(super) fn static_blas_compact_on() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("PROSECCO_STATIC_BLAS_COMPACT"))
 }
 
-/// Kill switch for Wave D3.2 idle 0 MiB release & 8 MiB pressure floor on per-recorder RT `Bench` scratch buffers (`LARP_RT_BENCH_SHRINK=0` disables).
+/// Opt-in switch for dynamic per-recorder RT `Bench` scratch shrinking (`LARP_RT_BENCH_SHRINK=1` enables).
+/// Wave D3.4 defaults this OFF after live RTX 4050 logs proved frequent `CreateCommittedResource`/`Release`
+/// shrink transitions (`109` in D3.3, `17` in D3.2-AB) caused `3.6x–13x` NVIDIA driver thread churn and `+4.5 ms`
+/// CPU recording p99 spikes; zero-churn monotonic `16 MiB` initial sizing (`LARP_RT_BENCH_INIT_16`) replaces it.
+pub(super) fn bench_shrink_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 pub(super) fn bench_shrink_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::dlss_inputs::says("LARP_RT_BENCH_SHRINK"))
+    *ON.get_or_init(|| bench_shrink_from(std::env::var("LARP_RT_BENCH_SHRINK").ok().as_deref()))
+}
+
+/// Kill switch for Wave D3.4 zero-churn monotonic `16 MiB` initial per-recorder RT `Bench` sizing
+/// (`LARP_RT_BENCH_INIT_16=0` reverts initial allocation to `32 MiB`).
+pub(super) fn bench_init_16_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_RT_BENCH_INIT_16"))
 }
 
 static RT_POOL_REFITS: AtomicU64 = AtomicU64::new(0);

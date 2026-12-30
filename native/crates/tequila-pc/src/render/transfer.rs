@@ -471,8 +471,8 @@ impl Recorder {
                             }
                         }
                         if whole_cleared
-                            && !self.tracker.was_written_without_clear(tex.id)
                             && let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut())
+                            && !self.tracker.was_written_without_clear(tex.id)
                         {
                             alog.note_whole_clear(tex.id);
                         }
@@ -508,8 +508,8 @@ impl Recorder {
                             }
                             if whole_cleared
                                 && (tex.planes <= 1 || (depth && stencil))
-                                && !self.tracker.was_written_without_clear(tex.id)
                                 && let Some(alog) = self.open.as_mut().and_then(|o| o.alias_log.as_deref_mut())
+                                && !self.tracker.was_written_without_clear(tex.id)
                             {
                                 alog.note_whole_clear(tex.id);
                             }

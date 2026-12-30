@@ -1501,7 +1501,7 @@ impl Recorder {
         self.ring.begin(new_frame);
         if new_frame {
             (self.frame, self.piece.1) = (frame, PIECE);
-            if frame.is_multiple_of(60) {
+            if frame.is_multiple_of(30) {
                 // SAFETY: no command list has started recording yet; `maybe_shrink_bench()` checks `self.apart.is_empty()` and `b.used == 0`.
                 unsafe { self.shrink_idle_bench() };
             }

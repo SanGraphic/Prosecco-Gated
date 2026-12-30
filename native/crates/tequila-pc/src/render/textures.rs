@@ -129,17 +129,17 @@ const COLD_RTDS_MAX_REPROMOTES: u8 = 2;
 const COLD_RTDS_REPROMOTE_BACKOFF_MULT: u64 = 3;
 const COLD_RTDS_MAX_DEMOTE_PER_SWEEP: usize = 8;
 
-/// Wave D3.2 (`P3`): Bounded standalone committed RT/DS recycle cache (`1–16 MiB` single-sample retired targets)
-/// eliminating repeated mid-play `CreateCommittedResource3` stalls (e.g. `1920x1088` 8 MiB RTs hitting 36.8 ms).
+/// Wave D3.2/D3.3 (`P3`): Bounded standalone committed RT/DS recycle cache (`1–16 MiB` single-sample retired targets)
+/// eliminating repeated mid-play `CreateCommittedResource3` stalls (e.g. `1920x1088` 8 MiB film RTs hitting 12–45 ms).
 const RECYCLE_MIN_BYTES: u64 = 1 << 20;
 const RECYCLE_MAX_BYTES_ONE: u64 = 16 << 20;
 const RECYCLE_CAP_ENTRIES: usize = 4;
 const RECYCLE_CAP_BYTES: u64 = 32 << 20;
 const RECYCLE_MAX_PER_KEY: usize = 2;
-const RECYCLE_TTL_FRAMES: u64 = 180;
+const RECYCLE_TTL_FRAMES: u64 = 360;
 const RECYCLE_CAP_ENTRIES_OVER: usize = 2;
 const RECYCLE_CAP_BYTES_OVER: u64 = 16 << 20;
-const RECYCLE_TTL_FRAMES_OVER: u64 = 90;
+const RECYCLE_TTL_FRAMES_OVER: u64 = 180;
 
 #[inline]
 fn cold_rtds_idle_frames(phys_overflow_bytes: u64) -> u64 {
@@ -683,11 +683,14 @@ impl InPlace {
 }
 
 /// A texture of ours.
-/// Drop order invariant: `resource` MUST precede `_placed` and `_rtds_lease` so the `ID3D12Resource` releases before its heap slice returns.
+/// Drop order invariant: `resource` MUST precede `_placed`, `_rtds_lease`, and `recycle_arm` so the
+/// `ID3D12Resource` releases before its heap slice returns (and for eligible standalone RT/DS, `recycle_arm`
+/// retains the final COM reference to park cleanly into `CommittedRecycleCache` after `FRAMES = 6` retirement).
 pub(crate) struct Tex {
     pub(crate) resource: ID3D12Resource,
     _placed: Option<PlacedLease>,
     _rtds_lease: Option<RtdsLease>,
+    recycle_arm: Option<TexRecycleArm>,
     /// True for placed/aliased RT/DS textures created with `InitialLayout = UNDEFINED` until their first GPU `DISCARD`/clear init.
     needs_init: AtomicBool,
     /// Told apart for good (an object's address is used again).
@@ -924,6 +927,9 @@ impl Tex {
                 *slot = Some(TwinPlane { resource: r, _placed: lease });
             }
             let _ = self.twins.set(made);
+            if let Some(arm) = &self.recycle_arm {
+                arm.disarmed.store(true, Release);
+            }
             self.twin_bytes.store(extra_bytes, Release);
             if let Some(counts) = &self.twin_counts {
                 counts.twins.fetch_add(1, Relaxed);
@@ -1455,10 +1461,10 @@ impl CommittedRecycleCache {
         Some((entry.resource, entry.bytes))
     }
 
-    fn try_park(&self, key: RecycleKey, resource: ID3D12Resource, bytes: u64, frame: u64, over_phys: bool) -> Vec<ID3D12Resource> {
+    fn try_park(&self, key: RecycleKey, resource: ID3D12Resource, bytes: u64, frame: u64, over_phys: bool) -> (bool, Vec<ID3D12Resource>) {
         let (max_entries, max_bytes, _) = Self::limits(over_phys);
         if bytes > max_bytes || max_entries == 0 {
-            return vec![resource];
+            return (false, vec![resource]);
         }
         let mut evicted = Vec::new();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1477,7 +1483,7 @@ impl CommittedRecycleCache {
         }
         inner.total_bytes += bytes;
         inner.entries.push_back(RecycledEntry { key, resource, bytes, parked_frame: frame });
-        evicted
+        (true, evicted)
     }
 
     fn sweep(&self, frame: u64, over_phys: bool) -> Vec<ID3D12Resource> {
@@ -1519,6 +1525,101 @@ impl CommittedRecycleCache {
     }
 }
 
+/// Shared retirement sink owned by `Textures` and referenced by eligible standalone `1–16 MiB` RT/DS `TexRecycleArm`
+/// guards so textures whose final `Arc<Tex>` drops later inside `Views` (past `FRAMES = 6`) park and recycle cleanly.
+struct RecycleSink {
+    recycle: CommittedRecycleCache,
+    parked_rtds: AtomicU64,
+    frame: Arc<AtomicU64>,
+    drops: Mutex<Option<SyncSender<DropBatch>>>,
+    closed: AtomicBool,
+}
+
+impl RecycleSink {
+    fn new(frame: Arc<AtomicU64>, drops: Option<SyncSender<DropBatch>>) -> Arc<Self> {
+        Arc::new(Self {
+            recycle: CommittedRecycleCache::default(),
+            parked_rtds: AtomicU64::new(0),
+            frame,
+            drops: Mutex::new(drops),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn park_or_evict(&self, key: RecycleKey, resource: ID3D12Resource, bytes: u64) -> Vec<ID3D12Resource> {
+        if self.closed.load(Acquire) {
+            return vec![resource];
+        }
+        let now = self.frame.load(Relaxed);
+        let over_phys = card::physical_overflow_bytes() > 0;
+        let (parked, evicted) = self.recycle.try_park(key, resource, bytes, now, over_phys);
+        if parked {
+            self.parked_rtds.fetch_add(1, Relaxed);
+        }
+        evicted
+    }
+
+    fn drop_plain(&self, resources: Vec<ID3D12Resource>) {
+        if resources.is_empty() {
+            return;
+        }
+        let batch = DropBatch::Resources(resources.into_iter().map(|r| (r, None, None)).collect());
+        let guard = self.drops.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(send) = guard.as_ref() {
+            match send.try_send(batch) {
+                Ok(()) => return,
+                Err(TrySendError::Full(b)) | Err(TrySendError::Disconnected(b)) => {
+                    drop(guard);
+                    drop(b);
+                    return;
+                }
+            }
+        }
+        drop(guard);
+        drop(batch);
+    }
+
+    /// Closes the sink, drains all cached resources, and drops the cloned `DropBatch` sender BEFORE
+    /// `Textures::drop()` joins the `pc-texture-drop` worker thread (prevents shutdown deadlock).
+    fn shutdown(&self) {
+        self.closed.store(true, Release);
+        let drained = self.recycle.drain_all();
+        *self.drops.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(drained);
+    }
+}
+
+/// Drop guard attached ONLY to eligible `1–16 MiB` single-sample standalone RT/DS `Tex` instances.
+/// Strictly gated by `ready` (set ONLY in `Textures::release_gone()` AFTER `FRAMES = 6` GPU retirement)
+/// so an in-flight GPU resource can NEVER be parked early, while catching delayed final drops from `Views`.
+struct TexRecycleArm {
+    sink: Arc<RecycleSink>,
+    resource: Option<ID3D12Resource>,
+    key: RecycleKey,
+    bytes: u64,
+    ready: AtomicBool,
+    disarmed: AtomicBool,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; all fields are Send + Sync.
+unsafe impl Send for TexRecycleArm {}
+// SAFETY: as above.
+unsafe impl Sync for TexRecycleArm {}
+
+impl Drop for TexRecycleArm {
+    fn drop(&mut self) {
+        let Some(res) = self.resource.take() else { return };
+        if self.ready.load(Acquire) && !self.disarmed.load(Acquire) {
+            let evicted = self.sink.park_or_evict(self.key, res, self.bytes);
+            if !evicted.is_empty() {
+                self.sink.drop_plain(evicted);
+            }
+        } else {
+            drop(res);
+        }
+    }
+}
+
 /// Takes the textures with these numbers out of every view when no list is begun that the card is not through with. An error: it did not come to
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
@@ -1529,7 +1630,7 @@ pub(crate) struct Textures {
     opt2: bool,
     pool: Arc<TexPool>,
     alias: Arc<AliasManager>,
-    recycle: CommittedRecycleCache,
+    recycle_sink: Arc<RecycleSink>,
     live: RwLock<Live>,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
     targets: RwLock<Map<u64, usize>>,
@@ -1561,7 +1662,7 @@ pub(crate) struct Textures {
     /// `strong_count > 1` (externally pinned), letting `Views::frame()` skip 64-shard zombie scans in `~1 ns`
     /// when `0` retired textures are retained (Wave D2.7.4).
     retained_after_retire: AtomicU64,
-    frame: AtomicU64,
+    frame: Arc<AtomicU64>,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told `(old_id, object)` when a live RT/DS texture is repacked into an Alias Heap or promoted back (`object == 0` = retired).
@@ -1574,6 +1675,7 @@ pub(crate) struct Textures {
 
 impl Drop for Textures {
     fn drop(&mut self) {
+        self.recycle_sink.shutdown();
         if let Some(drops) = self.drops.take() {
             // Close the only producer. The worker drains the bounded queue before the device goes.
             drop(drops.send);
@@ -1612,9 +1714,8 @@ pub(crate) struct Counts {
     /// Cold RT/DS residency demotions (`HIGH -> MINIMUM`) and reuse promotions (`MINIMUM -> HIGH`).
     demoted_rtds: AtomicU64,
     promoted_rtds: AtomicU64,
-    /// Standalone RT/DS recycle cache hits & parked resources (Wave D3.2 `P3`).
+    /// Standalone RT/DS recycle cache hits (Wave D3.2/D3.3 `P3`).
     recycled_rtds: AtomicU64,
-    parked_rtds: AtomicU64,
 }
 
 impl Textures {
@@ -1635,12 +1736,15 @@ impl Textures {
         let sizes = Arc::new(AllocationSizes::default());
         let pool = TexPool::new(device, device10.clone(), sizes.clone());
         let alias = AliasManager::new(device10.clone());
+        let drops = if async_drop { TextureDrops::new() } else { None };
+        let frame = Arc::new(AtomicU64::new(0));
+        let recycle_sink = RecycleSink::new(frame.clone(), drops.as_ref().map(|d| d.send.clone()));
         Ok(Textures {
             cards: Cards { stand_in, device: device10, share_casts: on("LARP_PC_TEXTURES_CASTS"), sizes },
             opt2: on("LARP_PC_TEXTURES_OPT2"),
             pool,
             alias,
-            recycle: CommittedRecycleCache::default(),
+            recycle_sink,
             live: RwLock::new(Live { by_object: Map::default(), index: on("LARP_PC_TEXTURES_INDEX").then(Index::default) }),
             targets: RwLock::default(),
             copied: RwLock::default(),
@@ -1651,7 +1755,7 @@ impl Textures {
             counts: Arc::new(Counts::default()),
             failed: Mutex::new(Vec::new()),
             gone: Mutex::new(VecDeque::new()),
-            drops: if async_drop { TextureDrops::new() } else { None },
+            drops,
             retired_bytes: on("LARP_PC_TEXTURES_RETIRE").then(AtomicU64::default),
             waiting: AtomicU64::new(0),
             enough: AtomicU64::new(WAITING),
@@ -1659,7 +1763,7 @@ impl Textures {
             in_vain: Mutex::default(),
             residency_lock: Mutex::default(),
             retained_after_retire: AtomicU64::new(0),
-            frame: AtomicU64::new(0),
+            frame,
             born: OnceLock::new(),
             rebind: OnceLock::new(),
             twin_born: Arc::new(OnceLock::new()),
@@ -1700,7 +1804,7 @@ impl Textures {
         let (rtds_gone, rtds_freed) = self.alias.take_trimmed_empties(min_age, keep_spare_per_bucket.min(1));
         gone.extend(rtds_gone);
         freed_bytes += rtds_freed;
-        let recycled_gone = self.recycle.drain_all();
+        let recycled_gone = self.recycle_sink.recycle.drain_all();
         let freed_count = gone.len() as u32 + recycled_gone.len() as u32;
         if let Some(drops) = &self.drops {
             drops.release_heaps(gone);
@@ -1718,6 +1822,11 @@ impl Textures {
         }
         let try_recycle = allow_async && rtds_recycle_on();
         if !try_recycle {
+            for g in &done {
+                if let Some(arm) = &g.tex.recycle_arm {
+                    arm.disarmed.store(true, Release);
+                }
+            }
             if allow_async && let Some(drops) = &self.drops {
                 let retained = drops.release(done);
                 if retained > 0 {
@@ -1737,33 +1846,29 @@ impl Textures {
             }
             return;
         }
-        let now = self.frame.load(Relaxed);
-        let over_phys = card::physical_overflow_bytes() > 0;
         let mut retained = 0u64;
         let mut to_drop: Vec<(ID3D12Resource, Option<PlacedLease>, Option<[Option<TwinPlane>; 2]>)> = Vec::new();
         for g in done {
+            // Strictly mark `recycle_arm.ready = true` ONLY here (post-`FRAMES = 6` GPU completion fence) so
+            // delayed final drops from `Views` park cleanly while in-flight GPU resources can NEVER park early.
+            if let Some(arm) = &g.tex.recycle_arm {
+                if g.tex.in_place.is_none() && !g.tex.has_twins() && !g.tex.residency_low.load(Acquire) {
+                    arm.ready.store(true, Release);
+                } else {
+                    arm.disarmed.store(true, Release);
+                }
+            }
             match Arc::into_inner(g.tex) {
-                Some(t) => {
-                    let eligible = t._placed.is_none()
-                        && t._rtds_lease.is_none()
-                        && t.in_place.is_none()
-                        && !t.has_twins()
-                        && t.title.samples == 1
-                        && t.title.mips != 0
-                        && t.flags & (TARGET | DEPTH) != 0
-                        && t.bytes >= RECYCLE_MIN_BYTES
-                        && t.bytes <= RECYCLE_MAX_BYTES_ONE
-                        && !t.residency_low.load(Relaxed);
-                    if eligible {
-                        let key = RecycleKey {
-                            title: t.title,
-                            used_format: t.format,
-                            flags: t.flags,
-                            has_casts: !t.casts.is_empty(),
-                        };
-                        let evicted = self.recycle.try_park(key, t.resource, t.bytes, now, over_phys);
-                        self.counts.parked_rtds.fetch_add(1, Relaxed);
-                        to_drop.extend(evicted.into_iter().map(|r| (r, None, None)));
+                Some(mut t) => {
+                    if let Some(mut arm) = t.recycle_arm.take() {
+                        // Drop extra COM ref (`2 -> 1`) cleanly while `t.resource` still owns the resource.
+                        drop(arm.resource.take());
+                        if arm.ready.load(Acquire) && !arm.disarmed.load(Acquire) {
+                            let evicted = self.recycle_sink.park_or_evict(arm.key, t.resource, arm.bytes);
+                            to_drop.extend(evicted.into_iter().map(|r| (r, None, None)));
+                        } else {
+                            to_drop.push((t.resource, t._placed, t.twins.into_inner()));
+                        }
                     } else {
                         to_drop.push((t.resource, t._placed, t.twins.into_inner()));
                     }
@@ -1948,7 +2053,7 @@ impl Textures {
                     && title.mips != 0
                     && info.SizeInBytes >= RECYCLE_MIN_BYTES
                     && info.SizeInBytes <= RECYCLE_MAX_BYTES_ONE
-                    && let Some((r, b)) = self.recycle.try_take(RecycleKey {
+                    && let Some((r, b)) = self.recycle_sink.recycle.try_take(RecycleKey {
                         title,
                         used_format: format,
                         flags,
@@ -1963,7 +2068,7 @@ impl Textures {
                     let mut made = card::again(
                         || create(format, flags, &list),
                         || {
-                            drop(self.recycle.drain_all());
+                            drop(self.recycle_sink.recycle.drain_all());
                             if let Some(drops) = &self.drops {
                                 drops.drain();
                             }
@@ -2017,7 +2122,7 @@ impl Textures {
                     let mut made = card::again(
                         || create(format, flags, &list),
                         || {
-                            drop(self.recycle.drain_all());
+                            drop(self.recycle_sink.recycle.drain_all());
                             if let Some(drops) = &self.drops {
                                 drops.drain();
                             }
@@ -2090,13 +2195,40 @@ impl Textures {
         // use (`UNDEFINED + DISCARD` clear or `discard_init_on_list`); Phase 5A non-aliased `RtdsPool` textures start
         // directly in `D3D12_BARRIER_LAYOUT_COMMON` just like committed RTs (zero creation fence stalls).
         let needs_init = rtds_lease.as_ref().is_some_and(RtdsLease::is_aliased);
+        let final_title = Shape { mips, ..title };
+        let recycle_arm = if rtds_recycle_on()
+            && lease.is_none()
+            && rtds_lease.is_none()
+            && title.samples == 1
+            && mips != 0
+            && flags & (TARGET | DEPTH) != 0
+            && all >= RECYCLE_MIN_BYTES
+            && all <= RECYCLE_MAX_BYTES_ONE
+        {
+            Some(TexRecycleArm {
+                sink: self.recycle_sink.clone(),
+                resource: Some(resource.clone()),
+                key: RecycleKey {
+                    title: final_title,
+                    used_format: used,
+                    flags,
+                    has_casts: !casts.is_empty(),
+                },
+                bytes: all,
+                ready: AtomicBool::new(false),
+                disarmed: AtomicBool::new(false),
+            })
+        } else {
+            None
+        };
         Ok(Tex {
             resource,
             _placed: lease,
             _rtds_lease: rtds_lease,
+            recycle_arm,
             needs_init: AtomicBool::new(needs_init),
             id,
-            title: Shape { mips, ..title },
+            title: final_title,
             format: used,
             casts,
             flags,
@@ -2209,6 +2341,11 @@ impl Textures {
         match made {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
+                if t.in_place.is_some()
+                    && let Some(mut arm) = t.recycle_arm.take()
+                {
+                    drop(arm.resource.take());
+                }
                 t.twin_object.store(object, Release);
                 let t = Arc::new(t);
                 #[cfg(test)]
@@ -2528,7 +2665,7 @@ impl Textures {
                 }
             }
             self.release_gone(expired, false);
-            drop(self.recycle.drain_all());
+            drop(self.recycle_sink.recycle.drain_all());
             self.pool.empties();
         }
         self.make_room_at(threshold());
@@ -2641,6 +2778,12 @@ impl Textures {
             && let Ok(base) = self.cards.device.cast::<ID3D12Device>()
         {
             card::stays_resource(&base, &t.resource, false);
+            if let Some(arm) = &t.recycle_arm
+                && !t.has_twins()
+                && t.in_place.is_none()
+            {
+                arm.disarmed.store(false, Release);
+            }
             t.repromote_count.fetch_add(1, Relaxed);
             self.counts.promoted_rtds.fetch_add(1, Relaxed);
         }
@@ -2693,6 +2836,9 @@ impl Textures {
                     continue;
                 }
                 card::minimum_priority_resource(&base, &t.resource);
+                if let Some(arm) = &t.recycle_arm {
+                    arm.disarmed.store(true, Release);
+                }
                 self.counts.demoted_rtds.fetch_add(1, Relaxed);
                 demoted += 1;
             }
@@ -2768,7 +2914,7 @@ impl Textures {
             let min_age = if card::short() { Duration::from_millis(1500) } else { Duration::from_secs(5) };
             let (rtds_gone, _) = self.alias.take_trimmed_empties(min_age, 1);
             gone.extend(rtds_gone);
-            let recycle_evicted = self.recycle.sweep(now, card::physical_overflow_bytes() > 0);
+            let recycle_evicted = self.recycle_sink.recycle.sweep(now, card::physical_overflow_bytes() > 0);
             if let Some(drops) = &self.drops {
                 drops.release_heaps(gone);
                 drops.release_plain(recycle_evicted);
@@ -2980,10 +3126,10 @@ impl Textures {
             );
         let (placed_alive, pool_heaps, pool_bytes, pool_free) = self.pool.stats();
         let a_st = self.alias.alias_stats();
-        let (rec_n, rec_bytes) = self.recycle.stats();
+        let (rec_n, rec_bytes) = self.recycle_sink.recycle.stats();
         let physical_bytes = bytes + a_st.alias_physical_bytes + rec_bytes;
         format!(
-            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free ({} cold {} MiB, {} dem / {} prom); rtds_recycle: {} hits, {} parked ({rec_n} live {} MiB); alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks (v2_obs f={}/240 trk={} ban={} srv={} clean={}={}MiB disq=pc:{}/q:{}/ext:{} bindless={}); committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB (placed {placed_alive} in {pool_heaps} heaps: {} MiB, {} free; rtds_pool: {} heaps {} MiB, {} free ({} cold {} MiB, {} dem / {} prom); rtds_recycle: {} hits, {} parked ({rec_n} live {} MiB); alias_heaps: {} tex in {} slabs {} -> {} MiB, saved {} MiB, {} barriers, {} fallbacks (v2_obs f={}/240 trk={} ban={} srv={} clean={}={}MiB disq=pcr:{}/pcw:{}({}MiB)/q:{}/ext:{} bindless={}); committed: {rt_ds_n} RT/DS {} MiB ({cold_n} cold {} MiB, {} demoted / {} promoted), {other_comm_n} non-RT/DS {} MiB); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out); {} MiB retired, {} allocation queries reused",
             physical_bytes >> 20,
@@ -2997,7 +3143,7 @@ impl Textures {
             a_st.pool_demoted,
             a_st.pool_promoted,
             c.recycled_rtds.load(Relaxed),
-            c.parked_rtds.load(Relaxed),
+            self.recycle_sink.parked_rtds.load(Relaxed),
             rec_bytes >> 20,
             a_st.alias_textures,
             a_st.alias_heaps,
@@ -3012,7 +3158,9 @@ impl Textures {
             a_st.obs_srv_exposed,
             a_st.obs_clean_ready,
             a_st.obs_clean_bytes >> 20,
-            a_st.disq_preclear,
+            a_st.disq_preclear_read,
+            a_st.disq_preclear_write,
+            a_st.disq_preclear_write_bytes >> 20,
             a_st.disq_queue,
             a_st.disq_external,
             a_st.bindless_lists,
@@ -3796,28 +3944,28 @@ mod tests {
         assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
     }
 
-    /// Wave D3.2 (`P3`): verifies `CommittedRecycleCache` lifecycle (`FRAMES=6` + `rc==1` parking, exact key hit,
-    /// `< 1 MiB` and `> 16 MiB` exclusion, over-physical `16 MiB` clamp, `0 MiB` drain on `trim_empties`, and `0` debug errors).
+    /// Wave D3.2/D3.3 (`P3`): verifies `CommittedRecycleCache` lifecycle (`FRAMES=6` immediate AND delayed-`Views`
+    /// final `Arc<Tex>` drop parking, early non-retired drop NEVER parks, exact key hit, `> 16 MiB` exclusion,
+    /// `0 MiB` drain on `trim_empties`, clean `Textures::drop()` shutdown with async drop thread, and `0` debug errors).
     #[test]
     fn wave_d32_committed_recycle_cache_lifecycle_and_drain() {
         let Some(gpu) = Gpu::get() else { return };
-        let all = Textures::with_async_drop(&gpu.device, false).expect("textures");
+        let all = Textures::with_async_drop(&gpu.device, true).expect("textures");
         let recycle_on = rtds_recycle_on();
 
-        // 1. 1920x1088 RGBA8_SRGB (`8 MiB` — the exact repeated slow_tex shape in D3.1!) parks after FRAMES=6 and hits!
+        // 1. 1920x1088 RGBA8_SRGB (`8 MiB` — the exact repeated 12–45 ms film RT shape in D3.1/D3.2!) parks after FRAMES=6 and hits!
         let rt_8m = words(3, 1920, 1088, 1, 1, 29, 1, TARGET);
         let t1 = all.of(0xD320_0001, &rt_8m).expect("8m rt");
         let raw1 = t1.resource.as_raw() as usize;
         drop(t1);
         all.let_go(0xD320_0001, 0);
-        // Before FRAMES=6 elapse, must NOT be parked yet.
         for _ in 0..(FRAMES - 1) {
             all.frame();
         }
-        assert_eq!(all.recycle.stats().0, 0, "must not park before FRAMES=6 GPU retirement");
+        assert_eq!(all.recycle_sink.recycle.stats().0, 0, "must not park before FRAMES=6 GPU retirement");
         all.frame();
         if recycle_on {
-            let (n, bytes) = all.recycle.stats();
+            let (n, bytes) = all.recycle_sink.recycle.stats();
             assert_eq!(n, 1, "retired 8 MiB RT must park after FRAMES=6");
             assert!(bytes >= RECYCLE_MIN_BYTES && bytes <= RECYCLE_MAX_BYTES_ONE);
 
@@ -3825,19 +3973,41 @@ mod tests {
             let t2 = all.of(0xD320_0002, &rt_8m).expect("recycled 8m rt");
             assert_eq!(t2.resource.as_raw() as usize, raw1, "must recycle identical ID3D12Resource handle");
             assert_eq!(all.counts.recycled_rtds.load(Relaxed), 1);
-            assert_eq!(all.recycle.stats().0, 0);
+            assert_eq!(all.recycle_sink.recycle.stats().0, 0);
+
+            // 2. Wave D3.3 delayed-`Views`-drop case: keep an extra `Arc<Tex>` (simulating a `Views` descriptor slot
+            //    holding `t2` past `FRAMES = 6`), retire `t2`, advance `FRAMES + 1` frames, THEN drop `t2_view`!
+            let t2_view = t2.clone();
             drop(t2);
             all.let_go(0xD320_0002, 0);
+            for _ in 0..(FRAMES + 1) {
+                all.frame();
+            }
+            assert_eq!(all.recycle_sink.recycle.stats().0, 0, "cannot park while Views still holds an Arc<Tex>");
+            assert!(all.retained_retired_epoch() > 0, "retained retired epoch must bump");
+            // Now `Views` clears/overwrites its slot and drops the final `Arc<Tex>` -> MUST auto-park cleanly!
+            drop(t2_view);
+            assert_eq!(all.recycle_sink.recycle.stats().0, 1, "delayed final Arc<Tex> drop after FRAMES=6 MUST auto-park!");
+            let t3 = all.of(0xD320_0004, &rt_8m).expect("delayed recycled 8m rt");
+            assert_eq!(t3.resource.as_raw() as usize, raw1, "delayed-Views parked resource must hit recycle cache!");
+            assert_eq!(all.counts.recycled_rtds.load(Relaxed), 2);
+            drop(t3);
+            all.let_go(0xD320_0004, 0);
             for _ in 0..FRAMES {
                 all.frame();
             }
-            assert_eq!(all.recycle.stats().0, 1);
+            assert_eq!(all.recycle_sink.recycle.stats().0, 1);
 
-            // `trim_empties` must drain cache cleanly to 0 MiB.
+            // 3. `trim_empties` must drain cache cleanly to 0 MiB.
             all.trim_empties(Duration::ZERO, 0);
-            assert_eq!(all.recycle.stats(), (0, 0));
+            assert_eq!(all.recycle_sink.recycle.stats(), (0, 0));
 
-            // 2. 4K modal RT (`32 MiB > 16 MiB`) MUST NEVER park in recycle cache (keeps W8 cold demotion intact).
+            // 4. Non-retired `Tex` dropped directly without passing `FRAMES=6` retirement MUST NEVER park!
+            let unretired = all.make(Shape::of(&rt_8m)).expect("unretired 8m rt");
+            drop(unretired);
+            assert_eq!(all.recycle_sink.recycle.stats().0, 0, "unretired Tex dropped before FRAMES=6 must NEVER park");
+
+            // 5. 4K modal RT (`32 MiB > 16 MiB`) MUST NEVER park in recycle cache (keeps W8 cold demotion intact).
             let rt_32m = words(3, 3840, 2160, 1, 1, 28, 1, TARGET);
             let t_4k = all.of(0xD320_0003, &rt_32m).expect("4k rt");
             drop(t_4k);
@@ -3845,10 +4015,12 @@ mod tests {
             for _ in 0..FRAMES {
                 all.frame();
             }
-            assert_eq!(all.recycle.stats().0, 0, "> 16 MiB modal RT must never park in CommittedRecycleCache");
+            assert_eq!(all.recycle_sink.recycle.stats().0, 0, "> 16 MiB modal RT must never park in CommittedRecycleCache");
         } else {
-            assert_eq!(all.recycle.stats().0, 0, "LARP_PC_RTDS_RECYCLE=0 must park nothing");
+            assert_eq!(all.recycle_sink.recycle.stats().0, 0, "LARP_PC_RTDS_RECYCLE=0 must park nothing");
         }
+        // Verify clean shutdown with async `pc-texture-drop` thread (zero join deadlock!).
+        drop(all);
         let complaints = gpu.complaints();
         assert!(complaints.is_empty(), "D3D12 debug complaints: {complaints:?}");
     }

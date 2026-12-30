@@ -17,9 +17,10 @@
 //!
 //! Kill-switches (`LARP_PC_RTDS_ALIAS`):
 //! - `0` / `off` / `false` / `no`: disabled (100% committed RT/DS parity).
-//! - `pool` / `pool_only` / `5a`: Phase 5A `< 1 MiB` placed RT/DS pool only (Wave D3.1 fallback).
-//! - `v2_dry` / `dry`: runs full V2 submission-ordered observer & interval solver and logs proven MiB savings without repacking.
-//! - default (`1` / `on` / `v2` / `full` / `5b` / `alias`): Phase 5A pool + Wave D3.2 `AliasManager V2` live repacking.
+//! - `pool` / `pool_only` / `5a`: Phase 5A `< 1 MiB` placed RT/DS pool only.
+//! - default (`v2_dry` / `dry` / unset): Phase 5A pool + bounded 240-frame V2 submission-ordered diagnostic
+//!   (splits pre-clear disqualifications into `pcr` temporal reads vs `pcw` clearless first-writes; 0 ns post-window).
+//! - `1` / `on` / `v2` / `full` / `5b` / `alias`: Phase 5A pool + live `AliasManager V2` repacking.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
@@ -153,8 +154,8 @@ pub(crate) fn alias_mode_from(value: Option<&str>) -> AliasMode {
     match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => AliasMode::Off,
         Some("pool" | "pool_only" | "5a") => AliasMode::PoolOnly,
-        Some("v2_dry" | "dry") => AliasMode::V2Dry,
-        _ => AliasMode::V2,
+        Some("1" | "on" | "v2" | "full" | "5b" | "alias") => AliasMode::V2,
+        _ => AliasMode::V2Dry,
     }
 }
 
@@ -210,7 +211,9 @@ pub(crate) struct AliasStats {
     pub(crate) obs_clean_ready: u64,
     pub(crate) obs_clean_bytes: u64,
     pub(crate) obs_frames_done: u64,
-    pub(crate) disq_preclear: u64,
+    pub(crate) disq_preclear_read: u64,
+    pub(crate) disq_preclear_write: u64,
+    pub(crate) disq_preclear_write_bytes: u64,
     pub(crate) disq_queue: u64,
     pub(crate) disq_external: u64,
     pub(crate) bindless_lists: u64,
@@ -281,7 +284,9 @@ pub(crate) fn global_stats() -> AliasStats {
         obs_clean_ready: 0,
         obs_clean_bytes: 0,
         obs_frames_done: 0,
-        disq_preclear: 0,
+        disq_preclear_read: 0,
+        disq_preclear_write: 0,
+        disq_preclear_write_bytes: 0,
         disq_queue: 0,
         disq_external: 0,
         bindless_lists: 0,
@@ -1218,7 +1223,9 @@ struct TrackerState {
     dry_logged: bool,
     last_repack_frame: u64,
     repacks_done: u64,
-    disq_preclear: u64,
+    disq_preclear_read: u64,
+    disq_preclear_write: u64,
+    disq_preclear_write_bytes: u64,
     disq_queue: u64,
     disq_external: u64,
     bindless_lists: u64,
@@ -1242,7 +1249,9 @@ impl Default for TrackerState {
             dry_logged: false,
             last_repack_frame: 0,
             repacks_done: 0,
-            disq_preclear: 0,
+            disq_preclear_read: 0,
+            disq_preclear_write: 0,
+            disq_preclear_write_bytes: 0,
             disq_queue: 0,
             disq_external: 0,
             bindless_lists: 0,
@@ -1610,7 +1619,12 @@ impl AliasManager {
                         if obs.read_before_init_strikes >= ALIAS_MAX_READ_BEFORE_INIT_STRIKES {
                             obs.ever_read_before_init = true;
                             if st.unalias_permanent.insert(object) {
-                                st.disq_preclear = st.disq_preclear.saturating_add(1);
+                                if (flags & ALIAS_EVT_READ) != 0 {
+                                    st.disq_preclear_read = st.disq_preclear_read.saturating_add(1);
+                                } else {
+                                    st.disq_preclear_write = st.disq_preclear_write.saturating_add(1);
+                                    st.disq_preclear_write_bytes = st.disq_preclear_write_bytes.saturating_add(bytes);
+                                }
                             }
                             st.eligible.remove(&tex_id);
                         }
@@ -1947,7 +1961,9 @@ impl AliasManager {
                     logical_mib = logical >> 20,
                     physical_mib = physical >> 20,
                     saved_mib = logical.saturating_sub(physical) >> 20,
-                    disq_preclear = st.disq_preclear,
+                    disq_pcr = st.disq_preclear_read,
+                    disq_pcw = st.disq_preclear_write,
+                    disq_pcw_mib = st.disq_preclear_write_bytes >> 20,
                     disq_queue = st.disq_queue,
                     disq_external = st.disq_external,
                     bindless_lists = st.bindless_lists,
@@ -2199,7 +2215,9 @@ impl AliasManager {
             obs_clean_ready,
             obs_clean_bytes,
             obs_frames_done: st.obs_frames_done,
-            disq_preclear: st.disq_preclear,
+            disq_preclear_read: st.disq_preclear_read,
+            disq_preclear_write: st.disq_preclear_write,
+            disq_preclear_write_bytes: st.disq_preclear_write_bytes,
             disq_queue: st.disq_queue,
             disq_external: st.disq_external,
             bindless_lists: st.bindless_lists,
@@ -2252,15 +2270,16 @@ mod tests {
 
     #[test]
     fn alias_mode_env_parsing_covers_all_switches() {
-        assert_eq!(alias_mode_from(None), AliasMode::V2);
-        assert_eq!(alias_mode_from(Some("")), AliasMode::V2);
+        assert_eq!(alias_mode_from(None), AliasMode::V2Dry);
+        assert_eq!(alias_mode_from(Some("")), AliasMode::V2Dry);
+        assert_eq!(alias_mode_from(Some("v2_dry")), AliasMode::V2Dry);
+        assert_eq!(alias_mode_from(Some("dry")), AliasMode::V2Dry);
         assert_eq!(alias_mode_from(Some("1")), AliasMode::V2);
+        assert_eq!(alias_mode_from(Some("on")), AliasMode::V2);
         assert_eq!(alias_mode_from(Some("v2")), AliasMode::V2);
         assert_eq!(alias_mode_from(Some("full")), AliasMode::V2);
         assert_eq!(alias_mode_from(Some("5b")), AliasMode::V2);
         assert_eq!(alias_mode_from(Some("alias")), AliasMode::V2);
-        assert_eq!(alias_mode_from(Some("v2_dry")), AliasMode::V2Dry);
-        assert_eq!(alias_mode_from(Some("dry")), AliasMode::V2Dry);
         assert_eq!(alias_mode_from(Some("pool_only")), AliasMode::PoolOnly);
         assert_eq!(alias_mode_from(Some("pool")), AliasMode::PoolOnly);
         assert_eq!(alias_mode_from(Some("5a")), AliasMode::PoolOnly);
@@ -2313,18 +2332,20 @@ mod tests {
         // - 30: whole-clear in list 3 (back-to-back with 10: 2+1 < 3 is FALSE -> MUST NOT alias with 10!)
         // - 40: touched on compute queue (which=1) -> PERMANENTLY DISQUALIFIED!
         // - 50: touched in DLSS/NRD external pass -> PERMANENTLY DISQUALIFIED!
-        // - 60: read before clear (cross-frame temporal history) -> PERMANENTLY DISQUALIFIED!
-        for &(id, obj) in &[(10, 0x1000), (20, 0x2000), (30, 0x3000), (40, 0x4000), (50, 0x5000), (60, 0x6000)] {
+        // - 60: read before clear (cross-frame temporal history -> disq_preclear_read)
+        // - 70: write without clear and zero prior read (full-screen overwrite -> disq_preclear_write)
+        for &(id, obj) in &[(10, 0x1000), (20, 0x2000), (30, 0x3000), (40, 0x4000), (50, 0x5000), (60, 0x6000), (70, 0x7000)] {
             mgr.register_candidate(id, obj, 20 << 20);
         }
 
         let mut solved_plan = None;
         for i in 1..=u64::from(ALIAS_WARMUP_FRAMES) {
             let f = 1000 + i;
-            // List 1 (gfx): clear + write 10; temporal pre-clear read on 60
+            // List 1 (gfx): clear + write 10; temporal pre-clear read on 60; clearless write on 70
             let mut l1 = AliasListLog::new(true, 0);
             l1.note_whole_clear(10);
             l1.note(60, ALIAS_EVT_READ);
+            l1.note(70, ALIAS_EVT_WROTE);
             mgr.observe_submitted_list(0, false, &l1);
             // List 2 (gfx): SRV read 10; external pass touch on 50
             let mut l2 = AliasListLog::new(true, 0);
@@ -2359,7 +2380,13 @@ mod tests {
         let (placements, slabs) = solved_plan.expect("frame 180 must emit solved V2 alias plan");
         assert!(placements.iter().any(|p| p.tex_id == 10), "clean SRV-exposed transient 10 MUST alias in V2");
         assert!(placements.iter().any(|p| p.tex_id == 20), "clean disjoint SRV-exposed transient 20 MUST alias with 10");
-        assert!(placements.iter().all(|p| !matches!(p.tex_id, 40 | 50 | 60)), "disqualified targets must never alias");
+        assert!(placements.iter().all(|p| !matches!(p.tex_id, 40 | 50 | 60 | 70)), "disqualified targets must never alias");
+        let st_diag = mgr.alias_stats();
+        assert_eq!(st_diag.disq_preclear_read, 1, "60 must count under pcr (temporal pre-clear read)");
+        assert_eq!(st_diag.disq_preclear_write, 1, "70 must count under pcw (clearless first-write)");
+        assert_eq!(st_diag.disq_preclear_write_bytes, 20 << 20, "pcw bytes must record 70's 20 MiB");
+        assert_eq!(st_diag.disq_queue, 1);
+        assert_eq!(st_diag.disq_external, 1);
         let p10 = placements.iter().find(|p| p.tex_id == 10).unwrap();
         let p20 = placements.iter().find(|p| p.tex_id == 20).unwrap();
         assert_eq!(p10.slab_idx, p20.slab_idx);

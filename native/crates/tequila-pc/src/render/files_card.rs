@@ -205,11 +205,16 @@ fn defrag_preview_on() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_DEFRAG_PACE_OPT"))
 }
 
-/// `LARP_PC_FILES_DEFRAG_V2=0` reverts Wave D3.2 (`P5`) over-budget free-slack tightening, slack-gated compaction budget,
-/// and pre-overflow cross-kind empty-heap draining to D3.1 defaults.
+/// `LARP_PC_FILES_DEFRAG_V2=1` opts into aggressive over-budget defrag slack tightening and cross-kind empty drain.
+/// Wave D3.3 defaults this OFF after live RTX 4050 A/B testing (`session-1798635174870`) proved D3.1's strict
+/// `MOVES_STRAINED` + warm spare retention delivers `+1.96 FPS` (`-8.8 ms p99`) and `-43%` driver thread load.
+fn defrag_v2_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 fn defrag_v2_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FILES_DEFRAG_V2"))
+    *ON.get_or_init(|| defrag_v2_from(std::env::var("LARP_PC_FILES_DEFRAG_V2").ok().as_deref()))
 }
 
 /// Free-slack threshold (`128 MiB`) above which strained over-budget defragmentation uses `MOVES_OVER` (`16, 2 MiB`)
@@ -3168,6 +3173,13 @@ mod tests {
 
     #[test]
     fn wave_d32_over_budget_tight_slack_and_cross_kind_drain() {
+        // 0. Wave D3.3: opt-in OFF by default so D3.1 MOVES_STRAINED + warm spares remain active unless explicitly opted in.
+        assert!(!defrag_v2_from(None));
+        assert!(!defrag_v2_from(Some("0")));
+        assert!(!defrag_v2_from(Some("off")));
+        assert!(defrag_v2_from(Some("1")));
+        assert!(defrag_v2_from(Some("true")));
+
         // 1. Over-budget free-slack threshold tightens from max(3*16=48M, all/10=110M) -> max(2*16=32M, all/12=92M).
         let all_1108 = 1108 << 20;
         let h16 = 16 << 20;

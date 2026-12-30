@@ -25,8 +25,20 @@ use crate::render::{Landing, landed, landing};
 /// Urgent batch queue wait threshold (microseconds) above which a Zen 4 background-biased decode worker
 /// temporarily lifts priority from `THREAD_PRIORITY_BELOW_NORMAL` to `THREAD_PRIORITY_NORMAL`.
 const URGENT_LIFT_US: u64 = 4_000;
-/// Hysteresis hold before demoting an `URGENT_LIFTED` helper back to `BELOW_NORMAL` during sustained bursts (Wave D3.2 `P6`).
-const URGENT_DEMOTE_HOLD: Duration = Duration::from_millis(150);
+/// Optional hysteresis hold (`LARP_PC_READ_DEMOTE_HOLD_MS`, default `0 ms` in Wave D3.3 after A/B testing proved
+/// `150 ms` hold competed with 6C/12T recording threads for `+1.55 ms` p50 recording cost).
+fn urgent_demote_hold_from(value: Option<&str>) -> Duration {
+    let ms = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(500);
+    Duration::from_millis(ms)
+}
+
+fn urgent_demote_hold() -> Duration {
+    static HOLD: OnceLock<Duration> = OnceLock::new();
+    *HOLD.get_or_init(|| urgent_demote_hold_from(std::env::var("LARP_PC_READ_DEMOTE_HOLD_MS").ok().as_deref()))
+}
 static URGENT_PRIORITY_LIFTS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -34,7 +46,7 @@ thread_local! {
     static URGENT_LIFT_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// `LARP_PC_READ_PRIORITY_OPT=0` restores per-piece `ReadRank::set` and instant `0 ms` demote on `URGENT_LIFTED` (Wave D3.2 `P6`).
+/// `LARP_PC_READ_PRIORITY_OPT=0` restores per-piece `ReadRank::set` on helper groups (Wave D3.2/D3.3 `P6`).
 fn read_priority_opt_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled("LARP_PC_READ_PRIORITY_OPT"))
@@ -880,6 +892,7 @@ impl Reads {
         }
         let zen4_bg = should_bias_reader_bg(reader, self.workers, crate::engine::placement::zen4_placement_active());
         let prio_opt = read_priority_opt_on();
+        let demote_hold = if prio_opt { urgent_demote_hold() } else { Duration::ZERO };
         URGENT_LIFTED.set(false);
         URGENT_LIFT_UNTIL.set(None);
         let drop_raised = |raised: &mut Option<shield::Raised>| {
@@ -981,16 +994,16 @@ impl Reads {
             let pick_waited_us = now_pick.saturating_duration_since(next.queued).as_micros() as u64;
             if urgent_pick_lift_action(zen4_bg, URGENT_LIFTED.get(), next.lane == URGENT, pick_waited_us) {
                 URGENT_LIFTED.set(true);
-                if prio_opt {
-                    URGENT_LIFT_UNTIL.set(Some(now_pick + URGENT_DEMOTE_HOLD));
+                if !demote_hold.is_zero() {
+                    URGENT_LIFT_UNTIL.set(Some(now_pick + demote_hold));
                 }
                 URGENT_PRIORITY_LIFTS.fetch_add(1, Relaxed);
                 if raised.is_none() {
                     // SAFETY: this worker's own thread; temporarily lift for urgent batch drain.
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
                 }
-            } else if prio_opt && zen4_bg && URGENT_LIFTED.get() && next.lane == URGENT {
-                URGENT_LIFT_UNTIL.set(Some(now_pick + URGENT_DEMOTE_HOLD));
+            } else if !demote_hold.is_zero() && zen4_bg && URGENT_LIFTED.get() && next.lane == URGENT {
+                URGENT_LIFT_UNTIL.set(Some(now_pick + demote_hold));
             }
             let mut behind = behind;
             if !group.is_empty() && let Some(read) = behind.take() {
@@ -1725,9 +1738,13 @@ mod burst_tests {
         assert_eq!(helper_group_unpack_rank(mixed_late), THREAD_PRIORITY_NORMAL);
         assert!(helper_group_unpack_rank(mixed_urgent) <= THREAD_PRIORITY_NORMAL);
 
-        // 2. 150 ms hysteresis holds URGENT_LIFTED across momentary queue dips during streaming bursts.
-        assert!(!urgent_drain_demote_with_hold(true, true, true, false, true), "must hold NORMAL while 150ms window active");
-        assert!(urgent_drain_demote_with_hold(true, true, true, true, true), "must demote once 150ms hold expired");
+        // 2. Wave D3.3: default hold is 0 ms (immediate demote on empty urgent queue so 6C/12T recording threads
+        // keep full priority), with opt-in `LARP_PC_READ_DEMOTE_HOLD_MS` hysteresis still supported.
+        assert_eq!(urgent_demote_hold_from(None), Duration::ZERO);
+        assert_eq!(urgent_demote_hold_from(Some("150")), Duration::from_millis(150));
+        assert_eq!(urgent_demote_hold_from(Some("9999")), Duration::from_millis(500));
+        assert!(urgent_drain_demote_with_hold(true, true, true, true, true), "0ms default hold demotes immediately when urgent queue empties");
+        assert!(!urgent_drain_demote_with_hold(true, true, true, false, true), "opt-in hold keeps NORMAL while window active");
         assert!(urgent_drain_demote_with_hold(true, true, true, false, false), "kill-switch LARP_PC_READ_PRIORITY_OPT=0 demotes immediately");
 
         // 3. Helper-park wake predicate: when a helper finishes a lower-lane read under `most = Some(1)`

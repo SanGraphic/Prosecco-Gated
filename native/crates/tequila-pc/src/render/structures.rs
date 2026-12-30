@@ -9,8 +9,14 @@ use super::*;
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
 /// Lower scratch floor used under elevated VRAM pressure (`> 5,000 MiB` or within `900 MiB` of physical VRAM)
-/// when `LARP_RT_BENCH_SHRINK` is active (Wave D3.2).
-const BENCH_PRESSURE_FLOOR: u64 = 8 << 20;
+/// when `LARP_RT_BENCH_SHRINK` is active (Wave D3.3: tightened `8 MiB -> 4 MiB` so 10 active workers stay `<= 40 MiB`).
+const BENCH_PRESSURE_FLOOR: u64 = 4 << 20;
+/// Active low-demand shrink window under pressure (`60` frames = 2 s at 30 FPS).
+const BENCH_ACTIVE_SHRINK_FRAMES: usize = 60;
+/// Consecutive zero-build idle frames before full `0 MiB` bench release under pressure (`90`f = 3 s over budget,
+/// `60`f = 2 s when over physical VRAM).
+const BENCH_IDLE_RELEASE_FRAMES: u64 = 90;
+const BENCH_IDLE_RELEASE_OVER_PHYS: u64 = 60;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
@@ -414,6 +420,8 @@ pub(super) struct BenchWindow {
     current_frame_peak: u64,
     last_frame: u64,
     excess_frames: u64,
+    idle_frames: u64,
+    recent_excess_frames: u64,
 }
 
 impl BenchWindow {
@@ -426,11 +434,23 @@ impl BenchWindow {
             current_frame_peak: 0,
             last_frame: frame_now,
             excess_frames: 0,
+            idle_frames: 0,
+            recent_excess_frames: 0,
         }
     }
 
     pub(super) fn note_used(&mut self, used: u64) {
         self.current_frame_peak = self.current_frame_peak.max(used);
+    }
+
+    fn recent_peak(&self, frames: usize) -> u64 {
+        let count = self.filled.min(frames);
+        let mut peak = 0u64;
+        for offset in 1..=count {
+            let idx = (self.cursor + BENCH_WINDOW_FRAMES - offset) % BENCH_WINDOW_FRAMES;
+            peak = peak.max(self.history[idx]);
+        }
+        peak
     }
 
     fn push_sample(&mut self, sample: u64) {
@@ -442,6 +462,11 @@ impl BenchWindow {
         };
         self.history[self.cursor] = sample;
         self.cursor = (self.cursor + 1) % BENCH_WINDOW_FRAMES;
+        if sample == 0 {
+            self.idle_frames = self.idle_frames.saturating_add(1);
+        } else {
+            self.idle_frames = 0;
+        }
         if sample >= self.window_peak {
             self.window_peak = sample;
         } else if evicted == self.window_peak {
@@ -459,34 +484,45 @@ impl BenchWindow {
         }
         let delta = frame_now - self.last_frame;
         let first = std::mem::take(&mut self.current_frame_peak);
-        self.push_sample(first);
-        let threshold_for = |peak: u64| -> u64 {
-            if peak == 0 && floor < BENCH {
+        let update_excess = |this: &mut Self| {
+            let legacy_threshold = BENCH.max(this.window_peak.saturating_mul(2));
+            if retained_bytes > legacy_threshold {
+                this.excess_frames = this.excess_frames.saturating_add(1);
+            } else {
+                this.excess_frames = 0;
+            }
+            let recent = this.recent_peak(BENCH_ACTIVE_SHRINK_FRAMES);
+            let recent_threshold = if recent == 0 && floor < BENCH {
                 0
             } else {
-                floor.max(peak.saturating_mul(2))
+                floor.max(recent.saturating_mul(2))
+            };
+            if retained_bytes > recent_threshold {
+                this.recent_excess_frames = this.recent_excess_frames.saturating_add(1);
+            } else {
+                this.recent_excess_frames = 0;
             }
         };
-        if retained_bytes > threshold_for(self.window_peak) {
-            self.excess_frames = self.excess_frames.saturating_add(1);
-        } else {
-            self.excess_frames = 0;
-        }
+        self.push_sample(first);
+        update_excess(self);
         let idle = delta - 1;
         let step_idle = idle.min(BENCH_WINDOW_FRAMES as u64);
         for _ in 0..step_idle {
             self.push_sample(0);
-            if retained_bytes > threshold_for(self.window_peak) {
-                self.excess_frames = self.excess_frames.saturating_add(1);
+            update_excess(self);
+        }
+        if idle > step_idle {
+            let extra = idle - step_idle;
+            self.idle_frames = self.idle_frames.saturating_add(extra);
+            if retained_bytes > BENCH {
+                self.excess_frames = self.excess_frames.saturating_add(extra);
             } else {
                 self.excess_frames = 0;
             }
-        }
-        if idle > step_idle {
-            if retained_bytes > threshold_for(self.window_peak) {
-                self.excess_frames = self.excess_frames.saturating_add(idle - step_idle);
+            if retained_bytes > 0 {
+                self.recent_excess_frames = self.recent_excess_frames.saturating_add(extra);
             } else {
-                self.excess_frames = 0;
+                self.recent_excess_frames = 0;
             }
         }
         self.last_frame = frame_now;
@@ -508,19 +544,29 @@ impl BenchWindow {
         (target < retained_bytes).then_some(target)
     }
 
-    /// Wave D3.2 pressure-aware action: releases completely (`0 MiB`) after `300` idle frames (`window_peak == 0`)
-    /// or shrinks active low-demand recorders down to `BENCH_PRESSURE_FLOOR` (`8 MiB`, power-of-two `>= 2 * peak`).
-    pub(super) fn shrink_action(&self, retained_bytes: u64, pressure_elevated: bool, shrink_v2: bool) -> BenchAction {
+    /// Wave D3.3 pressure-aware action: releases completely (`0 MiB`) after `90` idle frames over budget
+    /// (`60` frames when over physical VRAM) or shrinks active low-demand recorders after `60` excess frames
+    /// down to `BENCH_PRESSURE_FLOOR` (`4 MiB`, power-of-two `>= 2 * recent_peak`).
+    pub(super) fn shrink_action(&self, retained_bytes: u64, pressure_elevated: bool, over_physical: bool, shrink_v2: bool) -> BenchAction {
         if !shrink_v2 {
             return self.shrink_target(retained_bytes, pressure_elevated).map_or(BenchAction::Keep, BenchAction::Shrink);
         }
-        if !pressure_elevated || self.excess_frames < BENCH_WINDOW_FRAMES as u64 {
+        if !pressure_elevated {
             return BenchAction::Keep;
         }
-        if self.window_peak == 0 {
+        let release_after = if over_physical {
+            BENCH_IDLE_RELEASE_OVER_PHYS
+        } else {
+            BENCH_IDLE_RELEASE_FRAMES
+        };
+        if self.idle_frames >= release_after {
             return BenchAction::Release;
         }
-        let threshold = BENCH_PRESSURE_FLOOR.max(self.window_peak.saturating_mul(2));
+        if self.recent_excess_frames < BENCH_ACTIVE_SHRINK_FRAMES as u64 {
+            return BenchAction::Keep;
+        }
+        let peak = self.recent_peak(BENCH_ACTIVE_SHRINK_FRAMES);
+        let threshold = BENCH_PRESSURE_FLOOR.max(peak.saturating_mul(2));
         let target = threshold.next_power_of_two().max(BENCH_PRESSURE_FLOOR);
         if target < retained_bytes {
             BenchAction::Shrink(target)
@@ -531,6 +577,7 @@ impl BenchWindow {
 
     pub(super) fn reset_after_shrink(&mut self) {
         self.excess_frames = 0;
+        self.recent_excess_frames = 0;
     }
 }
 
@@ -1087,12 +1134,13 @@ impl Recorder {
         }
         let frame_now = self.shared().rays.frame_now();
         let pressure = local_vram_pressure_elevated();
+        let over_phys = crate::render::card::physical_overflow_bytes() > 0;
         let shrink_v2 = rays::bench_shrink_on();
         let floor = if shrink_v2 { BENCH_PRESSURE_FLOOR } else { BENCH };
         let action = {
             let Some(b) = self.bench.as_mut() else { return };
             b.window.advance_frame_with(frame_now, b.bytes, floor);
-            b.window.shrink_action(b.bytes, pressure, shrink_v2)
+            b.window.shrink_action(b.bytes, pressure, over_phys, shrink_v2)
         };
         match action {
             BenchAction::Keep => {}
@@ -2130,34 +2178,41 @@ mod d29_tests {
 
     #[test]
     fn wave_d32_bench_idle_zero_release_and_8m_pressure_floor() {
-        // 1. Recorder with 0 RT builds for 300 frames releases its 32 MiB bench completely under pressure.
+        assert_eq!(BENCH_PRESSURE_FLOOR, 4 << 20);
+        // 1. Recorder with 0 RT builds releases completely after 60f over physical VRAM and 90f over budget!
         let mut idle = BenchWindow::new(0);
         let retained = BENCH;
-        for f in 1..=299 {
+        for f in 1..=59 {
             idle.advance_frame_with(f, retained, BENCH_PRESSURE_FLOOR);
-            assert_eq!(idle.shrink_action(retained, true, true), BenchAction::Keep);
+            assert_eq!(idle.shrink_action(retained, true, true, true), BenchAction::Keep);
         }
-        idle.advance_frame_with(300, retained, BENCH_PRESSURE_FLOOR);
-        assert_eq!(idle.shrink_action(retained, false, true), BenchAction::Keep, "healthy VRAM keeps bench");
-        assert_eq!(idle.shrink_action(retained, true, false), BenchAction::Keep, "kill-switch LARP_RT_BENCH_SHRINK=0 keeps 32 MiB floor");
-        assert_eq!(idle.shrink_action(retained, true, true), BenchAction::Release, "300 idle frames under pressure releases 32 MiB -> 0 MiB");
+        idle.advance_frame_with(60, retained, BENCH_PRESSURE_FLOOR);
+        assert_eq!(idle.shrink_action(retained, false, true, true), BenchAction::Keep, "healthy VRAM keeps bench");
+        assert_eq!(idle.shrink_action(retained, true, true, false), BenchAction::Keep, "kill-switch LARP_RT_BENCH_SHRINK=0 keeps 32 MiB floor");
+        assert_eq!(idle.shrink_action(retained, true, true, true), BenchAction::Release, "60 idle frames over physical releases 32 MiB -> 0 MiB");
+        assert_eq!(idle.shrink_action(retained, true, false, true), BenchAction::Shrink(BENCH_PRESSURE_FLOOR), "60f over budget (not over phys) shrinks to 4 MiB first");
+        for f in 61..=89 {
+            idle.advance_frame_with(f, BENCH_PRESSURE_FLOOR, BENCH_PRESSURE_FLOOR);
+            assert_eq!(idle.shrink_action(BENCH_PRESSURE_FLOOR, true, false, true), BenchAction::Keep);
+        }
+        idle.advance_frame_with(90, BENCH_PRESSURE_FLOOR, BENCH_PRESSURE_FLOOR);
+        assert_eq!(idle.shrink_action(BENCH_PRESSURE_FLOOR, true, false, true), BenchAction::Release, "90 idle frames over budget releases 4 MiB -> 0 MiB");
 
-        // 2. Active low-demand recorder (3 MiB peak) shrinks 32 MiB -> 8 MiB under pressure (power-of-two >= 2*peak).
+        // 2. Active low-demand recorder (1.5 MiB peak -> 2*1.5 = 3 -> floor 4 MiB) shrinks 32 -> 4 MiB in 60 frames!
         let mut active = BenchWindow::new(0);
-        for f in 1..=300 {
-            active.note_used(3 << 20);
+        for f in 1..=60 {
+            active.note_used(1536 << 10);
             active.advance_frame_with(f, retained, BENCH_PRESSURE_FLOOR);
         }
-        assert_eq!(active.window_peak(), 3 << 20);
-        assert_eq!(active.shrink_action(retained, true, true), BenchAction::Shrink(BENCH_PRESSURE_FLOOR));
-        assert_eq!(active.shrink_action(BENCH_PRESSURE_FLOOR, true, true), BenchAction::Keep);
+        assert_eq!(active.shrink_action(retained, true, false, true), BenchAction::Shrink(BENCH_PRESSURE_FLOOR));
+        assert_eq!(active.shrink_action(BENCH_PRESSURE_FLOOR, true, false, true), BenchAction::Keep);
 
-        // 3. Moderate active demand (6 MiB peak -> 2*6 = 12 -> next_power_of_two = 16 MiB) shrinks 32 -> 16 MiB.
+        // 3. Moderate active demand (3 MiB peak -> 2*3 = 6 -> next_power_of_two = 8 MiB) shrinks 32 -> 8 MiB.
         let mut mid = BenchWindow::new(0);
-        for f in 1..=300 {
-            mid.note_used(6 << 20);
+        for f in 1..=60 {
+            mid.note_used(3 << 20);
             mid.advance_frame_with(f, retained, BENCH_PRESSURE_FLOOR);
         }
-        assert_eq!(mid.shrink_action(retained, true, true), BenchAction::Shrink(16 << 20));
+        assert_eq!(mid.shrink_action(retained, true, false, true), BenchAction::Shrink(8 << 20));
     }
 }

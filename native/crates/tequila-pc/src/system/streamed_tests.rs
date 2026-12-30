@@ -421,3 +421,77 @@ fn wave_d27_off_lock_allocate_decommit_and_coalesce_respect_pinned_ranges() {
     let guard = decommit(&pool_mutex, guard, empty_unpinned);
     assert!(is_empty(&guard) && guard.reserved.is_empty() && WRONG.get() == 0);
 }
+
+#[test]
+fn wave_d3_stream_smooth_joins_only_neighbors_and_rolls_back_merged_commit_failure() {
+    let make_pool = |pages: usize, kept_pages: usize| {
+        let figure = |value: usize| -> &'static AtomicU64 { Box::leak(Box::new(AtomicU64::new(value as u64))) };
+        let starved = Box::leak(Box::new(AtomicU8::new(0)));
+        let base = memory::range(pages * PAGE, 0, false).expect("range");
+        let mut p = Pool::new(base, pages * PAGE, Figures { used: figure(0), most: figure(0), budget: figure(pages * PAGE), starved }, awaited, kept_pages * PAGE);
+        p.off_lock = true;
+        Mutex::new(p)
+    };
+
+    for (smooth, coalesce) in [(false, true), (true, false), (true, true)] {
+        let mutex = make_pool(9, 0);
+        let base = {
+            let mut p = lock(&mutex);
+            p.smooth = smooth;
+            p.kept.coalesce = coalesce;
+            p.at
+        };
+        // Allocation order is not address order. Page 7 is buddy padding.
+        let mut chunks = Asks::new(&[], &[PAGE, 2 * PAGE, PAGE, 3 * PAGE, PAGE]);
+        let original = [(0, 1), (2, 2), (1, 1), (4, 3), (8, 1)];
+        let joined = [(0, 7), (8, 1)];
+        let mut gap = Asks::new(&[], &[PAGE]);
+        let mut calls = Vec::new();
+        assert!(allocate(&mutex, chunks.list(), memory::commit).1);
+        assert_eq!(lock(&mutex).counts.commits, if smooth { 2 } else { 5 });
+        let mut g = lock(&mutex);
+        g.give_back(chunks.list());
+        let g = decommit(&mutex, g, |at, bytes| {
+            assert_eq!(mutex.try_lock().unwrap().reserved.len(), original.len());
+            if calls.is_empty() {
+                assert!(allocate(&mutex, gap.list(), memory::commit).1);
+                assert_eq!(gap.at(0), base + 7 * PAGE);
+                assert!(!allocate(&mutex, Asks::new(&[], &[PAGE]).list(), memory::commit).1);
+            }
+            calls.push(((at - base) / PAGE, bytes / PAGE));
+            memory::empty(at, bytes);
+        });
+        assert_eq!(calls, if smooth && coalesce { &joined[..] } else { &original[..] });
+        assert_eq!(g.counts.decommits, calls.len() as u64);
+        drop(g);
+        let mut g = lock(&mutex);
+        g.give_back(gap.list());
+        let g = decommit(&mutex, g, memory::empty);
+        assert!(is_empty(&g) && g.reserved.is_empty() && WRONG.get() == 0);
+    }
+
+    // Failed merged commit rolls back both shared and whole chunks cleanly.
+    let mutex = make_pool(9, 9);
+    lock(&mutex).smooth = true;
+    let mut chunks = Asks::new(&[], &[SLOT, 2 * PAGE, SLOT, PAGE, 3 * PAGE, PAGE]);
+    let (pool, ok) = allocate(&mutex, chunks.list(), |at, bytes| {
+        let pool = mutex.try_lock().unwrap();
+        assert!(pool.room.iter().flatten().all(BTreeSet::is_empty));
+        if at == pool.at {
+            assert_eq!(bytes, 7 * PAGE);
+            drop(pool);
+            memory::commit(at, bytes)
+        } else {
+            assert_eq!((at, bytes), (pool.at + 8 * PAGE, PAGE));
+            false
+        }
+    });
+    assert!(!ok);
+    assert_eq!((pool.counts.commits, pool.kept.pages, pool.counts.out), (2, 0, 0));
+    drop(pool);
+    assert!(allocate(&mutex, chunks.list(), memory::commit).1);
+    let mut g = lock(&mutex);
+    g.give_back(chunks.list());
+    let g = decommit(&mutex, g, memory::empty);
+    assert!(is_empty(&g) && g.reserved.is_empty() && WRONG.get() == 0);
+}

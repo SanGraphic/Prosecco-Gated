@@ -512,6 +512,7 @@ struct Pool {
     free: Free,
     kept: Kept,
     off_lock: bool,
+    smooth: bool,
     cold: Vec<(u32, u32)>,
     evicted: Vec<(u32, u32)>,
     reserved: BTreeMap<u32, u32>,
@@ -550,6 +551,7 @@ impl Pool {
             free: Free::new(pages),
             kept: Kept::new(pages, (kept_bytes / PAGE).min(pages as usize) as u32),
             off_lock: false,
+            smooth: false,
             cold: Vec::new(),
             evicted: Vec::new(),
             reserved: BTreeMap::new(),
@@ -897,6 +899,27 @@ fn lock(pool: &Mutex<Pool>) -> MutexGuard<'_, Pool> {
     guard
 }
 
+/// One Windows call per contiguous stretch of this batch, even across chunks.
+/// Sort only the caller's private buffer, outside the pool lock. Keep the individual
+/// records for rollback and reservation removal. Never include buddy padding or gaps.
+fn page_runs(batch: &mut [(u32, u32)], join: bool) -> impl Iterator<Item = (u32, u32)> + '_ {
+    // Single runs and ordered, separated spans can go straight through.
+    let join = join && batch.windows(2).any(|pair| pair[0].0 + pair[0].1 >= pair[1].0);
+    if join {
+        batch.sort_unstable_by_key(|&(page, _)| page);
+    }
+    let mut runs = batch.iter().copied().peekable();
+    std::iter::from_fn(move || {
+        let (page, mut pages) = runs.next()?;
+        if join {
+            while let Some((_, n)) = runs.next_if(|&(next, _)| next == page + pages) {
+                pages += n;
+            }
+        }
+        Some((page, pages))
+    })
+}
+
 /// Off-lock decommit preserving Prosecco's `empty_unpinned()` D3D12 pin exclusion (0x80070057-free!).
 fn decommit<'a>(mutex: &'a Mutex<Pool>, mut pool: MutexGuard<'a, Pool>, mut empty: impl FnMut(usize, usize)) -> MutexGuard<'a, Pool> {
     if pool.evicted.is_empty() {
@@ -904,13 +927,16 @@ fn decommit<'a>(mutex: &'a Mutex<Pool>, mut pool: MutexGuard<'a, Pool>, mut empt
     }
     debug_assert!(pool.cold.is_empty(), "a pending list must take its commits before unlocking");
     let base = pool.at;
+    let join = pool.smooth && pool.kept.coalesce;
     let mut runs = std::mem::take(&mut pool.evicted);
     drop(pool);
-    for &(page, pages) in &runs {
+    let mut calls = 0;
+    for (page, pages) in page_runs(&mut runs, join) {
+        calls += 1;
         empty(base + page as usize * PAGE, pages as usize * PAGE);
     }
     pool = lock(mutex);
-    pool.counts.decommits += runs.len() as u64;
+    pool.counts.decommits += calls;
     for (page, pages) in runs.drain(..) {
         let end = pool.reserved.remove(&page);
         debug_assert_eq!(end, Some(page + pages));
@@ -933,10 +959,11 @@ fn allocate(mutex: &Mutex<Pool>, list: List, commit: impl Fn(usize, usize) -> bo
     }
     pool.share_cold(false);
     let base = pool.at;
-    let cold = std::mem::take(&mut pool.cold);
+    let join = pool.smooth;
+    let mut cold = std::mem::take(&mut pool.cold);
     drop(decommit(mutex, pool, empty_unpinned));
     let mut calls = 0;
-    let committed = cold.iter().all(|&(page, pages)| {
+    let committed = page_runs(&mut cold, join).all(|(page, pages)| {
         calls += 1;
         commit(base + page as usize * PAGE, pages as usize * PAGE)
     });
@@ -1018,7 +1045,8 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let kept = kept_bytes();
         let mut pool = Pool::new(at, bytes, figures, awaited, kept);
         pool.off_lock = stream_flag("LARP_PC_STREAM_POOL_OPT");
-        tracing::info!(off_lock = pool.off_lock, kept_mib = pool.kept.most as usize * PAGE >> 20, "streamed memory: pool configuration");
+        pool.smooth = pool.off_lock && stream_flag("LARP_PC_STREAM_SMOOTH");
+        tracing::info!(off_lock = pool.off_lock, kept_mib = pool.kept.most as usize * PAGE >> 20, smooth = pool.smooth, "streamed memory: pool configuration");
         POOL.set(Mutex::new(pool)).is_ok()
     }
 }

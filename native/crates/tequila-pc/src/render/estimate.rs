@@ -179,6 +179,16 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (79 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = (160 * 90 * 16 + 2) * 16;
 
+type Groups = (Part, [u32; 2], u32);
+
+const PLACE: Groups = (Part::Place, [8, 9], 1);
+const GATHER: Groups = (Part::Gather, [5, 90], 1);
+
+/// What follows where reflections find nothing. (They read a point's own surface, and none of those beside it.)
+fn behind_reflections(groups: [u32; 2]) -> [Groups; 3] {
+    [PLACE, GATHER, (Part::Reflect, groups, 1)]
+}
+
 struct Passes {
     signature: ID3D12RootSignature,
     parts: Vec<ID3D12PipelineState>,
@@ -446,7 +456,7 @@ impl Recorder {
     /// # Safety
     /// The dispatch was recorded just now, with [`Recorder::arguments`]; the context's thread.
     pub(super) unsafe fn follow(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, plan: &Plan, role: Role) {
-        const GATHERED: [(Part, [u32; 2], u32); 3] = [(Part::Place, [8, 9], 1), (Part::Gather, [5, 90], 1), (Part::GatherMore, [450, 1], 1)];
+        const GATHERED: [Groups; 3] = [PLACE, GATHER, (Part::GatherMore, [450, 1], 1)];
         let wanted = Wanted::now();
         if !wanted.follows(role) || role == Role::Misses && ctx!(self, pipe.values().1, u32) > SEEN_THROUGH {
             return;
@@ -491,7 +501,7 @@ impl Recorder {
                     };
                     match depth {
                         Some(depth) => {
-                            let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Reflect, groups, 1)];
+                            let parts = behind_reflections(groups);
                             self.run_passes(list, &image, depth.slot, [wanted.reflections, 0.0], depth.size(), &parts);
                         }
                         None => self.run_passes(list, &image, image.slot, [wanted.reflections, 0.0], size, &[(Part::Bound, groups, 1)]),
@@ -607,5 +617,20 @@ impl Recorder {
         self.forget_state(0);
         self.say_once(Role::MirrorSky, [to.title.width as u32, to.title.height], wanted.share * wanted.mirror);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn behind_reflections_skips_gather_more() {
+        let parts = behind_reflections([16, 9]);
+        assert_eq!(parts[0].0 as usize, Part::Place as usize);
+        assert_eq!(parts[1].0 as usize, Part::Gather as usize);
+        assert_eq!(parts[2].0 as usize, Part::Reflect as usize);
+        assert_eq!(parts[2].1, [16, 9]);
+        assert!(parts.iter().all(|(p, ..)| (*p as usize) != (Part::GatherMore as usize)));
     }
 }

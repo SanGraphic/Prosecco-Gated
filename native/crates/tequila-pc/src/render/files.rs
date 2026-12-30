@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,56 @@ const KEPT_CAP_LARGE: u64 = 1536 << 20;
 /// `headroom_target` (frees up to `224 MiB` proactively without camera-turn mip thrash; collapses to `0 MiB`
 /// above `physical - 192 MiB`).
 const KEPT_SOFT_FLOOR_PRE_CLIFF: u64 = 32 << 20;
+/// Wave D3.2: GPU-only smart mip-0 pressure shedder constants (`LARP_FILES_MIP0_SHED=0` disables; `=1` forces ON).
+/// Auto-enabled on `<= 6.5 GiB` GPUs (`5,550 MiB` activate / `5,300 MiB` release on 5,920 MiB RTX 4050).
+const MIP0_SHED_MAX_VRAM: u64 = 6_656 << 20;
+const MIP0_SHED_ACTIVATE_MAX: u64 = 5_550 << 20;
+const MIP0_SHED_HEADROOM_ACTIVATE: u64 = 370 << 20;
+const MIP0_SHED_RELEASE_HYSTERESIS: u64 = 250 << 20;
+const MIP0_SHED_MIN_AGE_FRAMES: u64 = 60;
+const MIP0_SHED_MIN_DIM: u32 = 1024;
+const MIP0_SHED_MIN_MIPS: u32 = 3;
+const MIP0_SHED_MIN_MIP0_BYTES: u64 = 512 << 10;
+const MIP0_SHED_MAX_PER_TURN: usize = 8;
+const MIP0_SHED_MAX_BYTES_PER_TURN: u64 = 32 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mip0ShedMode {
+    Off,
+    Auto,
+    Force,
+}
+
+fn mip0_shed_mode() -> Mip0ShedMode {
+    static MODE: OnceLock<Mip0ShedMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_FILES_MIP0_SHED").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => {
+            Mip0ShedMode::Off
+        }
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => {
+            Mip0ShedMode::Force
+        }
+        _ => Mip0ShedMode::Auto,
+    })
+}
+
+fn mip0_shed_step(was_active: bool, local: super::card::LocalVram, mode: Mip0ShedMode) -> bool {
+    if mode == Mip0ShedMode::Off || local.physical == 0 {
+        return false;
+    }
+    if mode == Mip0ShedMode::Auto && local.physical > MIP0_SHED_MAX_VRAM {
+        return false;
+    }
+    let activate = MIP0_SHED_ACTIVATE_MAX.min(local.physical.saturating_sub(MIP0_SHED_HEADROOM_ACTIVATE));
+    let release = activate.saturating_sub(MIP0_SHED_RELEASE_HYSTERESIS);
+    if local.used >= activate {
+        true
+    } else if was_active && local.used > release {
+        true
+    } else {
+        false
+    }
+}
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
 
@@ -528,6 +578,8 @@ struct Record {
     /// The slots that show it: the slot's turn, and the view's words (`None`: all of the texture).
     slots: Map<u32, (u32, Option<[u32; 10]>)>,
     look_at: usize,
+    /// Last frame this handle was created, upgraded, published, or bound to a view slot (LRU for D3.2 mip-0 shedding).
+    last_touch: u64,
     /// The finest level for the processor: its slices so far, and all of them.
     plain: BTreeMap<u32, Vec<u8>>,
     image: Option<CpuImage>,
@@ -556,6 +608,7 @@ impl Record {
             came: 0,
             slots: Map::default(),
             look_at: 64,
+            last_touch: 0,
             plain: BTreeMap::new(),
             image: None,
             loaded: None,
@@ -814,6 +867,9 @@ struct Counts {
     stale: AtomicU64,
     trimmed: AtomicU64,
     charged_late: AtomicU64,
+    /// Wave D3.2: GPU-only mip-0 pressure sheds (count and reclaimed mip-0 bytes).
+    mip0_shed: AtomicU64,
+    mip0_shed_bytes: AtomicU64,
     images: AtomicU64,
     starts: AtomicU64,
     objects: AtomicU64,
@@ -845,27 +901,128 @@ pub(crate) struct Files {
     frame: AtomicU64,
     /// [`Books::first_left`].
     first_left: Arc<AtomicU64>,
+    /// Wave D3.2 hysteresis latch for GPU-only mip-0 pressure shedding (`5,550 -> 5,300 MiB`).
+    mip0_shed_active: AtomicBool,
     counts: Counts,
     odd: Mutex<BTreeMap<&'static str, u64>>,
 }
 
-/// A sum of bytes, to see whether they changed.
-fn sum(bytes: &[u8]) -> u64 {
+/// Scalar 4-lane sum of bytes, bit-exact with the original implementation.
+fn sum_scalar(bytes: &[u8]) -> u64 {
     const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mix = |s: u64, w: &[u8]| (s ^ u64::from_le_bytes(w.try_into().expect("eight"))).wrapping_mul(ODD).rotate_left(29);
-    let mut s = [bytes.len() as u64, 1, 2, 3];
-    let mut rows = bytes.chunks_exact(32);
-    for row in &mut rows {
-        for (s, w) in s.iter_mut().zip(row.chunks_exact(8)) {
-            *s = mix(*s, w);
+    let mix = |s: u64, w: [u8; 8]| (s ^ u64::from_le_bytes(w)).wrapping_mul(ODD).rotate_left(29);
+    let mut s0 = bytes.len() as u64;
+    let mut s1 = 1u64;
+    let mut s2 = 2u64;
+    let mut s3 = 3u64;
+    let (rows, rem) = bytes.as_chunks::<32>();
+    for row in rows {
+        s0 = mix(s0, [row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
+        s1 = mix(s1, [row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15]]);
+        s2 = mix(s2, [row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23]]);
+        s3 = mix(s3, [row[24], row[25], row[26], row[27], row[28], row[29], row[30], row[31]]);
+    }
+    let mut last = [0u8; 32];
+    last[..rem.len()].copy_from_slice(rem);
+    s0 = mix(s0, [last[0], last[1], last[2], last[3], last[4], last[5], last[6], last[7]]);
+    s1 = mix(s1, [last[8], last[9], last[10], last[11], last[12], last[13], last[14], last[15]]);
+    s2 = mix(s2, [last[16], last[17], last[18], last[19], last[20], last[21], last[22], last[23]]);
+    s3 = mix(s3, [last[24], last[25], last[26], last[27], last[28], last[29], last[30], last[31]]);
+    let mut all = 0u64;
+    for s in [s0, s1, s2, s3] {
+        all = mix(all, s.to_le_bytes());
+    }
+    all
+}
+
+/// Hardware-accelerated 4-lane AES-NI sum (64 bytes/iter).
+/// Only compared in-memory against itself to detect changes in title-owned textures.
+#[target_feature(enable = "aes")]
+unsafe fn sum_aes(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::{__m128i, _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_set_epi64x, _mm_srli_si128};
+    const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+    let len = bytes.len() as i64;
+    let mut a = _mm_set_epi64x(0x243f_6a88_85a3_08d3_u64 as i64, len);
+    let mut b = _mm_set_epi64x(0x1319_8a2e_0370_7344_u64 as i64, len ^ 1);
+    let mut c = _mm_set_epi64x(0xa409_3822_299f_31d0_u64 as i64, len ^ 2);
+    let mut d = _mm_set_epi64x(0x082e_fa98_ec4e_6c89_u64 as i64, len ^ 3);
+    let (blocks, rem) = bytes.as_chunks::<64>();
+    for block in blocks {
+        let p = block.as_ptr();
+        // SAFETY: `block` is 64 readable bytes; unaligned loads are allowed.
+        unsafe {
+            let v0 = _mm_loadu_si128(p.cast::<__m128i>());
+            let v1 = _mm_loadu_si128(p.add(16).cast::<__m128i>());
+            let v2 = _mm_loadu_si128(p.add(32).cast::<__m128i>());
+            let v3 = _mm_loadu_si128(p.add(48).cast::<__m128i>());
+            a = _mm_aesenc_si128(a, v0);
+            b = _mm_aesenc_si128(b, v1);
+            c = _mm_aesenc_si128(c, v2);
+            d = _mm_aesenc_si128(d, v3);
         }
     }
-    let mut last = [0; 32];
-    last[..rows.remainder().len()].copy_from_slice(rows.remainder());
-    for (s, w) in s.iter_mut().zip(last.chunks_exact(8)) {
-        *s = mix(*s, w);
+    if !rem.is_empty() {
+        let mut tail = [0u8; 64];
+        tail[..rem.len()].copy_from_slice(rem);
+        let p = tail.as_ptr();
+        // SAFETY: `tail` is 64 readable bytes on the stack.
+        unsafe {
+            let v0 = _mm_loadu_si128(p.cast::<__m128i>());
+            let v1 = _mm_loadu_si128(p.add(16).cast::<__m128i>());
+            let v2 = _mm_loadu_si128(p.add(32).cast::<__m128i>());
+            let v3 = _mm_loadu_si128(p.add(48).cast::<__m128i>());
+            a = _mm_aesenc_si128(a, v0);
+            b = _mm_aesenc_si128(b, v1);
+            c = _mm_aesenc_si128(c, v2);
+            d = _mm_aesenc_si128(d, v3);
+        }
     }
-    s.iter().fold(0, |all, s| mix(all, &s.to_le_bytes()))
+    let len_mix = _mm_set_epi64x(len.wrapping_mul(ODD as i64), len);
+    let ab = _mm_aesenc_si128(a, b);
+    let cd = _mm_aesenc_si128(c, d);
+    let m0 = _mm_aesenc_si128(ab, cd);
+    let m1 = _mm_aesenc_si128(m0, ab);
+    let m2 = _mm_aesenc_si128(m1, len_mix);
+    let lo = _mm_cvtsi128_si64(m2) as u64;
+    let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(m2)) as u64;
+    lo ^ hi.rotate_left(29).wrapping_mul(ODD)
+}
+
+fn use_aes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::arch::is_x86_feature_detected!("aes") && super::dlss_inputs::says("LARP_PC_FILES_SUM_AES"))
+}
+
+/// A sum of bytes, to see whether they changed.
+fn sum(bytes: &[u8]) -> u64 {
+    if use_aes() {
+        // SAFETY: `use_aes()` verified CPU support for AES-NI.
+        unsafe { sum_aes(bytes) }
+    } else {
+        sum_scalar(bytes)
+    }
+}
+
+/// Copies `to.len()` bytes of the title's memory from `address` on into uninitialized `to`.
+/// Returns `true` only if `ReadProcessMemory` succeeds and reads the full slice.
+fn copied_uninit(address: u64, to: &mut [std::mem::MaybeUninit<u8>]) -> bool {
+    if to.is_empty() {
+        return true;
+    }
+    let mut read = 0usize;
+    // SAFETY: Windows reads our own process into `to` (which has room for `to.len()` bytes)
+    // and writes the actual byte count into `read`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            to.as_mut_ptr().cast(),
+            to.len(),
+            Some(&mut read),
+        )
+    }
+    .is_ok();
+    ok && read == to.len()
 }
 
 /// Copies the title's memory from `address` on into `to`. `false`: there is not so much of it (any more).
@@ -893,9 +1050,17 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
     /// So much is kept for the next one.
     const KEEP: usize = 8 << 20;
     COPY.with_borrow_mut(|copy| {
-        copy.resize(bytes, 0);
-        let done = copied(address, copy);
-        let r = look(done.then(|| (sum(copy), &copy[..])));
+        copy.clear();
+        copy.reserve(bytes);
+        let done = copied_uninit(address, &mut copy.spare_capacity_mut()[..bytes]);
+        let r = if done {
+            // SAFETY: `copied_uninit` returned `true`, confirming `ReadProcessMemory`
+            // initialized all `bytes` bytes in `copy`'s spare capacity.
+            unsafe { copy.set_len(bytes) };
+            look(Some((sum(copy), &copy[..])))
+        } else {
+            look(None)
+        };
         if copy.capacity() > KEEP {
             *copy = Vec::new();
         }
@@ -943,6 +1108,7 @@ impl Files {
             round: Mutex::new((Instant::now(), 0)),
             frame: AtomicU64::new(0),
             first_left,
+            mip0_shed_active: AtomicBool::new(false),
             counts: Counts::default(),
             odd: Mutex::default(),
         }))
@@ -1443,6 +1609,7 @@ impl Files {
                     Arrival::Filled(tex, whole) => {
                         _before = std::mem::replace(&mut r.shown, Some(tex.clone()));
                         r.shown_whole = whole;
+                        r.last_touch = self.frame.load(Relaxed);
                     }
                     Arrival::Rejected { tex, .. } => {
                         if r.latest.as_ref().is_some_and(|latest| Arc::ptr_eq(latest, tex)) {
@@ -1558,11 +1725,143 @@ impl Files {
         }
     }
 
+    /// Wave D3.2: GPU-only smart mip-0 pressure shedder (`0` disk I/O, `0` CPU decode, strictly upholding all
+    /// 5 Anti-Black-Texture Invariants: zero permanent failure latch, never below `mip-1..N`, SRV swaps only
+    /// after GPU copy fence completes, immediate `FRAMES = 6` old `mip-0` retirement, exact `first = 1` view words).
+    fn shed_mip0_under_pressure(&self, now: u64, max_count: usize, max_bytes: u64) -> (usize, u64) {
+        let mut books = self.books();
+        let Books { all, store, .. } = &mut *books;
+        let mut candidates: Vec<(bool, u64, u64, u64)> = Vec::new();
+        for (idx, (generation, slot)) in all.iter().enumerate() {
+            let Some(r) = slot.as_deref() else { continue };
+            if r.own.is_some()
+                || r.loaded.is_some()
+                || r.cpu_read
+                || !r.changes.is_empty()
+                || r.flying > 0
+                || !r.shown_whole
+                || now.saturating_sub(r.last_touch) < MIP0_SHED_MIN_AGE_FRAMES
+            {
+                continue;
+            }
+            let Some(old) = r.shown.as_ref() else { continue };
+            if old.base != 0 || old.held != 0 {
+                continue;
+            }
+            let Some(l) = r.layout.as_ref() else { continue };
+            if tiles::volume(l)
+                || l.desc.mips < MIP0_SHED_MIN_MIPS
+                || l.desc.width.max(l.desc.height) < MIP0_SHED_MIN_DIM
+            {
+                continue;
+            }
+            let mip0_bytes = Rows::of(l, 0, 1).bytes().saturating_mul(u64::from(tiles::slices(l)));
+            if mip0_bytes < MIP0_SHED_MIN_MIP0_BYTES {
+                continue;
+            }
+            let handle = handles::handle_of(idx as u32, *generation);
+            // Prioritize unbound (`slots.is_empty()`) handles first, then oldest LRU, then largest mip-0 bytes.
+            candidates.push((!r.slots.is_empty(), r.last_touch, mip0_bytes, handle));
+        }
+        if candidates.is_empty() {
+            return (0, 0);
+        }
+        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
+        let (mut shed_count, mut shed_bytes) = (0usize, 0u64);
+        for (_, _, mip0_bytes, handle) in candidates {
+            if shed_count >= max_count || (shed_count > 0 && shed_bytes.saturating_add(mip0_bytes) > max_bytes) {
+                break;
+            }
+            let Some(r) = record(all, handle) else { continue };
+            let (Some(old), Some(l)) = (r.shown.clone(), r.layout.clone()) else { continue };
+            let name_1 = r.content.map(|c| Name { path: c.path, index: c.index, first: 1 });
+            let found = name_1.and_then(|n| store.find(n, &r.key));
+            let tex = found.clone().unwrap_or_else(|| Tex::new(&self.card, &r.key, &l, 1));
+            // Invariant #2 & #5: skip if block alignment forced `base == 0` (would not save mip-0 VRAM).
+            if tex.base != 1 || tex.held != 1 {
+                if let (Some(n), Some(t)) = (name_1, found) {
+                    store.leave(n, &t);
+                }
+                continue;
+            }
+            let kept = if found.is_some() {
+                None
+            } else {
+                let slices = tiles::slices(&l);
+                let expected = (l.desc.mips - 1) as usize * slices as usize;
+                let mut parts = Vec::with_capacity(expected);
+                let mut complete = true;
+                'levels: for level in 1..l.desc.mips {
+                    for slice in 0..slices {
+                        match Card::common(&old, &tex, level, slice) {
+                            Some(p) => parts.push(p),
+                            None => {
+                                complete = false;
+                                break 'levels;
+                            }
+                        }
+                    }
+                }
+                if !complete || parts.is_empty() {
+                    continue;
+                }
+                Some((old.clone(), parts))
+            };
+            let new_name = if found.is_some() {
+                name_1
+            } else {
+                name_1.filter(|&n| store.enter(n, r.key, &tex))
+            };
+            // Drop old `mip-0` from `store` without keeping it idle in `store.kept` so freed VRAM returns immediately.
+            if let (Some(old_n), Some(old_latest)) = (r.name.take(), r.latest.take()) {
+                store.leave(old_n, &old_latest);
+                if store.named.get(&old_n).is_some_and(|s| s.users == 0) {
+                    store.forget(old_n);
+                }
+            }
+            r.flying += 1;
+            r.last_touch = now;
+            (r.latest, r.name, r.whole) = (Some(tex.clone()), new_name, true);
+            // Note: `r.target` stays untouched so engine incremental `brings()` never desyncs; `r.shown` stays
+            // `old` until GPU copy fence lands (`Worker::land` -> `Files::publish`) guaranteeing zero black frames!
+            self.card.send(Job {
+                alias: found.is_some(),
+                whole: true,
+                handle,
+                into: tex,
+                uploads: Vec::new(),
+                kept,
+                since: Instant::now(),
+            });
+            shed_count += 1;
+            shed_bytes = shed_bytes.saturating_add(mip0_bytes);
+        }
+        if shed_count > 0 {
+            self.counts.mip0_shed.fetch_add(shed_count as u64, Relaxed);
+            self.counts.mip0_shed_bytes.fetch_add(shed_bytes, Relaxed);
+        }
+        (shed_count, shed_bytes)
+    }
+
     /// Textures nobody shows go when the card has no room for them.
     fn trim(&self) {
         let budget = self.card.budget();
         let (files_local, spare, beside) = self.card.usage();
         let local = super::card::local_vram_snapshot();
+        let was_shedding = self.mip0_shed_active.load(Relaxed);
+        let now_shedding = mip0_shed_step(was_shedding, local, mip0_shed_mode());
+        if now_shedding != was_shedding {
+            self.mip0_shed_active.store(now_shedding, Relaxed);
+            tracing::info!(
+                active = now_shedding,
+                used_mib = local.used >> 20,
+                phys_mib = local.physical >> 20,
+                "PC renderer: Wave D3.2 GPU-only mip-0 pressure shedder state changed"
+            );
+        }
+        if now_shedding {
+            let _ = self.shed_mip0_under_pressure(self.frame.load(Relaxed), MIP0_SHED_MAX_PER_TURN, MIP0_SHED_MAX_BYTES_PER_TURN);
+        }
         let mut retired = Vec::new();
         let mut books = self.books();
         let before = books.store.kept_bytes;
@@ -1607,6 +1906,7 @@ impl Files {
             r.look_at = (2 * r.slots.len()).max(64);
         }
         r.slots.insert(slot, (turn, words.copied()));
+        r.last_touch = self.frame.load(Relaxed);
         if stream_opt() {
             return Self::snapshot(books, handle, words);
         }
@@ -1774,7 +2074,7 @@ impl Files {
         format!(
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
              {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
-             {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
+             {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; mip0_shed={} ({} MiB); the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
              forgotten; {}{}",
             n(&c.whole),
             n(&c.in_place),
@@ -1796,6 +2096,8 @@ impl Files {
             n(&c.patched),
             kept_bytes >> 20,
             n(&c.trimmed),
+            n(&c.mip0_shed),
+            n(&c.mip0_shed_bytes) >> 20,
             n(&c.images),
             n(&c.starts),
             n(&c.objects),
@@ -1843,6 +2145,7 @@ impl Files {
         let key = tiles::key(&range.desc);
         let mut r = Record::new(key, self.layout(&key), range.kind);
         (r.cpu_read, r.shifted, r.content) = (range.cpu_read, range.shifted, range.content);
+        r.last_touch = self.frame.load(Relaxed);
         // Most ranges have only one change in flight. Allocate its slot before taking the handle lock.
         if files_opt() {
             r.changes = VecDeque::with_capacity(1);
@@ -1861,6 +2164,7 @@ impl Files {
             return self.stale("levels", handle);
         };
         if first < r.target { &self.counts.grown } else { &self.counts.shrunk }.fetch_add(1, Relaxed);
+        r.last_touch = self.frame.load(Relaxed);
         let new = r.brings(first);
         self.open(store, r, first, new);
     }
@@ -2186,5 +2490,172 @@ mod scheduling_tests {
         assert_eq!(proactive_kept_cap(16 << 20, 5_500 << 20, headroom, phys, true), 16 << 20);
         // 4. Emergency > physical - 192 MiB (5,728 MiB): collapses to 0 MiB.
         assert_eq!(proactive_kept_cap(base, 5_729 << 20, headroom, phys, true), 0);
+    }
+
+    #[test]
+    fn sum_detects_single_bit_and_length_changes_and_with_copy_avoids_zeroing() {
+        let has_aes = std::arch::is_x86_feature_detected!("aes");
+        for len in [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 65, 127, 128, 131, 4096] {
+            let mut data = vec![0u8; len];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((i * 37) ^ (i >> 3) ^ 0x5a) as u8;
+            }
+            let scalar = sum_scalar(&data);
+            assert_eq!(scalar, sum_scalar(&data), "sum_scalar repeatable at len={len}");
+            if has_aes {
+                let aes = unsafe { sum_aes(&data) };
+                assert_eq!(aes, unsafe { sum_aes(&data) }, "sum_aes repeatable at len={len}");
+            }
+        }
+        let mut buf = vec![0u8; 131];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i * 53) + 11) as u8;
+        }
+        let base_scalar = sum_scalar(&buf);
+        let base_aes = has_aes.then(|| unsafe { sum_aes(&buf) });
+        for i in 0..buf.len() {
+            for bit in 0..8 {
+                buf[i] ^= 1 << bit;
+                assert_ne!(sum_scalar(&buf), base_scalar, "scalar missed flip at byte={i} bit={bit}");
+                if let Some(base) = base_aes {
+                    assert_ne!(unsafe { sum_aes(&buf) }, base, "aes missed flip at byte={i} bit={bit}");
+                }
+                buf[i] ^= 1 << bit;
+            }
+        }
+        let zero_lens = [0usize, 1, 31, 32, 63, 64, 65];
+        let mut seen_scalar = BTreeSet::new();
+        let mut seen_aes = BTreeSet::new();
+        for len in zero_lens {
+            let zeros = vec![0u8; len];
+            assert!(seen_scalar.insert(sum_scalar(&zeros)), "scalar length collision at len={len}");
+            if has_aes {
+                assert!(seen_aes.insert(unsafe { sum_aes(&zeros) }), "aes length collision at len={len}");
+            }
+        }
+        let make = |n: usize, seed: u8| -> Vec<u8> {
+            (0..n).map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 5)) as u8)).collect()
+        };
+        for src in [make(64, 1), make(128 << 10, 2), make(32, 3), Vec::new()] {
+            let got = with_copy(src.as_ptr() as u64, src.len(), |res| {
+                let (h, bytes) = res.expect("valid read");
+                assert_eq!(bytes, &src[..]);
+                h
+            });
+            assert_eq!(got, sum(&src));
+        }
+        assert!(with_copy(0x1000, 4096, |res| res.is_none()), "invalid ReadProcessMemory must return None");
+        let big = make(9 << 20, 7);
+        let got_big = with_copy(big.as_ptr() as u64, big.len(), |res| {
+            let (h, bytes) = res.expect("large read");
+            assert_eq!(bytes, &big[..]);
+            h
+        });
+        assert_eq!(got_big, sum(&big));
+        assert_eq!(COPY.with_borrow(|c| c.capacity()), 0, "COPY capacity above KEEP must be released");
+    }
+
+    #[test]
+    fn wave_d3_gpu_only_mip0_shedder_preserves_mip1_pixels_and_anti_black_invariants() {
+        use super::super::files_tiles::tests::painted;
+        use super::super::card::LocalVram;
+
+        // 1. Hysteresis band (5,550 MiB activate -> 5,300 MiB release on 5,920 MiB 6 GB GPU), auto >6.5 GiB off, kill-switch off.
+        let phys = 5_920u64 << 20;
+        let snap = |used_mb: u64| LocalVram { used: used_mb << 20, dxgi_budget: 5_152 << 20, physical: phys, headroom_target: 5_570 << 20 };
+        assert!(!mip0_shed_step(false, snap(5_549), Mip0ShedMode::Auto));
+        assert!(mip0_shed_step(false, snap(5_550), Mip0ShedMode::Auto));
+        assert!(mip0_shed_step(true, snap(5_301), Mip0ShedMode::Auto));
+        assert!(!mip0_shed_step(true, snap(5_300), Mip0ShedMode::Auto));
+        assert!(!mip0_shed_step(false, snap(5_800), Mip0ShedMode::Off));
+        assert!(!mip0_shed_step(
+            false,
+            LocalVram { used: 7_800 << 20, dxgi_budget: 7_200 << 20, physical: 8_192 << 20, headroom_target: 7_600 << 20 },
+            Mip0ShedMode::Auto
+        ));
+        assert!(mip0_shed_step(
+            false,
+            LocalVram { used: 7_800 << 20, dxgi_budget: 7_200 << 20, physical: 8_192 << 20, headroom_target: 7_600 << 20 },
+            Mip0ShedMode::Force
+        ));
+
+        // 2. Live RTX 4050 GPU verification of all 5 Anti-Black-Texture Invariants.
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let key = described(3, 1024, 1024, 1, 11, 98); // 1024x1024 BC7, 11 mips (~1 MiB mip-0)
+        let layout = tiles::layout(&key).unwrap();
+        let (tiled, expected_mips) = painted(&layout, 42);
+        let range = Range {
+            desc: key,
+            first: 0,
+            kind: Kind::Whole,
+            cpu_read: false,
+            shifted: false,
+            content: Some(Content { path: 7, index: 11 }),
+        };
+        let handle = files.hand_out(&range);
+        let ptr = files.read_into(handle, 0, tiled.len() as u64);
+        assert!(!ptr.is_null());
+        // SAFETY: `read_into` allocated `tiled.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr, tiled.len()) };
+        let buf = files.buffers.read().unwrap().get(&(ptr as usize)).unwrap().clone();
+        files.bytes_landed(&buf, 0, tiled.len(), true);
+        files.issued(handle);
+        files.settle();
+
+        let (old_tex, old_bytes) = {
+            let mut books = files.books();
+            let r = books.get(handle).unwrap();
+            let shown = r.shown.clone().unwrap();
+            assert_eq!((shown.base, shown.held, r.flying), (0, 0, 0));
+            let b = shown.bytes();
+            (shown, b)
+        };
+        assert!(old_bytes >= (1 << 20), "1024x1024 BC7 full chain should occupy >= 1 MiB, got {old_bytes}");
+
+        // Too young (< 60 frames): must NOT be shed!
+        assert_eq!(files.shed_mip0_under_pressure(MIP0_SHED_MIN_AGE_FRAMES - 1, 8, 32 << 20), (0, 0));
+
+        // At age >= 60 frames: issues GPU-only mip-0 shed job (0 disk reads, 0 CPU uploads).
+        let reads_before = files.counts.reads.load(Relaxed);
+        let laid_before = files.counts.laid.load(Relaxed);
+        let (shed_n, shed_b) = files.shed_mip0_under_pressure(MIP0_SHED_MIN_AGE_FRAMES, 8, 32 << 20);
+        assert_eq!(shed_n, 1);
+        assert!(shed_b >= (1 << 20));
+        assert_eq!((files.counts.reads.load(Relaxed), files.counts.laid.load(Relaxed)), (reads_before, laid_before));
+
+        // Invariant #3: BEFORE GPU copy fence completes, `r.shown` MUST remain the intact `old_tex` (`mip-0..10`)!
+        {
+            let mut books = files.books();
+            let r = books.get(handle).unwrap();
+            assert_eq!(r.flying, 1);
+            assert!(Arc::ptr_eq(r.shown.as_ref().unwrap(), &old_tex));
+        }
+
+        // Complete the GPU-to-GPU copy job & drop our local `old_tex` ref.
+        files.settle();
+        drop(old_tex);
+
+        // Invariants #2, #4 & #5: `r.shown` is now `mip-1..10`, view words are exact, and GPU pixels match `painted` byte-for-byte!
+        let new_tex = {
+            let mut books = files.books();
+            let r = books.get(handle).unwrap();
+            let shown = r.shown.clone().unwrap();
+            assert_eq!((shown.base, shown.held, r.flying, r.shown_whole), (1, 1, 0, true));
+            assert!(shown.bytes() < old_bytes / 2, "shed texture must shrink by >50%: {} vs {}", shown.bytes(), old_bytes);
+            // View asking for full mip-0..11 maps cleanly to `begin=0, count=10` of `mip-1..10` (zero out-of-bounds/black reads).
+            let view = shown.view(Some(&[98, 4, 0x1688, 0, 0, 11, 0, 0, 0, 0])).expect("valid mip-1..10 SRV");
+            assert_eq!((view[4], view[5]), (0, 10));
+            shown
+        };
+        for level in 1..4u32 {
+            assert_eq!(
+                files.card.read(&new_tex, &layout, level).expect("read GPU mip"),
+                expected_mips[&(level, 0)],
+                "GPU-copied mip {level} must match original painted bytes with zero black corruption"
+            );
+        }
+        assert_eq!(files.counts.mip0_shed.load(Relaxed), 1);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

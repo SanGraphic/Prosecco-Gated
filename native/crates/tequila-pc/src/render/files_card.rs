@@ -198,6 +198,12 @@ pub(super) fn adaptive_pace_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_ADAPTIVE_PACE"))
 }
+
+/// `LARP_PC_DEFRAG_PACE_OPT=0` disables off-lock `packs()` preflight defragmentation rehearsal (`4d0edcad`).
+fn defrag_preview_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_DEFRAG_PACE_OPT"))
+}
 /// A heap that is not empty after so long is used again, and left alone for a while.
 const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
@@ -323,7 +329,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What nobody has of a heap, in stretches that do not touch.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Stretches {
     free: BTreeMap<u64, u64>,
     longest: u64,
@@ -393,6 +399,44 @@ struct Heap {
     rests: Option<Instant>,
     /// It is ordinary memory, which the card reads over the bus ([`limit`]).
     beside: bool,
+    /// Creation timestamp for ABA validation across off-lock compaction preview.
+    born: Instant,
+}
+
+// Keep a pressure-time placement preview bounded. The real moves still check the current holes.
+const PLAN_HEAPS: usize = 1024;
+const PLAN_HOLES: usize = 1024;
+const PLAN_PLACES: usize = 128;
+const PLAN_SOURCES: usize = 4;
+
+struct CompactSource {
+    index: usize,
+    born: Instant,
+    used: u64,
+    places: Option<Vec<(u64, u64)>>,
+}
+
+impl Heap {
+    /// Occupied spans end where the next occupied or free span starts. Their sizes already include D3D12 alignment.
+    fn places(&self) -> Vec<(u64, u64)> {
+        self.of
+            .keys()
+            .copied()
+            .map(|at| {
+                let next = self.of.range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded)).next().map(|(&n, _)| n);
+                let free = self.stretches.free.range(at..).next().map(|(&n, _)| n);
+                let end = next.into_iter().chain(free).min().unwrap_or(self.bytes);
+                (at, end - at)
+            })
+            .collect()
+    }
+}
+
+/// Rehearse the same first-heap, shortest-stretch placement as `Card::take_with` for an existing-heaps-only move.
+fn packs(holes: &[Option<Stretches>], source: usize, places: &[(u64, u64)]) -> bool {
+    let mut holes = holes.to_vec();
+    holes[source] = None;
+    places.iter().all(|&(_, bytes)| holes.iter_mut().flatten().any(|h| h.take(bytes).is_some()))
 }
 
 /// A stretch of a heap: of which kind and number, where, and how long.
@@ -1004,7 +1048,18 @@ impl Card {
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
-        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, beside });
+        let new = Some(Heap {
+            heap: heap.clone(),
+            bytes: size,
+            used: bytes,
+            stretches,
+            of,
+            empty: None,
+            closing: None,
+            rests: None,
+            beside,
+            born: Instant::now(),
+        });
         let mut heaps = held.unwrap_or_else(|| lock(&self.heaps));
         let n = match heaps.all[kind].iter().position(Option::is_none) {
             Some(n) => {
@@ -1077,12 +1132,15 @@ impl Card {
     }
 
     /// Chooses the emptiest heap of either kind to become empty, if much of the heaps is free and the others have room for what is in it. Then all of
-    /// its textures are to move.
+    /// its textures are to move. Preflights placement off-lock via `packs()` (`4d0edcad`) so impossible moves never stall streaming for `STUBBORN` seconds.
     fn choose(&self) {
         let short = self.short.load(Relaxed);
+        let preview = defrag_preview_on();
         let mut moves = Vec::new();
         let mut unclosed = Vec::new();
-        for (kind, heaps) in lock(&self.heaps).all.iter_mut().enumerate() {
+        for kind in 0..HEAP.len() {
+            let mut held = lock(&self.heaps);
+            let heaps = &mut held.all[kind];
             let (mut all, mut free, mut closing) = (0, 0, 0);
             for (heap_idx, slot) in heaps.iter_mut().enumerate() {
                 let Some(h) = slot else { continue };
@@ -1094,7 +1152,7 @@ impl Card {
                 closing += usize::from(h.closing.is_some());
                 if !h.beside {
                     all += h.bytes;
-                    free += h.bytes - h.used;
+                    free += if h.closing.is_none() { h.bytes - h.used } else { 0 };
                 }
             }
             let rested = |h: &Heap| h.closing.is_none() && h.used > 0 && h.rests.is_none_or(|r| r.elapsed() >= REST);
@@ -1117,11 +1175,66 @@ impl Card {
                 continue;
             }
             // (Some is lost where the others have it in short stretches.)
-            let fits = |h: &Heap| h.used <= h.bytes / 4 * 3 && h.used + h.used / 4 <= free - (h.bytes - h.used);
-            if let Some(h) = heaps.iter_mut().flatten().filter(|h| !h.beside && fits(h) && rested(h)).min_by_key(|h| h.used) {
-                h.closing = Some(Instant::now());
-                moves.extend(h.of.values().cloned());
+            let fits = |h: &Heap| h.used <= h.bytes / 4 * 3 && h.used + h.used / 4 <= free.saturating_sub(h.bytes - h.used);
+            let available = |h: &Heap| !h.beside && h.closing.is_none();
+            let hole_count: usize = heaps.iter().flatten().filter(|h| available(h)).map(|h| h.stretches.free.len()).sum();
+            if !preview || heaps.len() > PLAN_HEAPS || hole_count > PLAN_HOLES {
+                if let Some(h) = heaps.iter_mut().flatten().filter(|h| !h.beside && fits(h) && rested(h)).min_by_key(|h| h.used) {
+                    h.closing = Some(Instant::now());
+                    moves.extend(h.of.values().cloned());
+                }
+                continue;
             }
+            let mut order: Vec<_> = heaps
+                .iter()
+                .enumerate()
+                .filter_map(|(n, h)| h.as_ref().filter(|h| !h.beside && fits(h) && rested(h)).map(|h| (h.used, n)))
+                .collect();
+            order.sort_unstable();
+            if order.is_empty() {
+                continue;
+            }
+            let holes: Vec<_> = heaps.iter().map(|h| h.as_ref().filter(|h| available(h)).map(|h| h.stretches.clone())).collect();
+            // The first untested source remains an option if the bounded previews cannot find a fit.
+            let sources: Vec<_> = order
+                .into_iter()
+                .take(PLAN_SOURCES + 1)
+                .enumerate()
+                .map(|(i, (used, index))| {
+                    let h = heaps[index].as_ref().expect("the candidate heap");
+                    let places = (i < PLAN_SOURCES && h.of.len() <= PLAN_PLACES).then(|| h.places());
+                    CompactSource { index, born: h.born, used, places }
+                })
+                .collect();
+            // Neither creating textures nor returning their places has to wait for this preview.
+            drop(held);
+            let Some(source) = sources.into_iter().find(|s| s.places.as_ref().is_none_or(|p| packs(&holes, s.index, p))) else {
+                continue;
+            };
+            let mut held = lock(&self.heaps);
+            let heaps = &mut held.all[kind];
+            let closing = heaps.iter().flatten().filter(|h| h.closing.is_some()).count();
+            let (all, free) = heaps.iter().flatten().filter(|h| !h.beside).fold((0u64, 0u64), |(all, free), h| {
+                (all + h.bytes, free + if h.closing.is_none() { h.bytes - h.used } else { 0 })
+            });
+            let min_free = choose_min_free(heap_cap_for(kind, over_budget, adaptive_pace_on()), all, short, over_budget);
+            if closing >= max_closing || free < min_free {
+                continue;
+            }
+            let Some(Some(h)) = heaps.get_mut(source.index) else { continue };
+            if h.beside
+                || !rested(h)
+                || h.born != source.born
+                || h.used != source.used
+                || h.used > h.bytes / 4 * 3
+                || h.used + h.used / 4 > free.saturating_sub(h.bytes - h.used)
+                || source.places.is_some_and(|p| h.of.len() > PLAN_PLACES || h.places() != p)
+            {
+                continue;
+            }
+            // New allocations may have consumed a hole; `Worker::moves` reopens the heap immediately on a miss.
+            h.closing = Some(Instant::now());
+            moves.extend(h.of.values().cloned());
         }
         let mut pending = lock(&self.moves);
         if !unclosed.is_empty() {
@@ -2213,6 +2326,14 @@ impl Worker {
             if let Some(new) = next {
                 held.push(old);
                 moves.push((t, new));
+            } else if !cross_pool
+                && let Some(Some(h)) = lock(&card.heaps).all[old.place.kind].get_mut(old.place.heap)
+                && h.closing.is_some()
+            {
+                // Do not deny incoming textures the source's holes for `STUBBORN` seconds when we know it cannot empty.
+                h.closing = None;
+                h.rests = Some(Instant::now());
+                card.counts.stubborn.fetch_add(1, Relaxed);
             }
         }
         if moves.is_empty() {
@@ -2908,5 +3029,93 @@ mod tests {
         // Job 4: mandatory base load (must run!)
         let jobs = [(1, true, 8 << 20), (2, false, 4 << 20), (3, true, 8 << 20), (4, false, 4 << 20)];
         assert_eq!(pace.picks_with(jobs.into_iter(), finer_budget, at_once), vec![true, true, false, true]);
+    }
+
+    #[test]
+    fn wave_d3_compaction_preview_packs_and_reopens_source_on_lost_holes() {
+        // 1. Unit test `packs()` against exact Stretches spans (excludes source's own free space).
+        let hole = |bytes| Some(Stretches::of(bytes));
+        let holes = [hole(32), hole(8), hole(4)];
+        assert!(!packs(&holes, 0, &[(0, 6), (6, 6)]));
+        assert!(packs(&[hole(32), hole(6), hole(6)], 0, &[(0, 6), (6, 6)]));
+        assert!(!packs(&[hole(32), None, hole(4)], 0, &[(0, 8)]));
+        let mut first = Stretches::of(12);
+        let _ = first.take(4);
+        let _ = first.take(2);
+        first.give(0, 4);
+        assert!(packs(&[hole(32), Some(first)], 0, &[(0, 4), (4, 6)]));
+
+        let Some(gpu) = Gpu::get() else { return };
+        if !defrag_preview_on() {
+            return;
+        }
+        // 2. Impossible compaction (disjoint 4 MiB holes cannot hold an 8 MiB source texture) is NOT queued!
+        {
+            let card = Card::new(&gpu.device).unwrap();
+            card.short.store(true, Relaxed);
+            // 11 full 32 MiB heaps (88 x 4 MiB, heaps 0..=10) + 1 source heap (heap 11) holding 8 MiB (24 MiB free).
+            // Free 1 disjoint 4 MiB hole in each of heaps 0..=10 (each stays at 28 MiB > 3/4 cap so none is a candidate):
+            // 44 MiB + 24 MiB in source = 68 MiB >= choose_min_free(32 MiB, 384 MiB, true, false) = 64 MiB,
+            // yet no single 4 MiB hole can hold the 8 MiB source texture!
+            let reserve = || card.take_with(1, HEAP[1] / 8, &Weak::new(), true).unwrap().unwrap().1;
+            let places: Vec<_> = (0..88).map(|_| reserve()).collect();
+            let (_, source) = card.take_with(1, HEAP[1] / 4, &Weak::new(), true).unwrap().unwrap();
+            assert_eq!(source.heap, 11);
+            for heap_idx in 0..11 {
+                card.give(places[heap_idx * 8]);
+            }
+            card.choose();
+            assert!(lock(&card.moves).is_empty(), "impossible 8 MiB move into 4 MiB holes must not be queued");
+            assert!(lock(&card.heaps).all[1][source.heap].as_ref().unwrap().closing.is_none());
+        }
+        // 3. When the emptiest heap cannot fit its 8 MiB texture, `choose()` picks another source whose 4 MiB textures DO fit!
+        {
+            let card = Card::new(&gpu.device).unwrap();
+            card.short.store(true, Relaxed);
+            let reserve = || card.take_with(1, HEAP[1] / 8, &Weak::new(), true).unwrap().unwrap().1;
+            // Fill heaps 0, 1, 2 first (24 x 4 MiB) BEFORE opening heap 3 (8 MiB, 24 MiB free)
+            // so the 4 MiB allocations never land inside heap 3's 24 MiB hole!
+            let places: Vec<_> = (0..24).map(|_| reserve()).collect();
+            let (_, source) = card.take_with(1, HEAP[1] / 4, &Weak::new(), true).unwrap().unwrap();
+            assert_eq!(source.heap, 3);
+            // Punch 4 disjoint 4 MiB holes in each of heaps 0, 1, 2 (3 x 16 = 48 MiB) + 24 MiB in heap 3 = 72 MiB free >= 64 MiB.
+            // Heap 3 (8 MiB, emptiest) cannot fit in disjoint 4 MiB holes, so `choose()` skips it and picks heap 0's four 4 MiB pieces!
+            for i in (0..24).step_by(2) {
+                card.give(places[i]);
+            }
+            card.choose();
+            assert_eq!(lock(&card.moves).len(), 4, "must pick heap 0's four 4 MiB pieces when 8 MiB heap 3 cannot fit");
+            let h = lock(&card.heaps);
+            assert!(h.all[1][source.heap].as_ref().unwrap().closing.is_none());
+            assert!(h.all[1][places[0].heap].as_ref().unwrap().closing.is_some());
+        }
+        // 4. When streaming steals planned holes before `Worker::moves`, source heap reopens immediately (`stubborn += 1`).
+        {
+            let card = Card::new(&gpu.device).unwrap();
+            card.short.store(true, Relaxed);
+            let reserve = || card.take_with(1, HEAP[1] / 8, &Weak::new(), true).unwrap().unwrap().1;
+            let places: Vec<_> = (0..24).map(|_| reserve()).collect(); // heaps 0, 1, 2
+            let key = described(3, 2048, 1024, 1, 1, 28); // 8 MiB texture
+            let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 0);
+            let old = tex.there().unwrap(); // heap 3: 8 MiB used, 24 MiB free
+            // Free two contiguous 8 MiB holes in heap 0 (16 MiB) + 16 MiB in heap 1 + 16 MiB in heap 2 = 48 + 24 = 72 MiB >= 64 MiB.
+            for i in [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21] {
+                card.give(places[i]);
+            }
+            card.choose();
+            assert_eq!(lock(&card.moves).len(), 1);
+            assert!(lock(&card.heaps).all[1][old.place.heap].as_ref().unwrap().closing.is_some());
+            // Concurrent streaming steals all six 8 MiB holes before `Worker::moves` runs.
+            for _ in 0..6 {
+                let (_, p) = card.take_with(1, old.place.bytes, &Weak::new(), false).unwrap().unwrap();
+                assert_ne!(p.heap, old.place.heap);
+            }
+            Worker::default().moves(&card);
+            assert!(Arc::ptr_eq(&old, &tex.there().unwrap()));
+            assert_eq!(card.counts.failed.load(Relaxed), 0);
+            assert!(lock(&card.heaps).all[1][old.place.heap].as_ref().unwrap().closing.is_none());
+            assert_eq!(card.counts.stubborn.load(Relaxed), 1);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

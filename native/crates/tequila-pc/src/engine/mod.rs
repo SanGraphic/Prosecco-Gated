@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod addon_records;
 mod beside;
 pub mod budget;
 mod buffer_deadline;
@@ -14,25 +15,34 @@ mod crashguard;
 pub mod crowds;
 pub mod cutscene_bars;
 pub mod draw_distance;
+mod early;
 pub mod effects;
+mod entity_components;
+mod event_pool;
+mod fade_in;
 pub(crate) mod finer;
 pub mod first_person;
 mod futex;
 mod glass;
 mod guards;
 mod hair;
+mod hand_over;
 mod hotspots;
 mod image;
 mod instance_list;
+mod interior_bounds;
 mod jobpool;
 mod joinwake;
+mod kind_lookup;
 mod lock_retry;
+mod model_check;
 mod near_far;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
 pub(crate) mod object_room;
 pub(crate) mod order;
+mod page_transitions;
 mod patch_pair;
 mod phone_exposure;
 pub mod placement;
@@ -50,6 +60,7 @@ mod reflection_tiles;
 mod repairguard;
 mod requests;
 pub mod shapes;
+mod shared_pages;
 mod shared_shader;
 mod small;
 mod spins;
@@ -57,16 +68,20 @@ mod split;
 mod tables;
 mod textures;
 pub mod threads;
+mod title_code;
 mod tree_fade;
 mod tree_keys;
 mod tree_quality;
 pub(crate) mod ultra;
 mod uploads;
 mod vehfree;
+mod vehicle_lod_distances;
+mod vehicleguard;
 mod vehlock;
 pub mod view_angle;
 mod view_guard;
 mod view_watch;
+mod visible;
 mod watchdog_table;
 mod water_order;
 mod weather;
@@ -144,6 +159,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract.
     unsafe {
         threads::activate(base)?;
+        early::install(crate::title::BUILD, base)?;
+        visible::install(crate::title::BUILD, base)?;
+        shared_pages::install(crate::title::BUILD, base);
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
         textures::install(base)?;
@@ -155,6 +173,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         object_room::install(base)?;
         draw_distance::install(base, hooks)?;
         view_watch::install(base);
+        // Check the ordered loop before order::install redirects its wait for deferred wakes.
+        hand_over::install(base);
         order::install(base, hooks)?;
         effects::install(base)?;
         first_person::install(base, hooks)?;
@@ -188,6 +208,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         record32::install(base)?;
         crashguard::install(crate::title::BUILD, base);
         repairguard::install(crate::title::BUILD, base);
+        vehicleguard::install(crate::title::BUILD, base);
     }
     jobpool::install(crate::title::BUILD, base);
     poolfull::install(crate::title::BUILD, base);
@@ -201,6 +222,17 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { view_guard::install(crate::title::BUILD, base) };
     // SAFETY: by contract.
     unsafe { water_order::install(crate::title::BUILD, base) };
+    // Nine Suspect Native / Darner retail crash guards (`LARP_PC_GAME_GUARDS=0` disables all).
+    event_pool::install(base);
+    vehicle_lod_distances::install(base);
+    interior_bounds::install(base);
+    entity_components::install(base);
+    page_transitions::install(base);
+    model_check::install(base);
+    kind_lookup::install(base);
+    addon_records::install(base);
+    // SAFETY: idle retail image (`LARP_FADE_IN=0` disables).
+    unsafe { fade_in::install(crate::title::BUILD, base)? };
     // (On unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0`.)
     weather::install(base);
     rain::install(base, image::BYTES, weather::installed());

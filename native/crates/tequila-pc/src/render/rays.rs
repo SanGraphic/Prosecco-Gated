@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -29,6 +29,9 @@ use super::numbers::{self, Numbers};
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
+
+mod prebuild;
+pub(super) use prebuild::{MAX_GEOMETRIES, Prebuild};
 
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
 const SPAN: u64 = 2 << 30;
@@ -309,15 +312,6 @@ pub(super) fn topology_hash(geometries: &[Geometry]) -> u64 {
     sum.finish()
 }
 
-/// Static `of_file` BLAS identity key for deduplicating redundant identical rebuilds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct StaticFileKey {
-    pub(super) address: u64,
-    pub(super) topology_hash: u64,
-    pub(super) input_byte_len: u64,
-    pub(super) content_hash: u64,
-}
-
 /// What a structure was built as.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Built {
@@ -336,8 +330,6 @@ pub(super) struct Built {
     pub(super) guarded_no_compact: bool,
     /// Monotonic per-BLAS build generation to guard deferred static compactions.
     pub(super) build_gen: u64,
-    /// Static `of_file` dedup key when eligible.
-    pub(super) static_key: Option<StaticFileKey>,
 }
 
 impl Built {
@@ -348,12 +340,63 @@ impl Built {
             && self.small == other.small
             && self.topology_hash == other.topology_hash
             && self.guarded_no_compact == other.guarded_no_compact
-            && self.static_key == other.static_key
+    }
+}
+
+/// Cached unpacked 16-bit index buffer for an updatable BLAS sub-geometry.
+#[derive(Clone, Debug)]
+struct CachedIb {
+    key: (u64, u32, u32, bool),
+    off: u64,
+    bytes: u64,
+    /// Recording list (`listing::number()`) that scheduled `Step::Triangles` into `off`.
+    list: u64,
+    /// Flipped to `true` once `list` is handed over to a GPU queue ([`ran`]).
+    /// Entries whose list has not been handed over (or was discarded before submission) only
+    /// hit on `list` itself, so another list re-unpacks instead of reading an unfilled buffer.
+    ready: Arc<AtomicBool>,
+}
+
+/// Lists that recorded an unpacked index buffer into `ib_cache` and have not yet been handed over.
+/// Weak references expire automatically if an entry is replaced, cleared, or its structure is freed.
+static PENDING_IBS: Mutex<Vec<(u64, Weak<AtomicBool>)>> = Mutex::new(Vec::new());
+static HAS_PENDING_IB: AtomicBool = AtomicBool::new(false);
+
+fn pending_ib_ready(list: u64) -> Arc<AtomicBool> {
+    let mut pending = PENDING_IBS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|(_, w)| w.strong_count() > 0);
+    if let Some((_, w)) = pending.iter().find(|(n, _)| *n == list)
+        && let Some(ready) = w.upgrade()
+    {
+        return ready;
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    pending.push((list, Arc::downgrade(&ready)));
+    HAS_PENDING_IB.store(true, Release);
+    ready
+}
+
+/// List `list` has been handed over to a GPU queue: any unpacked index buffers recorded in it
+/// now count as filled for subsequent `PERFORM_UPDATE` refits.
+pub(super) fn ran(list: u64) {
+    if !HAS_PENDING_IB.load(Acquire) {
+        return;
+    }
+    let mut pending = PENDING_IBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = pending.iter().position(|(n, _)| *n == list) {
+        let (_, w) = pending.swap_remove(i);
+        if let Some(ready) = w.upgrade() {
+            ready.store(true, Release);
+        }
+    }
+    pending.retain(|(_, w)| w.strong_count() > 0);
+    if pending.is_empty() {
+        HAS_PENDING_IB.store(false, Release);
     }
 }
 
 /// Memory of one structure.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
@@ -363,6 +406,10 @@ struct Taken {
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+    /// Cached `UpdateScratchDataSizeInBytes` from the build's prebuild query.
+    update_scratch: u64,
+    /// Per-geometry cached unpacked 16-bit index buffers in [`Rays::ib_cache`].
+    unpacked_ibs: Vec<Option<CachedIb>>,
 }
 
 /// Programs of ours that run for builds.
@@ -399,6 +446,51 @@ pub(super) fn rt_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_OPT"))
 }
+
+/// `LARP_PC_RT_V2=0` disables L2 shared prebuild cache, 2-way decode reuse, used-only bindings, and plain-geometry combined barrier.
+pub(super) fn rt_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_V2"))
+}
+
+pub(super) fn structures_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_STRUCTURES_OPT").map_or(true, |v| enabled(&v)))
+}
+
+/// `LARP_RT_CACHE_IB=0` disables persistent unpacked 16-bit IB caching on dynamic BLAS refits.
+pub(super) fn cache_ib_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_RT_CACHE_IB"))
+}
+
+/// Caps `ib_cache` VA/backing span at `<= 32 MiB` on `<= 6.5 GiB` GPUs (vs `128 MiB` on larger GPUs) so 6 GB VRAM never bloats.
+pub(super) fn ib_cache_span_for(dedicated_vram: u64) -> u64 {
+    if let Ok(raw) = std::env::var("LARP_RT_CACHE_IB_MIB")
+        && let Ok(mib) = raw.trim().parse::<u64>()
+        && mib >= 4
+    {
+        return (mib.min(256)) << 20;
+    }
+    if dedicated_vram > 0 && dedicated_vram <= (6_500 << 20) {
+        32 << 20
+    } else {
+        128 << 20
+    }
+}
+
+/// Max static BLAS auto-compactions drained per frame (`LARP_RT_STATIC_COMPACT_PER_FRAME`, default `8`; `0` = legacy unbounded).
+pub(super) fn static_compact_per_frame() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_RT_STATIC_COMPACT_PER_FRAME")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+    })
+}
+
+const STATIC_COMPACT_BUDGET_BYTES: u64 = 8 << 20;
 
 /// Kill switch for Prosecco V7.2.1 HF29 NVIDIA fast-build BLAS guard (`PROSECCO_HF29_RT_GUARD=0` disables).
 pub(super) fn hf29_on() -> bool {
@@ -544,7 +636,7 @@ pub(crate) struct Counts {
     pub(super) in_line: AtomicU64,
     pub(super) copied: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
-    asked: AtomicU64,
+    pub(super) asked: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
@@ -609,12 +701,17 @@ pub(super) struct PendingStaticCompact {
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
+    prebuild: prebuild::Shared,
     structures: Field,
     /// Prevents CPU allocations with addresses equal to this GPU range (`LARP_RAY_NUMBERS=0` disables).
     _numbers: Option<Numbers>,
     pub(super) exact_file_addresses: bool,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
+    /// Persistent unpacked 16-bit index buffers for updatable bottom-level structures (capped <= 32 MiB on <= 6.5 GiB GPUs).
+    ib_cache: Field,
+    /// Effective VA span cap of `ib_cache`.
+    ib_cache_limit: u64,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
@@ -718,6 +815,22 @@ pub(super) fn before_unpack(list: &ID3D12GraphicsCommandList7) {
             | D3D12_BARRIER_ACCESS_COPY_DEST,
     };
     emit_global(list, &[memory]);
+}
+
+/// Narrow barrier after unpacking compute passes (`Triangles`, `Corners`, `Instances`): makes UAV
+/// writes visible to BuildRaytracingAccelerationStructure and Positions SRVs without draining
+/// unrelated graphics or ray-tracing work via SYNC_ALL.
+pub(super) fn barrier_after_unpack(list: &ID3D12GraphicsCommandList7) {
+    if !super::layouts::narrow() {
+        return barrier(list);
+    }
+    let unpacked = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    emit_global(list, &[unpacked]);
 }
 
 /// Narrow barrier before `BuildRaytracingAccelerationStructure` or `Step::Positions`:
@@ -940,6 +1053,9 @@ impl Rays {
             (make()?, None)
         };
         let pool = Field::new(device, mapper, POOL, false)?;
+        let (nvidia, dedicated_vram) = adapter_info(device);
+        let ib_cache_limit = ib_cache_span_for(dedicated_vram);
+        let ib_cache = Field::new(device, mapper, ib_cache_limit, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
@@ -947,10 +1063,15 @@ impl Rays {
         let nothing = empty(device, &own, &queue, &structures, mapper)?;
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
-        let nvidia = of_nvidia(device);
-        tracing::info!("V72_HF29 direct BLAS rebuild guard nvidia={nvidia}, enabled={}, requested_flags=0xb", hf29_on());
+        tracing::info!(
+            "V72_HF29 direct BLAS rebuild guard nvidia={nvidia}, enabled={}, requested_flags=0xb, ib_cache_cap={} MiB, ib_cache_on={}",
+            hf29_on(),
+            ib_cache_limit >> 20,
+            cache_ib_on()
+        );
         Ok(Rays {
             device: own,
+            prebuild: prebuild::Shared::new(rt_v2() && structures_opt()),
             nothing,
             least,
             on: super::light::rays(),
@@ -959,6 +1080,8 @@ impl Rays {
             _numbers: numbers,
             exact_file_addresses,
             pool,
+            ib_cache,
+            ib_cache_limit,
             places,
             taken: RwLock::default(),
             shared_reads: super::dlss_inputs::says("LARP_PC_RT_SHARED_READS"),
@@ -1051,14 +1174,29 @@ impl Rays {
     }
 
     pub(super) fn take_ready_static_compacts(&self) -> Vec<PendingStaticCompact> {
+        self.take_ready_static_compacts_budgeted(static_compact_per_frame(), STATIC_COMPACT_BUDGET_BYTES)
+    }
+
+    /// Bounded static BLAS compaction drain: drains at most `max_count` BLASes and `max_bytes` original source
+    /// bytes per frame (`max_count == 0` = legacy unbounded) so streaming bursts never spike recording CPU.
+    /// Always drains at least 1 ready item when non-empty so an oversized single BLAS cannot starve the queue.
+    pub(super) fn take_ready_static_compacts_budgeted(&self, max_count: usize, max_bytes: u64) -> Vec<PendingStaticCompact> {
         if !self.static_compacts_ready.load(Acquire) {
             return Vec::new();
         }
         let now = self.frame.load(Relaxed);
         let mut pending = self.pending_static_compacts.lock().unwrap_or_else(|e| e.into_inner());
         let mut ready = Vec::new();
-        while pending.front().is_some_and(|p| p.built_frame + super::field::FRAMES <= now) {
+        let mut bytes = 0u64;
+        while let Some(front) = pending.front() {
+            if front.built_frame + super::field::FRAMES > now {
+                break;
+            }
+            if max_count != 0 && !ready.is_empty() && (ready.len() >= max_count || (max_bytes != 0 && bytes.saturating_add(front.original_size) > max_bytes)) {
+                break;
+            }
             if let Some(item) = pending.pop_front() {
+                bytes = bytes.saturating_add(item.original_size);
                 ready.push(item);
             }
         }
@@ -1112,8 +1250,13 @@ impl Rays {
     // What the engine asks.
     // -----------------------------------------------------------------------
 
-    /// How big a structure gets for an explicit flag set.
+    /// How big a structure gets for an explicit flag set, through the shared L2 prebuild cache.
     pub(super) fn sizes_with_flags(&self, of: &Inputs, geometries: &[Geometry], flags: u32) -> [u64; 3] {
+        self.prebuild.get(of, flags, geometries, || self.raw_sizes_with_flags(of, geometries, flags))
+    }
+
+    /// How big a structure gets for an explicit flag set, directly from this device.
+    pub(super) fn raw_sizes_with_flags(&self, of: &Inputs, geometries: &[Geometry], flags: u32) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
@@ -1265,6 +1408,9 @@ impl Rays {
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
         }
+        for entry in t.unpacked_ibs.iter().flatten() {
+            self.ib_cache.leave(entry.off, entry.bytes, now);
+        }
         if t.dealt {
             self.structures.leave_memory(at, t.len, now);
         } else {
@@ -1356,18 +1502,24 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some(&source) = taken.get(&from) else { return };
+        let Some(source) = taken.get(&from).cloned() else { return };
         if !taken.contains_key(&to) {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
+            t.unpacked_ibs.clear();
         }
         if let Some(t) = taken.get_mut(&to) {
+            let now = self.frame.load(Relaxed);
             if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+                self.pool.leave(place, bytes, now);
+            }
+            for entry in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(entry.off, entry.bytes, now);
             }
             (t.geometry, t.built, t.beside) = (source.geometry, source.built.map(|b| Built { small: true, ..b }), source.beside);
+            (t.update_scratch, t.unpacked_ibs) = (source.update_scratch, source.unpacked_ibs);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
     }
@@ -1377,18 +1529,24 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("cloned at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some(&source) = taken.get(&from) else { return };
+        let Some(source) = taken.get(&from).cloned() else { return };
         if !taken.contains_key(&to) {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
+            t.unpacked_ibs.clear();
         }
         if let Some(t) = taken.get_mut(&to) {
+            let now = self.frame.load(Relaxed);
             if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+                self.pool.leave(place, bytes, now);
+            }
+            for entry in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(entry.off, entry.bytes, now);
             }
             (t.geometry, t.built, t.beside) = (source.geometry, source.built, source.beside);
+            (t.update_scratch, t.unpacked_ibs) = (source.update_scratch, source.unpacked_ibs);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
     }
@@ -1400,19 +1558,24 @@ impl Rays {
         self.notes("static compact cloned back", staging, target_va);
         let now = self.frame.load(Relaxed);
         let mut taken = self.taken();
-        let Some(&staged) = taken.get(&staging) else { return };
+        let Some(staged) = taken.get(&staging).cloned() else { return };
         if !taken.contains_key(&target) {
             return;
         }
         if let Some(t) = taken.get_mut(&staging) {
             t.beside = None;
+            t.unpacked_ibs.clear();
         }
         let mut shrink: Option<(u64, u64, bool)> = None;
         if let Some(t) = taken.get_mut(&target) {
             if let Some((place, bytes)) = t.beside.take() {
                 self.pool.leave(place, bytes, now);
             }
+            for entry in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(entry.off, entry.bytes, now);
+            }
             (t.geometry, t.built, t.beside) = (staged.geometry, staged.built, staged.beside);
+            (t.update_scratch, t.unpacked_ibs) = (staged.update_scratch, staged.unpacked_ibs);
             if compact_aligned > 0 && compact_aligned < t.len {
                 shrink = Some((t.len, compact_aligned, !t.dealt));
                 t.len = compact_aligned;
@@ -1423,6 +1586,85 @@ impl Rays {
             self.structures.shrink_tail(target, old_len, new_len, now, release_addresses);
         }
         self.places.put((target / ALIGN) as u32, staged.beside.map_or(UNKEPT, |(place, _)| place as u32));
+    }
+
+    /// The scratch bytes an update of the structure at `address` takes, as last asked. 0: not known.
+    pub(super) fn update_scratch(&self, address: u64) -> u64 {
+        self.inspect(|taken| taken.get(&address.wrapping_sub(self.structures.va)).map_or(0, |t| t.update_scratch))
+    }
+
+    pub(super) fn set_update_scratch(&self, address: u64, bytes: u64) {
+        let at = address.wrapping_sub(self.structures.va);
+        if self.update_scratch(address) != bytes
+            && let Some(t) = self.taken().get_mut(&at)
+        {
+            t.update_scratch = bytes;
+        }
+    }
+
+    /// The index buffer [`Self::cached_ib`] has filled for these numbers, without taking a place when there is none.
+    pub(super) fn cached_ib_hit(&self, address: u64, geom_idx: usize, key: (u64, u32, u32, bool), bytes: u64, list: u64) -> Option<u64> {
+        if !cache_ib_on() || !self.holds(address) || bytes == 0 {
+            return None;
+        }
+        self.inspect(|taken| {
+            let entry = taken.get(&(address - self.structures.va))?.unpacked_ibs.get(geom_idx)?.as_ref()?;
+            (entry.key == key && entry.bytes >= bytes && (entry.ready.load(Acquire) || entry.list == list)).then(|| self.ib_cache.va + entry.off)
+        })
+    }
+
+    /// Gives back one sub-geometry's place: its build reads the output of another, so nothing fills its own.
+    pub(super) fn forget_cached_ib(&self, address: u64, geom_idx: usize) {
+        if !self.holds(address) {
+            return;
+        }
+        let now = self.frame.load(Relaxed);
+        if let Some(entry) = self.taken().get_mut(&(address - self.structures.va)).and_then(|t| t.unpacked_ibs.get_mut(geom_idx)?.take()) {
+            self.ib_cache.leave(entry.off, entry.bytes, now);
+        }
+    }
+
+    /// Returns `(gpu_va, hit)` for an unpacked 16-bit index buffer belonging to `address` sub-geometry `geom_idx`.
+    pub(super) fn cached_ib(&self, address: u64, geom_idx: usize, key: (u64, u32, u32, bool), bytes: u64, allow_hit: bool, list: u64) -> Option<(u64, bool)> {
+        if !cache_ib_on() || !self.holds(address) || bytes == 0 {
+            return None;
+        }
+        if allow_hit
+            && let Some(va) = self.cached_ib_hit(address, geom_idx, key, bytes, list)
+        {
+            return Some((va, true));
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        let t = taken.get_mut(&at)?;
+        if t.unpacked_ibs.len() <= geom_idx {
+            t.unpacked_ibs.resize(geom_idx + 1, None);
+        }
+        if let Some(old) = t.unpacked_ibs[geom_idx].take() {
+            self.ib_cache.leave(old.off, old.bytes, now);
+        }
+        let off = self.ib_cache.take(bytes).ok()?;
+        let ready = pending_ib_ready(list);
+        t.unpacked_ibs[geom_idx] = Some(CachedIb { key, off, bytes, list, ready });
+        Some((self.ib_cache.va + off, false))
+    }
+
+    /// Releases any previously cached unpacked index buffers for `address`.
+    pub(super) fn clear_cached_ibs(&self, address: u64) {
+        if !self.holds(address) {
+            return;
+        }
+        let at = address - self.structures.va;
+        if !self.inspect(|taken| taken.get(&at).is_some_and(|t| !t.unpacked_ibs.is_empty())) {
+            return;
+        }
+        let now = self.frame.load(Relaxed);
+        if let Some(t) = self.taken().get_mut(&at) {
+            for entry in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(entry.off, entry.bytes, now);
+            }
+        }
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
@@ -1450,6 +1692,7 @@ impl Rays {
         }
         self.structures.frame(now);
         self.pool.frame(now);
+        self.ib_cache.frame(now);
         let gone: Vec<ID3D12Resource> = {
             let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
             old.extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, b)| b).collect()
@@ -1479,7 +1722,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.inspect(|taken| taken.iter().map(|(&at, t)| (at, t.clone())).collect());
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
@@ -1490,16 +1733,17 @@ impl Rays {
         text
     }
 
-    /// Non-blocking empty 2 MiB block trim across both BVH (`structures`) and triangle (`pool`) fields for `SpillGuard`.
+    /// Non-blocking empty 2 MiB block trim across BVH (`structures`), triangle (`pool`), and `ib_cache` fields for `SpillGuard`.
     pub(super) fn trim_empties(&self, min_age: std::time::Duration) -> (u32, u64) {
         let (sh, sb) = self.structures.trim_empties(min_age);
         let (ph, pb) = self.pool.trim_empties(min_age);
-        (sh.saturating_add(ph), sb.saturating_add(pb))
+        let (ih, ib) = self.ib_cache.trim_empties(min_age);
+        (sh.saturating_add(ph).saturating_add(ih), sb.saturating_add(pb).saturating_add(ib))
     }
 
-    /// Bytes of memory the structures have, and the triangles kept beside them.
+    /// Bytes of memory the structures, triangle pool, and cached unpacked IBs hold.
     pub(super) fn bytes_there(&self) -> u64 {
-        self.structures.bytes().1 + self.pool.bytes().1
+        self.structures.bytes().1 + self.pool.bytes().1 + self.ib_cache.bytes().1
     }
 
     /// The counters in one line.
@@ -1593,12 +1837,12 @@ fn ray_numbers_on() -> bool {
     })
 }
 
-/// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
-fn of_nvidia(device: &ID3D12Device) -> bool {
+/// Whether the card is NVIDIA and its dedicated VRAM size in bytes.
+fn adapter_info(device: &ID3D12Device) -> (bool, u64) {
     // SAFETY: plain queries.
     unsafe {
         let of = |f: IDXGIFactory4| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())?.GetDesc1();
-        CreateDXGIFactory1().and_then(of).is_ok_and(|d| d.VendorId == 0x10DE)
+        CreateDXGIFactory1().and_then(of).map_or((false, 0), |d| (d.VendorId == 0x10DE, d.DedicatedVideoMemory as u64))
     }
 }
 

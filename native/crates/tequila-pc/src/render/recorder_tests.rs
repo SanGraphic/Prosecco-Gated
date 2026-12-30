@@ -68,6 +68,7 @@ impl Lists for AtOnce {
     }
     fn send(&self, open: Open, token: usize) {
         listing::ran(open.name, 0);
+        super::super::rays::ran(open.name);
         self.gpu.execute(&open.list);
         // (Only now is the card through with it: whoever asks [`Self::through`] lets go of what the list works with.)
         self.open.lock().unwrap().remove(&open.number);
@@ -1328,7 +1329,10 @@ fn texture_changes_between_split_lists_reach_the_next_command() {
         assert!(d.rec.begin());
         d.rec.copy_bytes(RESULTS, HIGH, 4).unwrap();
     }
-    assert_eq!(d.rec.tracker.counts.textures, if lean() { 2 } else { 1 }, "a goes home if carried, b to written");
+    // With LARP_PC_BARRIER_V2=1, a's unused Home->Written stays pending across list 1's copy,
+    // so Said::Texture(Written->Home) cancels the round trip and only b transitions to Written.
+    let expected = if lean() && !d.rec.tracker.defers_first_uses() { 2 } else { 1 };
+    assert_eq!(d.rec.tracker.counts.textures, expected, "a goes home if emitted and carried, b to written");
     d.rec.end();
     d.quiet();
 }

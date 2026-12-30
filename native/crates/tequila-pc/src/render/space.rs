@@ -394,6 +394,8 @@ struct Heap {
     bytes: u64,
     /// True when resident in local VRAM (GPU_UPLOAD or NVAPI CVV); false for L0 system-RAM ordinary/fallback heaps.
     on_card: bool,
+    /// True for sparse dealt tile heaps (`dealt_heap()`), false for permanent whole/arena/structural heaps.
+    dealt: bool,
 }
 
 /// A heap by its number.
@@ -674,9 +676,10 @@ pub(crate) struct Counts {
     pub(crate) given_back: AtomicU64,
     /// Stale releases that would have recycled a currently unheld, still backed tile early.
     protected_releases: AtomicU64,
-    /// Bytes in heaps now, L0 off-card heap bytes now, and peak total heap bytes.
+    /// Bytes in heaps now, L0 off-card heap bytes now, live card-resident dealt heap bytes, and peak total heap bytes.
     pub(crate) heaps: AtomicU64,
     pub(crate) heaps_off_card: AtomicU64,
+    pub(crate) dealt_heaps: AtomicU64,
     pub(crate) heaps_most: AtomicU64,
     pub(crate) heaps_gone: AtomicU64,
     /// Heaps made ahead, recycled from fence-retired `gone`, and by whoever needed one at once.
@@ -2145,9 +2148,13 @@ impl Space {
         }
         let total: u64 = gone.iter().map(|h| h.bytes).sum();
         let off_card: u64 = gone.iter().filter(|h| !h.on_card).map(|h| h.bytes).sum();
+        let dealt_on_card: u64 = gone.iter().filter(|h| h.dealt && h.on_card).map(|h| h.bytes).sum();
         self.counts.heaps.fetch_sub(total, Relaxed);
         if off_card != 0 {
             self.counts.heaps_off_card.fetch_sub(off_card, Relaxed);
+        }
+        if dealt_on_card != 0 {
+            self.counts.dealt_heaps.fetch_sub(dealt_on_card, Relaxed);
         }
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
     }
@@ -2854,7 +2861,12 @@ impl Space {
 
     fn dealt_heap(&self) -> Result<Heap, String> {
         let residency = if dealt_normal_on() { HeapResidency::Normal } else { HeapResidency::High };
-        self.heap_of_with_priority(dealt_heap_bytes(), UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, residency)
+        let mut h = self.heap_of_with_priority(dealt_heap_bytes(), UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, residency)?;
+        h.dealt = true;
+        if h.on_card {
+            self.counts.dealt_heaps.fetch_add(h.bytes, Relaxed);
+        }
+        Ok(h)
     }
 
     /// Pins every-draw structural buffers (`views.tables`, `kept` material constants, `back_near` copies) to WDDM
@@ -2913,7 +2925,7 @@ impl Space {
             if !on_card {
                 self.counts.heaps_off_card.fetch_add(bytes, Relaxed);
             }
-            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, bytes, on_card })
+            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, bytes, on_card, dealt: false })
         }
     }
 
@@ -3097,11 +3109,12 @@ impl Space {
         self.counts.heaps.load(Relaxed).saturating_sub(self.counts.heaps_off_card.load(Relaxed))
     }
 
-    /// Lock-free free slack bytes inside card-resident `space` heaps (`on_card - backed`), for typed pool accounting (Wave D2.9 `P1`).
+    /// Lock-free free slack bytes inside card-resident dealt `space` heaps (`dealt_heaps - backed`),
+    /// excluding permanent fixed arena & `heap_maximum()` structural buffers so `vram_pools` reports true fragmentation.
     pub(crate) fn space_slack_bytes(&self) -> u64 {
-        let on_card = self.bytes_on_card();
+        let dealt = self.counts.dealt_heaps.load(Relaxed);
         let backed = self.counts.backed.load(Relaxed).saturating_sub(self.counts.given_back.load(Relaxed));
-        on_card.saturating_sub(backed)
+        dealt.saturating_sub(backed)
     }
 
     /// The counters in one line.
@@ -4703,6 +4716,11 @@ mod tests {
             let mut b = space.lock();
             Space::deal(&mut b, 0, h);
         }
+        if on_card {
+            assert_eq!(space.space_slack_bytes(), h_bytes);
+        }
+        // Permanent structural `heap_maximum()` buffers must NOT inflate dealt `space_slack_bytes()`.
+        let _structural = space.heap_maximum(GRANULE).expect("structural heap");
         if on_card {
             assert_eq!(space.space_slack_bytes(), h_bytes);
         }

@@ -272,6 +272,40 @@ pub(crate) fn system_memory() -> u64 {
     }
 }
 
+/// Available physical system memory in bytes, or 0 if unavailable.
+fn memory_free() -> u64 {
+    // SAFETY: a plain question; the structure says how large it is.
+    unsafe {
+        let mut all: MEMORYSTATUSEX = std::mem::zeroed();
+        all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut all) == 0 { 0 } else { all.ullAvailPhys }
+    }
+}
+
+/// Below this much free system RAM, mapped driver files are asked to return promptly ([`crate::system::trim::pressed`]).
+const ROOMY: u64 = 2 << 30;
+
+/// Tracks `< 2 GiB` free system RAM episodes with 512 MiB hysteresis (`60784eb6`), triggering
+/// `crate::system::trim::pressed()` without altering Prosecco's fixed small-VRAM PSO cap (`P3`).
+#[derive(Default)]
+struct Shortage {
+    low: bool,
+    times: u32,
+    least: Option<u64>,
+}
+
+impl Shortage {
+    fn look(&mut self, free: u64) -> bool {
+        if free != 0 {
+            self.least = Some(self.least.map_or(free, |least| least.min(free)));
+        }
+        let begins = !self.low && (1..ROOMY).contains(&free);
+        self.low = begins || (self.low && free < ROOMY + (512 << 20));
+        self.times += u32::from(begins);
+        begins
+    }
+}
+
 /// As many as stay on this one.
 pub(crate) fn kept_here() -> usize {
     kept_with(system_memory())
@@ -553,6 +587,7 @@ pub struct Pipelines {
     most: usize,
     /// Minimum idle turns before a drawn pipeline may be evicted when `!self.drawn`.
     cold_turns: u32,
+    shortage: Mutex<Shortage>,
 }
 
 struct Shared {
@@ -760,7 +795,7 @@ impl Pipelines {
         };
         let threads = (0..threads).map(start).collect::<Result<Vec<_>, _>>()?;
         let drops = if !threads.is_empty() && super::dlss_inputs::says("LARP_PC_PSO_ASYNC_DROP") { PsoDrops::new(4) } else { None };
-        Ok(Self { drops, shared, threads, drawn: false, most: KEPT, cold_turns: STAYS })
+        Ok(Self { drops, shared, threads, drawn: false, most: KEPT, cold_turns: STAYS, shortage: Mutex::default() })
     }
 
     /// From now on what counts as kept ([`Self::keep`]) has its other half with Windows, too; what `finished` does not know is made for that.
@@ -995,6 +1030,16 @@ impl Pipelines {
             drops.release(PsoDrop::Retired(free));
         } else {
             drop(free);
+        }
+        let free_ram = memory_free();
+        {
+            let mut s = lock(&self.shortage);
+            if s.look(free_ram) {
+                crate::system::trim::pressed();
+                if s.times <= 20 && crate::system::trim::shortage_on() {
+                    tracing::info!("PC renderer: memory gets short, {} MiB are free: what is mapped of files goes back to Windows", free_ram >> 20);
+                }
+            }
         }
         let most = self.refresh_adaptive_cap();
         let count = lock(&s.there).len();
@@ -3527,6 +3572,17 @@ pub(crate) mod tests {
     #[test]
     fn only_a_threads_own_work_counts() {
         assert_eq!([(100_000, 99.0), (193_000, 5.0), (80_000, 104.0), (80_000, -1.0)].map(|(us, share)| worked(us, share).as_millis()), [99, 9, 80, 0]);
+    }
+
+    #[test]
+    fn a_shortage_begins_once_until_it_is_over() {
+        let mut s = Shortage::default();
+        assert!(!s.look(0) && !s.look(ROOMY));
+        assert!(s.look(ROOMY - 1));
+        assert!(!s.look(ROOMY + (100 << 20)) && !s.look(ROOMY / 4));
+        assert!(!s.look(ROOMY + (512 << 20)));
+        assert!(s.look(ROOMY / 2));
+        assert_eq!((s.times, s.least), (2, Some(ROOMY / 4)));
     }
 
     /// Names that are not trusted any more: the kept first halves serve, nothing is compiled whole, and it is over after one time.

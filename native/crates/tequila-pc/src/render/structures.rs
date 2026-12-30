@@ -1,9 +1,8 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
-use std::hash::Hasher;
-
-use super::super::fast::{Map, Sum};
+use super::super::fast::Map;
 pub(crate) use super::super::rays::rt_pool_stats;
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, FAST_TRACE, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, StaticFileKey, TOP};
+pub(super) use super::super::rays::structures_opt;
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, FAST_TRACE, Geometry, Inputs, MAX_GEOMETRIES, NOWHERE, PACKED_HEAD, Prebuild, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
 
@@ -12,11 +11,6 @@ const BENCH: u64 = 32 << 20;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
-
-fn structures_opt() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_STRUCTURES_OPT").map_or(true, |v| rays::enabled(&v)))
-}
 
 /// Keep the previous decode table, scratch reservations and position/build ordering with LARP_PC_RT_BATCH_OPT=0.
 fn batch_opt() -> bool {
@@ -100,7 +94,6 @@ fn hf29_smart_plan(
 
 const SIZE_SLOTS: usize = 256;
 const SIZE_WAYS: usize = 4;
-const MAX_GEOMETRIES: usize = 32;
 
 #[derive(Clone, Copy)]
 pub(super) struct Opt2(pub(super) bool);
@@ -109,22 +102,6 @@ impl Default for Opt2 {
     fn default() -> Opt2 {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Opt2(*ON.get_or_init(|| super::super::dlss_inputs::says("LARP_PC_STRUCTURES_OPT2")))
-    }
-}
-
-#[derive(Default)]
-struct Prebuild {
-    key: Option<(u32, u32, u32)>,
-    shapes: Vec<[u64; 5]>,
-    sizes: [u64; 3],
-}
-
-fn shape(g: &Geometry) -> [u64; 5] {
-    let [kind_flags, transform_or_count, formats, counts, ..] = g.0;
-    if g.of_triangles() {
-        [kind_flags, u64::from(transform_or_count != 0), formats, counts, g.stride()]
-    } else {
-        [kind_flags, transform_or_count, 0, 0, g.stride()]
     }
 }
 
@@ -145,17 +122,13 @@ impl SizeCache {
         let first = (sum as usize ^ count as usize ^ flags as usize) % SIZE_SLOTS * ways;
         let slot = &mut self.slots[first..first + ways];
         let key = (kind, flags, count);
-        if let Some(i) = slot.iter().position(|s| s.key == Some(key) && s.shapes.iter().copied().eq(geometry.iter().map(shape))) {
+        if let Some(i) = slot.iter().position(|s| s.matches(key, geometry)) {
             slot[..=i].rotate_right(1);
             return slot[0].sizes;
         }
         let sizes = ask();
         slot.rotate_right(1);
-        let slot = &mut slot[0];
-        slot.shapes.clear();
-        slot.shapes.extend(geometry.iter().map(shape));
-        slot.key = Some(key);
-        slot.sizes = sizes;
+        slot[0].remember(key, geometry, sizes);
         sizes
     }
 }
@@ -213,13 +186,14 @@ impl std::ops::Deref for RunWords {
 /// Keep only indices into the current unpacking list, never GPU addresses across
 /// flushes. Even on a refit the same address can contain different bytes next time.
 struct Decodes {
-    slots: [[u32; 256]; 2],
+    slots: [[[u32; 2]; 256]; 2],
     batch: bool,
+    v2: bool,
 }
 
 impl Default for Decodes {
     fn default() -> Self {
-        Self { slots: [[0; 256]; 2], batch: batch_opt() }
+        Self { slots: [[[0; 2]; 256]; 2], batch: batch_opt(), v2: rays::rt_v2() }
     }
 }
 
@@ -231,20 +205,25 @@ impl Decodes {
         if opt {
             // A collision or an old slot is harmless. Only an exact match against
             // a live producer in this batch can supply the output.
-            // More high bits split collisions between interleaved meshes without a second probe.
             let index = (from.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> if self.batch { 56 } else { 59 }) as usize;
             let slot = &mut self.slots[usize::from(step == Step::Corners)][index];
-            if let Some(run) = runs.get(*slot as usize)
-                && run.step == step
-                && run.from[0] == from
-                && *run.words == words
-            {
+            let find = |i: u32| runs.get(i as usize).filter(|run| run.step == step && run.from[0] == from && *run.words == words);
+            if let Some(run) = find(slot[0]) {
                 if !self.batch {
                     reserve();
                 }
                 return (run.to, true);
             }
-            *slot = runs.len() as u32;
+            if self.v2 && self.batch {
+                if slot[1] != slot[0]
+                    && let Some(run) = find(slot[1])
+                {
+                    slot.swap(0, 1);
+                    return (run.to, true);
+                }
+                slot[1] = slot[0];
+            }
+            slot[0] = runs.len() as u32;
         }
         let to = reserve();
         let per_group = if step == Step::Triangles { THREADS * TRIANGLES_A_THREAD } else { THREADS };
@@ -281,8 +260,9 @@ fn by_program(runs: &[Run], grouped: bool, kind: impl Fn(&Run) -> u32 + Copy) ->
         .flat_map(move |k| runs.iter().map(move |run| (kind(run), run)).filter(move |&(of, _)| whole || of == k))
 }
 
-unsafe fn dispatch_runs(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &[Run], wide: Option<&ID3D12PipelineState>, opt: bool) {
+unsafe fn dispatch_runs(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &[Run], wide: Option<&ID3D12PipelineState>, opt: bool, v2: bool) {
     let bind_changes = rays::rt_opt();
+    let used_only = bind_changes && v2;
     let mut inputs = [None; 2];
     let kind = |run: &Run| (run.step as u32) << 1 | u32::from(wide.is_some() && run.step == Step::Corners && four_corners(&run.words));
     let (mut last, mut outputs) = (None, [0; 2]);
@@ -296,13 +276,21 @@ unsafe fn dispatch_runs(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, ru
             }
             list.SetComputeRoot32BitConstants(0, run.words.len() as u32, run.words.as_ptr().cast(), 0);
             // All PSOs here share the bound root signature. Start afresh for each phase.
+            // Both decode kernels (also vector and four-corner) use only t0 and u0.
+            // Positions needs t1 for indices. Only Instances writes u1.
             for (i, from) in run.from.into_iter().enumerate() {
+                if used_only && i == 1 && matches!(run.step, Step::Triangles | Step::Corners) {
+                    continue;
+                }
                 if !bind_changes || inputs[i] != Some(from) {
                     inputs[i] = Some(from);
                     list.SetComputeRootShaderResourceView(1 + i as u32, from);
                 }
             }
             for (i, to) in [run.to, if run.beside != 0 { run.beside } else { run.to }].into_iter().enumerate() {
+                if used_only && i == 1 && run.step != Step::Instances {
+                    continue;
+                }
                 if !opt || outputs[i] != to {
                     outputs[i] = to;
                     list.SetComputeRootUnorderedAccessView(3 + i as u32, to);
@@ -1123,65 +1111,57 @@ impl Recorder {
         let smart_refit = rays::smart_refit_on();
         let small = before.is_some_and(|b| b.small);
         let static_file = job.of_file && !job.again && job.size_to == 0 && !top && (job.of.wanted() & ALLOW_UPDATE == 0) && rays::static_blas_compact_on();
-        let static_key = if static_file {
-            let input_byte_len: u64 = geometries.iter().map(|g| {
-                let [n, c] = g.bytes();
-                n + c
-            }).sum();
-            static_source_hash(&r.space, geometries).map(|content_hash| StaticFileKey {
-                address: job.to,
-                topology_hash,
-                input_byte_len,
-                content_hash,
-            })
-        } else {
-            None
-        };
-        if let Some(key) = static_key
-            && before.is_some_and(|b| b.static_key == Some(key) && b.flags & ALLOW_UPDATE == 0)
-            && !batch.builds.iter().chain(self.apart.iter().flatten()).any(|pending| pending.to == job.to)
-        {
-            all.counts.of_files.fetch_add(1, Relaxed);
-            all.counts.repeated_files.fetch_add(1, Relaxed);
-            return Ok(());
-        }
-        // (Asked now: what the engine was told once may have been for fewer instances.)
         let initial_flags = all.submitted_flags(&job.of, false);
-        let ask = || all.sizes_with_flags(&job.of, geometries, initial_flags);
-        let mut sizes = if structures_opt() {
-            self.spare.sizes.get(self.spare.opt2, job.of.kind, initial_flags, job.of.count, geometries, sum, ask)
-        } else {
-            ask()
-        };
         let mut flags_override = None;
         let mut static_compact_size = None;
-        if static_file {
-            let compact_flags = FAST_TRACE | ALLOW_COMPACTION;
-            let compact_sizes = if compact_flags == initial_flags {
-                sizes
-            } else if structures_opt() {
-                let ask_compact = || all.sizes_with_flags(&job.of, geometries, compact_flags);
-                self.spare.sizes.get(self.spare.opt2, job.of.kind, compact_flags, job.of.count, geometries, sum, ask_compact)
+        let can_use_cached_scratch = !top
+            && compatible
+            && (!guarded || (smart_refit && topology_match && !small && refit_streak < rays::hf29_refit_period()));
+        let cached_scratch = if can_use_cached_scratch { all.update_scratch(job.to) } else { 0 };
+        let (sizes, update_scratch, again, notes) = if cached_scratch != 0 && room != 0 {
+            let notes = cached_scratch
+                .max(256)
+                .checked_next_multiple_of(256)
+                .ok_or("V72_HF29 invalid scratch size")?;
+            let result_floor = before.map_or(room, |b| b.compact_floor.max(room));
+            ([result_floor, notes, cached_scratch], cached_scratch, true, notes)
+        } else {
+            // (Asked now: what the engine was told once may have been for fewer instances.)
+            let ask = || all.sizes_with_flags(&job.of, geometries, initial_flags);
+            let mut sizes = if structures_opt() {
+                self.spare.sizes.get(self.spare.opt2, job.of.kind, initial_flags, job.of.count, geometries, sum, ask)
             } else {
-                all.sizes_with_flags(&job.of, geometries, compact_flags)
+                ask()
             };
-            if compact_sizes[0] >= STATIC_COMPACT_MIN_BYTES && compact_sizes[0] <= room {
-                sizes = compact_sizes;
-                flags_override = Some(compact_flags);
-                static_compact_size = Some(compact_sizes[0]);
+            if static_file {
+                let compact_flags = FAST_TRACE | ALLOW_COMPACTION;
+                let compact_sizes = if compact_flags == initial_flags {
+                    sizes
+                } else if structures_opt() {
+                    let ask_compact = || all.sizes_with_flags(&job.of, geometries, compact_flags);
+                    self.spare.sizes.get(self.spare.opt2, job.of.kind, compact_flags, job.of.count, geometries, sum, ask_compact)
+                } else {
+                    all.sizes_with_flags(&job.of, geometries, compact_flags)
+                };
+                if compact_sizes[0] >= STATIC_COMPACT_MIN_BYTES && compact_sizes[0] <= room {
+                    sizes = compact_sizes;
+                    flags_override = Some(compact_flags);
+                    static_compact_size = Some(compact_sizes[0]);
+                }
             }
-        }
-        let (again, notes) = hf29_smart_plan(
-            guarded,
-            smart_refit,
-            compatible,
-            topology_match,
-            small,
-            refit_streak,
-            rays::hf29_refit_period(),
-            room,
-            sizes,
-        )?;
+            let (again, notes) = hf29_smart_plan(
+                guarded,
+                smart_refit,
+                compatible,
+                topology_match,
+                small,
+                refit_streak,
+                rays::hf29_refit_period(),
+                room,
+                sizes,
+            )?;
+            (sizes, if top { 0 } else { sizes[2] }, again, notes)
+        };
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -1285,25 +1265,44 @@ impl Recorder {
             topology_hash,
             guarded_no_compact: guarded && smart_refit,
             build_gen,
-            static_key,
         };
         let same = before.is_some_and(|b| b.same_descriptor(&is));
         let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
+        all.set_update_scratch(job.to, update_scratch);
+        // A structure that may be brought up to date keeps its unpacked indices across refits (capped <= 32 MiB on 6 GB).
+        let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0 && rays::cache_ib_on();
+        if !top && (!again || !use_ib_cache) {
+            all.clear_cached_ibs(job.to);
+        }
 
         let mut first = 0;
         let mut parts = plan.into_iter();
         for (i, (g, &([mut numbers_at, mut corners_at], counts))) in geometries.iter().zip(&places).enumerate() {
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let (from, at) = split(numbers_at);
-                // The packed header can describe more triangles than this job reads.
-                // Never infer the end of its index table from this job's count.
-                let end = Self::end_of_in(&r.space, g.numbers_at(), at, u64::MAX);
-                let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                let bench = self.bench.as_mut().expect("a bench");
-                let (output, shared) = self.spare.decodes.output(&mut batch.unpacking, Step::Triangles, from, words, || bench.reserve(numbers), opt);
-                numbers_at = output;
-                batch.indices_reused[usize::from(again)] += u64::from(shared);
+                let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
+                let hit = (use_ib_cache && again).then(|| all.cached_ib_hit(job.to, i, key, numbers, self.number)).flatten();
+                if let Some(va) = hit {
+                    numbers_at = va;
+                } else {
+                    let (from, at) = split(numbers_at);
+                    // The packed header can describe more triangles than this job reads.
+                    // Never infer the end of its index table from this job's count.
+                    let end = Self::end_of_in(&r.space, g.numbers_at(), at, u64::MAX);
+                    let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    let bench = self.bench.as_mut().expect("a bench");
+                    let list_num = self.number;
+                    let reserve = || {
+                        let own = use_ib_cache.then(|| all.cached_ib(job.to, i, key, numbers, false, list_num)).flatten();
+                        own.map_or_else(|| bench.reserve(numbers), |(va, _)| va)
+                    };
+                    let (output, shared) = self.spare.decodes.output(&mut batch.unpacking, Step::Triangles, from, words, reserve, opt);
+                    if shared && use_ib_cache {
+                        all.forget_cached_ib(job.to, i);
+                    }
+                    numbers_at = output;
+                    batch.indices_reused[usize::from(again)] += u64::from(shared);
+                }
             } else {
                 if g.turned() {
                     r.why("a geometry whose triangles are turned and not packed");
@@ -1619,7 +1618,12 @@ impl Recorder {
         // Positions and BLAS both read the decoded inputs. Positions writes only
         // the separate triangle pool. BeforeBuild covers unpacking for both readers,
         // and after_build(with_positions=true) waits for both writers.
-        let together = batched && reuse_list && !has_top && !batch.unpacking.is_empty() && !batch.beside.is_empty();
+        // With plain geometry there is no unpack producer; move the AS wait ahead of Positions too.
+        let together = batched
+            && reuse_list
+            && !has_top
+            && !batch.beside.is_empty()
+            && (!batch.unpacking.is_empty() || rays::rt_v2() && batch.taken.is_empty());
         if !batch.unpacking.is_empty() || !batch.beside.is_empty() || !batch.taken.is_empty() {
             self.mark(clock::UNPACKING, || "structures for rays: unpacking".into());
         }
@@ -1635,6 +1639,7 @@ impl Recorder {
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             let opt = structures_opt();
+            let v2 = rays::rt_v2();
             let wide = self.spare.wide_corners(&r.device, &r.rays.signature);
             if !batch.unpacking.is_empty() || !batch.beside.is_empty() {
                 list.SetComputeRootSignature(&r.rays.signature);
@@ -1649,13 +1654,20 @@ impl Recorder {
             }
             let (dispatch, copy) = (!batch.unpacking.is_empty(), !batch.taken.is_empty());
             if dispatch {
-                dispatch_runs(&list, &r.rays, &batch.unpacking, wide, opt);
+                dispatch_runs(&list, &r.rays, &batch.unpacking, wide, opt, v2);
+            }
+            if together {
+                rays::before_build(&list);
             }
             if dispatch || copy {
                 // With no position pass (notably TLAS), BeforeBuild right before inline group()
                 // covers all unpacking. Deferred builds still need this barrier.
-                if together || !reuse_list || !batch.beside.is_empty() {
-                    rays::before_build(&list);
+                if !together && (!reuse_list || !batch.beside.is_empty()) {
+                    if dispatch && !copy {
+                        rays::barrier_after_unpack(&list);
+                    } else {
+                        rays::before_build(&list);
+                    }
                 }
                 let unpacked = if batched && !has_top {
                     batch.unpacking.len()
@@ -1672,7 +1684,7 @@ impl Recorder {
                 }
             }
             if !batch.beside.is_empty() {
-                dispatch_runs(&list, &r.rays, &batch.beside, wide, opt);
+                dispatch_runs(&list, &r.rays, &batch.beside, wide, opt, v2);
             }
         }
         if super::layouts::narrow() {
@@ -1849,8 +1861,8 @@ mod decode_tests {
 
     #[test]
     fn interleaved_decodes_share_only_live_outputs_and_their_scratch() {
-        let measure = |batch: bool, distinct: u64| {
-            let mut cache = Decodes { batch, ..Default::default() };
+        let measure = |batch: bool, v2: bool, distinct: u64| {
+            let mut cache = Decodes { batch, v2, ..Default::default() };
             let mut runs = Vec::new();
             let mut used = 0;
             for i in 0..192 {
@@ -1867,12 +1879,37 @@ mod decode_tests {
             }
             (runs.len(), used)
         };
-        let [old, new] = [false, true].map(|batch| measure(batch, 64));
+        let [old, new, v2] = [(false, false), (true, false), (true, true)].map(|(batch, v2)| measure(batch, v2, 64));
         assert!(new.0 < old.0 && new.1 < old.1);
         assert_eq!(old.1, 192 * 6144);
         assert_eq!(new.1, new.0 as u64 * 6144);
-        assert_eq!(measure(false, 192), (192, 192 * 6144));
-        assert_eq!(measure(true, 192), (192, 192 * 6144));
+        assert!(v2.0 < new.0);
+        assert_eq!(v2, (64, 64 * 6144));
+        for (batch, v2) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(measure(batch, v2, 192), (192, 192 * 6144));
+        }
+    }
+
+    #[test]
+    fn a_second_decode_requires_every_word_and_a_live_producer_after_flush() {
+        let mut cache = Decodes { batch: true, v2: true, ..Default::default() };
+        let mut runs = Vec::new();
+        for step in [Step::Triangles, Step::Corners] {
+            for i in 0..5 {
+                let a = [129, 4, 4096, 8, 0];
+                let mut b = a;
+                b[i] ^= 1;
+                runs.clear();
+                assert_eq!(cache.output(&mut runs, step, 16, a, || 256, true), (256, false));
+                assert_eq!(cache.output(&mut runs, step, 16, b, || 512, true), (512, false));
+                for (words, address) in [(a, 256), (b, 512)] {
+                    assert_eq!(cache.output(&mut runs, step, 16, words, || panic!("extra scratch"), true), (address, true));
+                }
+                runs.clear();
+                assert_eq!(cache.output(&mut runs, step, 16, b, || 768, true), (768, false));
+                assert_eq!(cache.output(&mut runs, step, 16, a, || 1024, true), (1024, false));
+            }
+        }
     }
 }
 
@@ -1918,58 +1955,6 @@ fn beside_compute_on() -> bool {
 
 /// (The least a packed buffer is, for a source that says nothing.)
 const _: () = assert!(PACKED_HEAD == 12 && NOWHERE == u32::MAX);
-
-fn hash_space_range(space: &Space, address: u64, len: u64, sum: &mut Sum) -> bool {
-    if len == 0 {
-        return true;
-    }
-    let base = space.title_address(address);
-    let mut buf = [0u8; 4096];
-    let mut offset = 0u64;
-    while offset < len {
-        let chunk = (len - offset).min(buf.len() as u64);
-        // SAFETY: `Space::read` checks backing and copies at most `chunk` bytes into `buf`.
-        if !unsafe { space.read(base + offset, buf.as_mut_ptr(), chunk) } {
-            return false;
-        }
-        sum.write(&buf[..chunk as usize]);
-        offset += chunk;
-    }
-    true
-}
-
-fn static_source_hash(space: &Space, geometries: &[Geometry]) -> Option<u64> {
-    let mut sum = Sum::default();
-    for g in geometries {
-        let [numbers, corners] = g.bytes();
-        sum.write_u64(g.numbers_at());
-        sum.write_u64(g.corners_at());
-        sum.write_u64(g.transform());
-        if numbers != 0 && g.of_triangles() && g.counts().0 != 0 {
-            if !hash_space_range(space, g.numbers_at(), numbers, &mut sum) {
-                return None;
-            }
-            if g.packed() {
-                let extra = 2 * u64::from(g.counts().0);
-                let avail = space.backed_prefix(space.title_address(g.numbers_at()) + numbers, extra);
-                if avail != 0 && !hash_space_range(space, g.numbers_at() + numbers, avail, &mut sum) {
-                    return None;
-                }
-            }
-        }
-        if corners != 0 {
-            let head = if g.small() { SMALL_HEAD } else { 0 };
-            let (start, len) = checked_input(g.corners_at(), head, corners)?;
-            if !hash_space_range(space, start, len, &mut sum) {
-                return None;
-            }
-        }
-        if g.transform() != 0 && !hash_space_range(space, g.transform(), 48, &mut sum) {
-            return None;
-        }
-    }
-    Some(sum.finish())
-}
 
 #[cfg(test)]
 mod d29_tests {

@@ -7,7 +7,7 @@
 //! done while a pipeline is wanted or the driver's own threads work, nor for a while after ([`Why::quiet`], [`FILES_QUIET`]).
 use std::collections::HashMap;
 use std::sync::Once;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HANDLE;
@@ -21,8 +21,10 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const PAGE: usize = 4096;
-/// The game's own memory lies below this ([`super::memory`]).
-const OTHERS_FROM: usize = 1 << 40;
+/// Windows gives no lower address. (The game's own memory lies below 1 TiB ([`super::memory`]), but so may the driver's files: the game's program knows no
+/// high addresses, so Windows puts what the driver maps among the lowest there are. On Windows 11, driver mappings can lie at 4 and 75 GiB, and while
+/// only what lies above 1 TiB was looked at, nothing ever went back. What is of the game's has no file's name, or the name of one that is only read.)
+const FROM: usize = 1 << 16;
 
 /// What goes back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +55,27 @@ impl Mode {
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// Bytes that went back since the start.
 static WENT: AtomicU64 = AtomicU64::new(0);
+/// Somebody has very little memory left ([`pressed`]).
+static PRESSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn shortage_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PC_SHORTAGE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Memory gets so short that system RAM is pressured (< 2 GiB free). What the driver has mapped of its files is
+/// gigabytes that nobody misses, and our own pack and list of pipelines are read once: that goes back as soon as nothing was compiled for
+/// [`PRESSED_QUIET`]. (Nothing where the player has this off or `LARP_PC_SHORTAGE=0`.)
+pub(crate) fn pressed() {
+    if shortage_on() {
+        PRESSED.store(true, Relaxed);
+    }
+}
+
+const PRESSED_QUIET: Duration = Duration::from_secs(2);
 
 /// Counts at once.
 pub(crate) fn set(mode: Mode) {
@@ -173,11 +196,11 @@ struct Stretch {
     driver: bool,
 }
 
-/// The mapped files outside the game's memory, those of the driver first.
+/// The mapped files, those of the driver first.
 fn files(all: bool) -> Vec<Stretch> {
     const SMALLEST: usize = 1 << 20;
     let mut names: HashMap<usize, Option<bool>> = HashMap::new();
-    let (mut list, mut at, mut asked) = (Vec::new(), OTHERS_FROM, 0u32);
+    let (mut list, mut at, mut asked) = (Vec::new(), FROM, 0u32);
     // SAFETY: noughts are fine for it.
     let mut said: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a question about this process, with room for the answer.
@@ -240,6 +263,8 @@ fn work() {
     let mut list = Vec::new();
     let mut whole: Option<(Instant, Duration)> = None;
     let mut told = (Instant::now(), 0);
+    // (Until so much was gone through once.)
+    let mut pressed = false;
     loop {
         std::thread::sleep(LOOKS);
         let mode = mode();
@@ -249,7 +274,13 @@ fn work() {
         let Some((total, free)) = memory() else { continue };
         let why = wanted(mode, total, free, has(), on);
         on = why.is_some();
-        let Some(why) = why.filter(|why| busy.elapsed() >= why.quiet()) else { continue };
+        if PRESSED.swap(false, Relaxed) && on && !pressed {
+            pressed = true;
+            // (The driver may have looked at all of it since the list was gone through last.)
+            listed = None;
+        }
+        pressed &= on;
+        let Some(why) = why.filter(|why| busy.elapsed() >= if pressed { PRESSED_QUIET } else { why.quiet() }) else { continue };
         if mode == Mode::Whole {
             if whole.is_none_or(|(since, rest)| since.elapsed() >= rest) {
                 let (before, began) = (has(), Instant::now());
@@ -263,13 +294,13 @@ fn work() {
             continue;
         }
         if listed.is_none_or(|since| since.elapsed() >= LISTED) {
-            (listed, list) = (Some(Instant::now()), files(mode == Mode::Files));
+            (listed, list) = (Some(Instant::now()), files(mode == Mode::Files || pressed));
             list.reverse();
         }
         let began = Instant::now();
         while began.elapsed() < LOOKS && !crate::render::compiles() {
             let Some(next) = list.last_mut() else { break };
-            if next.driver && busy.elapsed() < FILES_QUIET {
+            if next.driver && busy.elapsed() < if pressed { PRESSED_QUIET } else { FILES_QUIET } {
                 break;
             }
             let bytes = next.bytes.min(AT_A_TIME);
@@ -277,6 +308,7 @@ fn work() {
             (next.at, next.bytes) = (next.at + bytes, next.bytes - bytes);
             if next.bytes == 0 {
                 list.pop();
+                pressed &= !list.is_empty();
             }
             WENT.fetch_add(taken, Relaxed);
             if taken > 0 {
@@ -284,7 +316,7 @@ fn work() {
             }
         }
         let went = WENT.load(Relaxed);
-        if went > told.1 && told.0.elapsed() >= Duration::from_secs(30) {
+        if went > told.1 && (told.0.elapsed() >= Duration::from_secs(30) || (list.is_empty() && went - told.1 >= 256 * MIB)) {
             tracing::info!("system: memory went back ({why:?}, {} MiB were free): {} MiB of files, {} since the start", free / MIB, (went - told.1) / MIB, went / MIB);
             told = (Instant::now(), went);
         }
@@ -318,5 +350,14 @@ mod tests {
         let copy = bytes.clone();
         assert!(take(bytes.as_ptr() as usize, bytes.len()) >= bytes.len() as u64 / 2);
         assert_eq!(bytes, copy);
+    }
+
+    #[test]
+    fn wave_d3_trim_scans_low_driver_addresses_and_latches_pressed() {
+        assert_eq!(FROM, 1 << 16);
+        assert_eq!(PRESSED_QUIET, Duration::from_secs(2));
+        PRESSED.store(false, Relaxed);
+        pressed();
+        assert_eq!(PRESSED.swap(false, Relaxed), shortage_on());
     }
 }

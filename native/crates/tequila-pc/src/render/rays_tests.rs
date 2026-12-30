@@ -96,7 +96,6 @@ fn what_is_kept_beside_a_structure_follows_it() {
         refit_streak: 0,
         guarded_no_compact: false,
         build_gen: 0,
-        static_key: None,
     };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
@@ -169,6 +168,71 @@ fn what_is_kept_beside_a_structure_follows_it() {
         assert_eq!(place(x), live);
     }
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
+}
+
+#[test]
+fn wave_d3_cached_unpacked_ibs_reuse_cap_trim_and_static_compact_budget() {
+    assert_eq!(ib_cache_span_for(6144 << 20), 32 << 20);
+    assert_eq!(ib_cache_span_for(8192 << 20), 128 << 20);
+    let Some((gpu, r)) = rays() else { return };
+    if cache_ib_on() {
+        assert!(r.ib_cache_limit <= (128 << 20));
+        let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+        let key = (0x1000, 32, 64, false);
+        let list_a = super::super::listing::number();
+        let list_b = super::super::listing::number();
+        let list_c = super::super::listing::number();
+        let (va0, hit0) = r.cached_ib(a, 0, key, 256, false, list_a).unwrap();
+        assert!(!hit0);
+        assert_eq!(r.cached_ib(a, 0, key, 256, true, list_a), Some((va0, true)));
+        let (va_b, hit_b) = r.cached_ib(a, 0, key, 256, true, list_b).unwrap();
+        assert!(!hit_b && va_b != va0);
+        ran(list_b);
+        assert_eq!(r.cached_ib(a, 0, key, 256, true, list_c), Some((va_b, true)));
+        let key2 = (0x2000, 32, 64, true);
+        let (va2, hit2) = r.cached_ib(a, 0, key2, 256, true, list_c).unwrap();
+        assert!(!hit2 && va2 != va_b);
+        let is = Built {
+            flags: ALLOW_UPDATE | ALLOW_COMPACTION,
+            sum: 9,
+            small: false,
+            compact_floor: 0,
+            refit_streak: 0,
+            topology_hash: 0,
+            guarded_no_compact: false,
+            build_gen: 1,
+        };
+        r.built(a, is, 0, false);
+        r.set_update_scratch(a, 512);
+        r.made_small(a, b);
+        assert_eq!(r.update_scratch(b), 512);
+        ran(list_c);
+        let list_d = super::super::listing::number();
+        assert_eq!(r.cached_ib(b, 0, key2, 256, true, list_d), Some((va2, true)));
+        r.clear_cached_ibs(b);
+        let (_, hit_after_clear) = r.cached_ib(b, 0, key2, 256, true, list_d).unwrap();
+        assert!(!hit_after_clear);
+        assert!(r.given_back(a, "") && r.given_back(b, ""));
+        (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+        assert_eq!(r.ib_cache.bytes().0, 0);
+        let _ = r.trim_empties(std::time::Duration::ZERO);
+    }
+    // Budgeted static compact drain enforces count and byte caps without deadlocking on large items.
+    for i in 0..10u64 {
+        r.queue_static_compact(0x1000 + i * 256, 2 << 20, i + 1, i as u16);
+    }
+    (0..super::super::field::FRAMES).for_each(|_| r.frame());
+    assert!(r.has_ready_static_compacts());
+    let batch1 = r.take_ready_static_compacts_budgeted(8, 6 << 20);
+    assert_eq!(batch1.len(), 3, "6 MiB byte budget drains 3 x 2 MiB items");
+    assert!(r.has_ready_static_compacts());
+    let batch2 = r.take_ready_static_compacts_budgeted(4, 64 << 20);
+    assert_eq!(batch2.len(), 4, "count cap drains 4 items");
+    let batch3 = r.take_ready_static_compacts_budgeted(0, 0);
+    assert_eq!(batch3.len(), 3, "unbounded drains remaining 3 items");
+    assert!(!r.has_ready_static_compacts());
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
 #[test]

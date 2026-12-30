@@ -1813,6 +1813,9 @@ impl Views {
 
     /// Drops stale tracked descriptor records when an RT/DS texture retires cleanly.
     pub(crate) fn forget_texture_views(&self, id: u32) {
+        if !self.textures.alias().is_full() {
+            return;
+        }
         if let Ok(mut tracked) = self.ours_views.try_lock() {
             tracked.remove(&id);
         }
@@ -2275,14 +2278,15 @@ impl Views {
         if let Some(tex) = &tex
             && let Some((words, part)) = tex.view(words, unordered)
         {
-            if !unordered {
+            let alias_full = self.textures.alias().is_full();
+            if alias_full && !unordered {
                 tex.mark_srv_exposed();
             }
             if self.options.ring && Self::of_ring(slot) {
                 self.texture_of[slot as usize].store(tex.id, Relaxed);
             } else {
                 let turn = self.turn(slot, Some(Keep::Ours(tex.clone())));
-                if tex.flags & (super::textures::TARGET | super::textures::DEPTH) != 0 {
+                if alias_full && tex.flags & (super::textures::TARGET | super::textures::DEPTH) != 0 {
                     let mut tracked = self.ours_views.lock().unwrap_or_else(|e| e.into_inner());
                     let list = tracked.entry(tex.id).or_default();
                     if list.len() > 64 {

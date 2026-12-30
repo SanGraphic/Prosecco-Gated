@@ -53,10 +53,16 @@ pub(crate) fn stream_clamp_enabled() -> bool {
     *ENABLED.get_or_init(|| on("PROSECCO_STREAM_CLAMP"))
 }
 
-/// Independent kill-switch: `PROSECCO_STREAM_STARVE_PULSE=0` disables soft `place::STARVED = 1` eviction nudges.
+fn starve_pulse_from(clamp_enabled: bool, asked: Option<&str>) -> bool {
+    clamp_enabled && asked.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Opt-in switch: `PROSECCO_STREAM_STARVE_PULSE=1` enables soft `place::STARVED = 1` eviction nudges.
+/// Wave D2.9.4: OFF by default because live D2.9.3 telemetry (`694/694` ACKs) proved RAGE immediately re-streams
+/// evicted chunks while `used < place::BUDGET`, causing 2.7x list/decommit churn, 3x read waits, and +200 MiB `space` fragmentation.
 pub(crate) fn starve_pulse_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| stream_clamp_enabled() && on("PROSECCO_STREAM_STARVE_PULSE"))
+    *ENABLED.get_or_init(|| starve_pulse_from(stream_clamp_enabled(), std::env::var("PROSECCO_STREAM_STARVE_PULSE").ok().as_deref()))
 }
 
 /// What a card of `card` bytes begins with in the place of the engine's `own`, in a pool with `addresses` for so many bytes; nothing: with that.
@@ -559,6 +565,13 @@ mod tests {
 
     #[test]
     fn wave_d293_soft_starve_pulse_rate_limit_ack_and_floor() {
+        // Wave D2.9.4: opt-in only (default OFF even when stream_clamp is ON).
+        assert!(!starve_pulse_from(true, None));
+        assert!(!starve_pulse_from(true, Some("0")));
+        assert!(!starve_pulse_from(false, Some("1")));
+        assert!(starve_pulse_from(true, Some("1")));
+        assert!(starve_pulse_from(true, Some("true")));
+
         let phys = 5_920 << 20;
         let headroom = 5_408 << 20;
         let over_local = 5_600 << 20;

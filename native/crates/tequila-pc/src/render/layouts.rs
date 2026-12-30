@@ -1467,6 +1467,7 @@ impl Tracker {
         self.scratch_starts.extend_from_slice(&self.pending.before);
         self.scratch_starts.push(self.pending.batch);
         let compute = self.compute;
+        let alias_full = self.alias.as_ref().is_some_and(|a| a.is_full());
         for n in 0..self.scratch_starts.len() {
             let from = self.scratch_starts[n];
             let to_idx = self.scratch_starts.get(n + 1).copied().unwrap_or(changes.len());
@@ -1477,7 +1478,9 @@ impl Tracker {
             let mut need_alias_flush = false;
             for c in of {
                 let mut force_undefined = false;
-                if let Some(state) = self.states.get(&c.id) {
+                if (alias_full || c.alias_slot.is_some())
+                    && let Some(state) = self.states.get(&c.id)
+                {
                     let tex = &state.tex;
                     let is_rtds = tex.flags & (super::textures::TARGET | super::textures::DEPTH) != 0;
                     if is_rtds {
@@ -1515,7 +1518,8 @@ impl Tracker {
                                 force_undefined = true;
                             }
                         }
-                        if let Some(alias) = &self.alias
+                        if alias_full
+                            && let Some(alias) = &self.alias
                             && c.to != Layout::Home
                         {
                             alias.observe_access(

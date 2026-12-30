@@ -2992,7 +2992,9 @@ impl Recorder {
                 return Ok(());
             }
         } else {
-            r.textures.alias().advance_pass();
+            if r.textures.alias().is_full() {
+                r.textures.alias().advance_pass();
+            }
             self.targets_of = None;
             self.targets.room();
             self.bound.clear();

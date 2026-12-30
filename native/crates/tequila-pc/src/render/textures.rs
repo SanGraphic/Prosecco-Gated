@@ -2168,9 +2168,11 @@ impl Textures {
     }
 
     fn retire(&self, t: Arc<Tex>) {
-        self.alias.forget_texture(t.id);
-        if let Some(rebind) = self.rebind.get() {
-            rebind(t.id, 0);
+        if self.alias.is_full() {
+            self.alias.forget_texture(t.id);
+            if let Some(rebind) = self.rebind.get() {
+                rebind(t.id, 0);
+            }
         }
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
@@ -2486,14 +2488,16 @@ impl Textures {
                 drop(gone);
             }
         }
-        // Wave D2.9 (`P5`): 1) immediately promote any aliased texture that tripped the pre-clear safety net;
-        // 2) once 60 clean frames prove disjoint transient RT/DS lifetimes, atomically repack into Alias Heaps.
-        let fallbacks = self.alias.take_pending_fallbacks();
-        if !fallbacks.is_empty() {
-            self.promote_alias_fallbacks(&fallbacks);
-        }
-        if let Some((placements, slab_sizes)) = self.alias.end_frame(now) {
-            self.apply_alias_repack(&placements, &slab_sizes);
+        // Wave D2.9 (`P5B`, opt-in `LARP_PC_RTDS_ALIAS=full`): 1) immediately promote any aliased texture that tripped
+        // the safety net; 2) once 60 clean frames prove disjoint non-SRV transient RT/DS lifetimes, repack into Alias Heaps.
+        if self.alias.is_full() {
+            let fallbacks = self.alias.take_pending_fallbacks();
+            if !fallbacks.is_empty() {
+                self.promote_alias_fallbacks(&fallbacks);
+            }
+            if let Some((placements, slab_sizes)) = self.alias.end_frame(now) {
+                self.apply_alias_repack(&placements, &slab_sizes);
+            }
         }
         if cold_rtds_demote_on()
             && card::residency_priority_on()
@@ -3373,11 +3377,12 @@ mod tests {
     fn wave_d29_textures_rtds_pool_and_repack_parity() {
         let Some(gpu) = Gpu::get() else { return };
         let all = Textures::new(&gpu.device).expect("textures");
-        let rt_shape = words(3, 1024, 1024, 1, 1, 28, 1, TARGET);
+        // Wave D2.9.4: `< 1 MiB` RTs (256x256 RGBA8 = 256 KiB) pool in 8 MiB `RtdsPool` slabs; `>= 1 MiB` RTs stay standalone W8-demotable.
+        let rt_shape = words(3, 256, 256, 1, 1, 28, 1, TARGET);
         let t1 = all.of(0xD291, &rt_shape).expect("rt1");
         let t2 = all.of(0xD292, &rt_shape).expect("rt2");
         let alias_on = super::super::alias_heap::alias_mode() != AliasMode::Off;
-        assert_eq!(t1.is_rtds_placed(), alias_on, "1024x1024 RT placement must match LARP_PC_RTDS_ALIAS");
+        assert_eq!(t1.is_rtds_placed(), alias_on, "256x256 (<1 MiB) RT placement must match LARP_PC_RTDS_ALIAS");
         assert_eq!(t2.is_rtds_placed(), alias_on);
         assert!(!t1.needs_init(), "Phase 5A pooled RTs are guaranteed COMMON before first GPU access");
 
@@ -3423,9 +3428,9 @@ mod tests {
         all.touch(&t_4k);
         assert!(!t_4k.residency_low.load(Acquire));
 
-        // 2. Boot-created 1024x1024 RT (4 MiB <= RTDS_POOL_MAX_BYTES) packs into a 16 MiB RtdsSlab and supports
+        // 2. Boot-created 256x256 RT (256 KiB < 1 MiB) packs into an 8 MiB RtdsSlab and supports
         //    slab-level cold demotion + touch promotion!
-        let boot_rt_shape = words(3, 1024, 1024, 1, 1, 28, 1, TARGET);
+        let boot_rt_shape = words(3, 256, 256, 1, 1, 28, 1, TARGET);
         let t_boot = all.of(0xD292_0002, &boot_rt_shape).expect("boot rt");
         assert_eq!(t_boot.is_rtds_placed(), alias_on);
         if alias_on {
@@ -3441,11 +3446,14 @@ mod tests {
             assert_eq!(all.alias.demote_cold_slabs(all.current_frame() + 2100, COLD_RTDS_FRAMES), 0, "slab 2x repromote immunity must hold");
         }
 
-        // 3. Wave D2.9.3: ANY > 4 MiB RT (e.g. boot 1920x1080 RGBA8 = 8 MiB) bypasses RtdsPool -> standalone committed
-        //    so W8 individually cold-demotes cold boot/cutscene/photo/map targets without mixing them into warm slabs!
+        // 3. Wave D2.9.4: EVERY >= 1 MiB RT (512x512 = 1 MiB, 1024x1024 = 4 MiB, 1920x1080 = 8 MiB) bypasses RtdsPool
+        //    even at boot so W8 individually cold-demotes 100% of >= 1 MiB cold RTs (matching D2.8's 178-215 MiB cold)!
+        let boot_1m = words(3, 512, 512, 1, 1, 28, 1, TARGET);
+        let t_1m = all.of(0xD292_0005, &boot_1m).expect("boot 1m rt");
+        assert!(!t_1m.is_rtds_placed(), ">= 1 MiB RT must stay standalone committed for individual W8 demotion");
         let boot_8m = words(3, 1920, 1080, 1, 1, 28, 1, TARGET);
         let t_8m = all.of(0xD292_0004, &boot_8m).expect("boot 8m rt");
-        assert!(!t_8m.is_rtds_placed(), "> 4 MiB RT must stay standalone committed even at boot");
+        assert!(!t_8m.is_rtds_placed(), "8 MiB RT must stay standalone committed even at boot");
         assert!(!t_8m.is_srv_exposed());
         t_8m.mark_srv_exposed();
         assert!(t_8m.is_srv_exposed());
@@ -3456,9 +3464,10 @@ mod tests {
         let t_post = all.of(0xD292_0003, &post_boot_modal).expect("post-boot modal rt");
         assert!(!t_post.is_rtds_placed(), "post-boot >= 4 MiB modal RT must stay standalone committed");
 
-        drop((t_4k, t_boot, t_8m, t_post));
+        drop((t_4k, t_boot, t_1m, t_8m, t_post));
         all.let_go(0xD292_0001, 0);
         all.let_go(0xD292_0002, 0);
+        all.let_go(0xD292_0005, 0);
         all.let_go(0xD292_0004, 0);
         all.let_go(0xD292_0003, 0);
         for _ in 0..(FRAMES + 1) {

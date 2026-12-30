@@ -14,8 +14,9 @@
 //!
 //! Kill-switches (`LARP_PC_RTDS_ALIAS`):
 //! - `0` / `off` / `false` / `no`: disabled (100% committed RT/DS parity).
-//! - `pool_only` / `pool`: Phase 5A placed RT/DS pool only (zero physical offset overlap).
-//! - default (`1` / `on` / `full`): Phase 5A + Phase 5B pass-lifetime aliasing with live fallback.
+//! - default (`1` / `on` / `pool` / `pool_only` / `5a`): Phase 5A `< 1 MiB` placed RT/DS pool (`8 MiB` slabs,
+//!   zero physical offset overlap, zero Phase 5B recording hot-path locks, 100% of `>= 1 MiB` RTs individually W8-demotable).
+//! - `full` / `5b` / `alias`: opt-in Phase 5A + Phase 5B pass-lifetime aliasing with Gate-3 SRV guard & live fallback.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
@@ -31,13 +32,14 @@ use crate::d3d::err;
 
 /// Placement alignment for RT/DS textures on D3D12 (64 KiB).
 pub(crate) const ALIAS_ALIGN: u64 = 64 << 10;
-/// Size of each Phase 5A placed RT/DS slab (`16 MiB`, doubling cold-slab granularity & halving slack vs 32 MiB).
-pub(crate) const RTDS_SLAB_BYTES: u64 = 16 << 20;
+/// Size of each Phase 5A placed RT/DS slab (`8 MiB`, packing ~450 tiny `< 1 MiB` RTs into ~5–6 heaps with minimal slack).
+pub(crate) const RTDS_SLAB_BYTES: u64 = 8 << 20;
 /// Maximum size of a Phase 5B transient alias slab (`64 MiB`; actual heap created matches exact solved `peak_end`).
 pub(crate) const ALIAS_SLAB_BYTES: u64 = 64 << 20;
-/// Largest single RT/DS texture packed into a Phase 5A non-aliased slab (`4 MiB`; keeps ~400 small every-frame RTs
-/// tightly pooled while keeping all `> 4 MiB` boot/cutscene/photo/map targets individually W8-demotable).
-pub(crate) const RTDS_POOL_MAX_BYTES: u64 = 4 << 20;
+/// Largest single RT/DS texture packed into a Phase 5A non-aliased slab (strictly `< 1 MiB`, matching `W8`'s
+/// `COLD_RTDS_MIN_BYTES = 1 MiB` boundary so ~450 tiny RTs pack into ~5–6 `8 MiB` slabs while 100% of `>= 1 MiB`
+/// RT/DS targets remain individually W8-demotable, recovering D2.8's full 178–215 MiB cold RT/DS residency).
+pub(crate) const RTDS_POOL_MAX_BYTES: u64 = (1 << 20) - 1;
 /// Fullscreen high-res modal RT/DS dimensions (`>= 2560x1440`) excluded from `RtdsPool` so 4K Pause Map / Movie / UI
 /// targets stay individually W8-demotable (`0 MiB` local VRAM when closed).
 pub(crate) const RTDS_POOL_MAX_WIDTH: u64 = 2560;
@@ -58,10 +60,6 @@ pub(crate) const ALIAS_MAX_READ_BEFORE_INIT_STRIKES: u8 = 3;
 pub(crate) const ALIAS_MIN_FRAME: u64 = 600;
 /// Minimum frames between consecutive Phase 5B alias repacks (10 s at 30 FPS).
 pub(crate) const ALIAS_REPACK_COOLDOWN: u64 = 300;
-/// Idle frame threshold before a multi-frame modal RT (`>= 2560x1440`) qualifies for the cold modal alias slab.
-pub(crate) const MODAL_IDLE_FRAMES: u64 = 180;
-/// Minimum distinct frames a modal RT must have been rendered across before `is_modal` triggers (never alias 1-frame baked LUTs!).
-pub(crate) const MODAL_MIN_SEEN_FRAMES: u32 = 3;
 
 /// Active operating mode parsed once from `LARP_PC_RTDS_ALIAS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,8 +72,8 @@ pub(crate) enum AliasMode {
 pub(crate) fn alias_mode_from(value: Option<&str>) -> AliasMode {
     match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => AliasMode::Off,
-        Some("pool" | "pool_only" | "5a") => AliasMode::PoolOnly,
-        _ => AliasMode::Full,
+        Some("full" | "5b" | "alias") => AliasMode::Full,
+        _ => AliasMode::PoolOnly,
     }
 }
 
@@ -911,8 +909,6 @@ fn concrete_colour_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
 struct PassObservation {
     object: usize,
     bytes: u64,
-    width: u64,
-    height: u32,
     /// Observed pass span in the current frame (`u32::MAX` = not touched this frame).
     cur_first: u32,
     cur_last: u32,
@@ -934,12 +930,10 @@ struct PassObservation {
 }
 
 impl PassObservation {
-    fn new(object: usize, bytes: u64, width: u64, height: u32, frame: u64) -> Self {
+    fn new(object: usize, bytes: u64, frame: u64) -> Self {
         Self {
             object,
             bytes,
-            width,
-            height,
             cur_first: u32::MAX,
             cur_last: 0,
             cur_first_was_init: false,
@@ -1349,6 +1343,13 @@ impl AliasManager {
         self.mode
     }
 
+    /// True iff Phase 5B pass-lifetime aliasing is explicitly active (`LARP_PC_RTDS_ALIAS=full`).
+    /// Used by `recorder.rs`, `layouts.rs`, `views.rs`, and `textures.rs` to keep default `PoolOnly` at 0 ns hot-path cost.
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        self.mode == AliasMode::Full
+    }
+
     /// Advances the per-frame monotonic pass index (called when binding new render targets / render passes).
     #[inline]
     pub(crate) fn advance_pass(&self) -> u32 {
@@ -1427,8 +1428,8 @@ impl AliasManager {
         tex_id: u32,
         object: usize,
         bytes: u64,
-        width: u64,
-        height: u32,
+        _width: u64,
+        _height: u32,
         frame: u64,
         is_init_clear_or_discard: bool,
         is_aliased: bool,
@@ -1451,26 +1452,31 @@ impl AliasManager {
         let obs = st
             .observations
             .entry(tex_id)
-            .or_insert_with(|| PassObservation::new(object, bytes, width, height, frame));
+            .or_insert_with(|| PassObservation::new(object, bytes, frame));
         obs.object = object;
         obs.bytes = bytes;
         obs.last_frame_seen = frame;
         obs.aliased = is_aliased;
         obs.srv_exposed |= srv_exposed;
 
-        if is_aliased && obs.srv_exposed {
-            obs.ever_read_before_init = true;
+        if obs.srv_exposed {
+            if is_aliased {
+                obs.ever_read_before_init = true;
+                st.unalias_permanent.insert(object);
+                st.pending_fallback.push((object, tex_id));
+                self.has_pending_fallback.store(true, Release);
+                GLOBAL_STATS.fallback_promotions.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    tex_id,
+                    object = format_args!("{object:#x}"),
+                    pass,
+                    "alias_fallback: late SRV/Home-read exposure on aliased RT/DS — scheduling dedicated promotion"
+                );
+                return true;
+            }
+            // Permanently skip future lock work on SRV-exposed non-aliased RTs after recording telemetry once.
             st.unalias_permanent.insert(object);
-            st.pending_fallback.push((object, tex_id));
-            self.has_pending_fallback.store(true, Release);
-            GLOBAL_STATS.fallback_promotions.fetch_add(1, Relaxed);
-            tracing::warn!(
-                tex_id,
-                object = format_args!("{object:#x}"),
-                pass,
-                "alias_fallback: late SRV/Home-read exposure on aliased RT/DS — scheduling dedicated promotion"
-            );
-            return true;
+            return false;
         }
 
         if obs.cur_first == u32::MAX {
@@ -1835,12 +1841,14 @@ mod tests {
 
     #[test]
     fn alias_mode_env_parsing_covers_all_switches() {
-        assert_eq!(alias_mode_from(None), AliasMode::Full);
-        assert_eq!(alias_mode_from(Some("")), AliasMode::Full);
-        assert_eq!(alias_mode_from(Some("1")), AliasMode::Full);
-        assert_eq!(alias_mode_from(Some("full")), AliasMode::Full);
+        assert_eq!(alias_mode_from(None), AliasMode::PoolOnly);
+        assert_eq!(alias_mode_from(Some("")), AliasMode::PoolOnly);
+        assert_eq!(alias_mode_from(Some("1")), AliasMode::PoolOnly);
         assert_eq!(alias_mode_from(Some("pool_only")), AliasMode::PoolOnly);
         assert_eq!(alias_mode_from(Some("pool")), AliasMode::PoolOnly);
+        assert_eq!(alias_mode_from(Some("full")), AliasMode::Full);
+        assert_eq!(alias_mode_from(Some("5b")), AliasMode::Full);
+        assert_eq!(alias_mode_from(Some("alias")), AliasMode::Full);
         assert_eq!(alias_mode_from(Some("0")), AliasMode::Off);
         assert_eq!(alias_mode_from(Some("off")), AliasMode::Off);
         assert_eq!(alias_mode_from(Some("false")), AliasMode::Off);
@@ -1954,27 +1962,42 @@ mod tests {
         let device10: ID3D12Device10 = gpu.device.cast().expect("ID3D12Device10");
         let mgr = AliasManager::with_mode(device10.clone(), AliasMode::Full);
 
-        let desc = D3D12_RESOURCE_DESC1 {
+        let small_desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 1024,
-            Height: 1024,
+            Width: 256,
+            Height: 256,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            Format: DXGI_FORMAT(28), // R8G8B8A8_UNORM
+            Format: DXGI_FORMAT(28), // R8G8B8A8_UNORM (256 KiB < 1 MiB -> Phase 5A RtdsPool)
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Width: 1024,
+            Height: 1024,
+            ..small_desc
+        };
+        let small_info = unsafe { device10.GetResourceAllocationInfo2(0, 1, &small_desc, None) };
+        let small_aligned = align_up(small_info.SizeInBytes, small_info.Alignment);
         let info = unsafe { device10.GetResourceAllocationInfo2(0, 1, &desc, None) };
         let aligned = align_up(info.SizeInBytes, info.Alignment);
 
-        // 1. Phase 5A placed RT creation
+        // >= 1 MiB RTs MUST bypass Phase 5A RtdsPool so W8 individually cold-demotes them!
+        assert!(
+            mgr.create_pooled(&desc, info.SizeInBytes, info.Alignment, &[], 1)
+                .expect("create_pooled >=1MiB")
+                .is_none(),
+            ">= 1 MiB RT must bypass RtdsPool for individual W8 cold demotion"
+        );
+
+        // 1. Phase 5A placed RT creation (< 1 MiB packs into 8 MiB RtdsSlab)
         let (pooled_res, pooled_bytes, pooled_lease) = mgr
-            .create_pooled(&desc, info.SizeInBytes, info.Alignment, &[], 1)
+            .create_pooled(&small_desc, small_info.SizeInBytes, small_info.Alignment, &[], 1)
             .expect("create_pooled")
             .expect("pooled RT");
-        assert_eq!(pooled_bytes, aligned);
+        assert_eq!(pooled_bytes, small_aligned);
         assert!(!pooled_lease.is_aliased());
 
         // 2. Phase 5B overlapping aliased RT pair (A and B at identical offset 0 in 1 shared Alias Heap!)

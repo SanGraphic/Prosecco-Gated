@@ -38,6 +38,22 @@ pub use memory::stays;
 
 pub use reverb::set_echo;
 
+/// Preferred Windows audio playback endpoint index (`0` = system default, `1..=4` = 1-based device slot).
+static OUTPUT_DEVICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Records the player's preferred audio output device index (`0` = Windows default, `1..=4` = numbered endpoint).
+pub fn set_output_device(index: u32) {
+    let clamped = index.min(4);
+    let prev = OUTPUT_DEVICE.swap(clamped, std::sync::atomic::Ordering::Relaxed);
+    if prev != clamped {
+        tracing::info!(audio_output = clamped, "sound: preferred output endpoint updated (0=default)");
+    }
+}
+
+pub fn output_device() -> u32 {
+    OUTPUT_DEVICE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the savings of processor time in here and around the films (`system/skip.rs`) are on. `LARP_PC_AUDIO_OPT=0`: all as it was before them.
 pub fn optimized() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

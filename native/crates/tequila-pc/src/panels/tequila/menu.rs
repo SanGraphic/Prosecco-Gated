@@ -32,7 +32,7 @@ const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// The game gets no input until what closed the menu is let go, for this long at the most.
 const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
-pub(super) const COLUMNS: u16 = 76;
+pub(super) const COLUMNS: u16 = 96;
 /// Options shown at once; the list scrolls past them.
 pub(super) const VISIBLE: usize = 14;
 pub(super) const LABEL_AT: u16 = 2;
@@ -48,8 +48,18 @@ const UNTESTED_PAGE: usize = 3;
 pub(super) const CONTROLS_PAGE: usize = 4;
 /// What Tequila's other way to run the game does not have.
 const NATIVE_PAGE: usize = 5;
-pub(super) const PAGE_COUNT: usize = 6;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Atmosphere", "Untested", "Controls", "Native"];
+/// Wave D3.6: All decoded RAGE CSettings fields, memory, display, HUD, input & diagnostics controls.
+pub(super) const ADVANCED_PAGE: usize = 6;
+pub(super) const PAGE_COUNT: usize = 7;
+const PAGE_NAMES: [&str; PAGE_COUNT] = [
+    "Picture",
+    "HDR & FX",
+    "Atmosphere",
+    "Untested",
+    "Controls",
+    "Native",
+    "Advanced Options",
+];
 const AIR_ROWS: [&str; 2] = ["Ground mist", "Sun shafts"];
 
 type Pick = Option<usize>;
@@ -89,6 +99,9 @@ pub(super) struct Menu {
 /// Where Tequila has an option in its menu; new ones stand on the first page.
 fn page_of(def: &Setting) -> usize {
     use larp_game::settings::Page;
+    if larp_game::settings::is_advanced_option(def.key) {
+        return ADVANCED_PAGE;
+    }
     match def.key {
         "rr_preset"
         | "global_illumination_quality"
@@ -163,6 +176,19 @@ fn text(o: &Shown, pick: Pick) -> String {
         None if target == Target::FirstPersonFov => "Game default".into(),
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
+        Some(i) if o.def.key == "directional_shadow_quality" => match o.def.choices[i].text {
+            "low" => "low (1280)".into(),
+            "medium" => "medium (1536)".into(),
+            "high" => "high (2048)".into(),
+            "ultra" => "ultra (4096)".into(),
+            other => other.into(),
+        },
+        Some(i) if o.def.key == "lens_flares_screen_res_div_exponent" => match o.def.choices[i].text {
+            "0" => "0 (Full)".into(),
+            "1" => "1 (Half)".into(),
+            "2" => "2 (Quarter)".into(),
+            other => other.into(),
+        },
         Some(i) => o.def.choices[i].text.into(),
         None if o.usual.is_empty() => "title".into(),
         None if target.in_block() => format!("title ({})", o.usual),
@@ -633,9 +659,10 @@ impl Menu {
             PICTURE_PAGE => "Display, upscaling, RT, and world density.",
             HDR_FX_PAGE => "HDR, camera, screen effects, and overlay options.",
             UNTESTED_PAGE => "Read by the title; their effect on this host is not known.",
+            ADVANCED_PAGE => "Decoded RAGE engine fields, VRAM/stream, display, HUD, input & diagnostics.",
             _ => "Options only the native way to run the game has.",
         };
-        let subtitle = if vram_delta::enabled() && matches!(self.page, PICTURE_PAGE | UNTESTED_PAGE) {
+        let subtitle = if vram_delta::enabled() && matches!(self.page, PICTURE_PAGE | UNTESTED_PAGE | ADVANCED_PAGE) {
             match active_delta.filter(|&d| d != 0) {
                 Some(d) => format!("Est. VRAM: {est_mib} MB ({}) | {about}", vram_delta::format_delta(d)),
                 None => format!("Est. VRAM: {est_mib} MB | {about}"),
@@ -815,5 +842,22 @@ mod tests {
         }
         assert_eq!(delta_tone(-130), Tone::Now);
         assert_eq!(delta_tone(85), Tone::Rgb([255, 132, 102]));
+    }
+
+    #[test]
+    fn wave_d36_advanced_options_tab_routes_all_new_settings_and_fits_title_bar() {
+        assert_eq!(PAGE_COUNT, 7);
+        assert_eq!(PAGE_NAMES[ADVANCED_PAGE], "Advanced Options");
+        let bar = title_bar(ADVANCED_PAGE);
+        assert_eq!(bar.spans.len(), PAGE_COUNT + 1);
+        assert_eq!(bar.spans.last().unwrap().text, "[Advanced Options]");
+        for &key in larp_game::settings::ADVANCED_OPTIONS_KEYS {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} missing"));
+            assert_eq!(page_of(def), ADVANCED_PAGE, "{key} should route to Advanced Options");
+        }
+        // Friendly hint formatting on partial UX upgrades preserves underlying choice keys.
+        let dir_shadow = SETTINGS.iter().find(|s| s.key == "directional_shadow_quality").unwrap();
+        let shown = Shown { def: dir_shadow, usual: "medium".into(), pick: Some(2), running: Some(2), fixed: None };
+        assert_eq!(text(&shown, Some(2)), "high (2048)");
     }
 }

@@ -124,12 +124,28 @@ static LAST_USED: AtomicU64 = AtomicU64::new(0);
 static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 /// Cached proactive headroom target (bytes) computed from physical VRAM and DXGI budget.
 static LAST_HEADROOM: AtomicU64 = AtomicU64::new(0);
+/// Optional user VRAM budget cap in bytes (`0` = Auto). Controlled live from F10 Advanced Options (`vram_budget_cap`).
+static USER_VRAM_CAP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Sets an explicit live local VRAM ceiling in MiB (`None` or `Some(0)` restores Auto).
+pub(crate) fn set_vram_budget_cap_mb(mb: Option<u64>) {
+    let bytes = mb.filter(|&m| m >= 2048).map_or(0, |m| m << 20);
+    let prev = USER_VRAM_CAP_BYTES.swap(bytes, Relaxed);
+    if prev != bytes {
+        tracing::info!(cap_mib = bytes >> 20, "vram: live VRAM budget cap updated (0=auto)");
+    }
+}
+
+/// Active user-selected VRAM ceiling in bytes (`0` when Auto).
+pub(crate) fn user_vram_cap_bytes() -> u64 {
+    USER_VRAM_CAP_BYTES.load(Relaxed)
+}
 
 /// Until when it counts as short whatever Windows says, for memory was refused ([`again`]).
 static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub(crate) fn compute_headroom_target(dxgi_budget: u64, physical: u64) -> u64 {
-    if physical > 0 && physical < SMALL_VRAM_THRESHOLD {
+    let base = if physical > 0 && physical < SMALL_VRAM_THRESHOLD {
         let phys_cap = physical.saturating_sub(SAFETY_HEADROOM_BYTES);
         if dxgi_budget > 0 {
             phys_cap.min(dxgi_budget.saturating_add(DXGI_SLACK_CAP_BYTES))
@@ -138,6 +154,13 @@ pub(crate) fn compute_headroom_target(dxgi_budget: u64, physical: u64) -> u64 {
         }
     } else {
         dxgi_budget
+    };
+    let user_cap = USER_VRAM_CAP_BYTES.load(Relaxed);
+    if user_cap > 0 {
+        let user_target = user_cap.saturating_sub(SAFETY_HEADROOM_BYTES).max(2048 << 20);
+        if base > 0 { base.min(user_target) } else { user_target }
+    } else {
+        base
     }
 }
 

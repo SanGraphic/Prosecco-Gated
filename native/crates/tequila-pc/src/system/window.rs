@@ -5,12 +5,13 @@
 //! ends the game, Alt+Enter changes its way, keys and the mouse are the input side's, and the rest is Windows'.
 use std::ffi::c_void;
 use std::sync::atomic::Ordering::{Acquire, Release};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F10};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -87,6 +88,50 @@ pub(crate) fn covers(whole: bool) {
 const COVERS: u32 = WM_APP + 0x850;
 /// Another: its pictures have another size now.
 const FITS: u32 = WM_APP + 0x851;
+/// Another: move window to the selected monitor index (1..=4).
+const MOVE_MONITOR: u32 = WM_APP + 0x852;
+
+/// Preferred monitor index (0 = Auto/primary, 1..=4 = 1-based display index).
+static PREFERRED_MONITOR: AtomicU32 = AtomicU32::new(0);
+
+/// Selects the target display monitor (`0` = Auto/primary, `1..=4` = numbered monitor). Moves the live window immediately.
+pub(crate) fn set_monitor(index: u32) {
+    let clamped = index.min(4);
+    let prev = PREFERRED_MONITOR.swap(clamped, Release);
+    if prev != clamped {
+        tracing::info!(monitor = clamped, "window: target monitor updated (0=auto)");
+    }
+    if clamped > 0
+        && let Some(window) = ours()
+    {
+        // SAFETY: safe window message carrying no pointers.
+        unsafe { PostMessageA(window, MOVE_MONITOR, clamped as usize, 0) };
+    }
+}
+
+/// 3-way window mode from F10 Advanced Options (`0` = Borderless, `1` = Fullscreen, `2` = Windowed).
+pub(crate) fn set_window_mode_ex(mode: u32) {
+    covers(mode != 2);
+}
+
+fn monitor_rect_by_index(index_1based: u32) -> Option<(RECT, RECT)> {
+    if index_1based == 0 {
+        return None;
+    }
+    let mut rects: Vec<(RECT, RECT)> = Vec::new();
+    unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(data as *mut Vec<(RECT, RECT)>) };
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+            out.push((info.rcMonitor, info.rcWork));
+        }
+        1
+    }
+    // SAFETY: `rects` lives for the duration of `EnumDisplayMonitors`.
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), (&raw mut rects) as LPARAM) };
+    rects.get(index_1based.saturating_sub(1) as usize).copied()
+}
 
 /// Presses a key and lets it go, the way Windows tells the window of it. (For scenes.)
 pub(crate) fn press(vk: u8) {
@@ -347,6 +392,22 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     if message == FITS {
         if WHOLE.load(Acquire) && !is_small(window) {
             cover(window, SWP_NOACTIVATE);
+        }
+        return Some(0);
+    }
+    if message == MOVE_MONITOR {
+        if let Some((mon, work)) = monitor_rect_by_index(wparam as u32) {
+            if WHOLE.load(Acquire) {
+                move_to(window, &mon, SWP_FRAMECHANGED);
+                cover(window, SWP_NOACTIVATE);
+            } else {
+                let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: plain frame rect query.
+                unsafe { AdjustWindowRectEx(&mut frame, ORDINARY, 0, 0) };
+                let r = place(picture(), &work, size(&frame));
+                move_to(window, &r, SWP_FRAMECHANGED);
+            }
+            tracing::info!(monitor = wparam, left = mon.left, top = mon.top, "window: moved to selected monitor");
         }
         return Some(0);
     }

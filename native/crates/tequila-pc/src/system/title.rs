@@ -105,10 +105,23 @@ pub(super) extern "system" fn kind() -> u32 {
     if game().model.ends_with('S') { SMALL } else { LARGE }
 }
 
+/// Optional settings.ini override for game language (`None` = system default; `LARP_GAME_LANGUAGE` wins).
+static ASKED_LANGUAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_game_language(lang: Option<&str>) {
+    let parsed = lang.and_then(language_of);
+    *ASKED_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
+}
+
 /// The language the player's Windows speaks, by which the game picks its own; or the one asked for with `LARP_GAME_LANGUAGE` ("fr-FR").
 pub(super) extern "system" fn language(out: *mut u16, room: i32) -> i32 {
     static WISH: OnceLock<Option<String>> = OnceLock::new();
-    let wish = WISH.get_or_init(|| std::env::var("LARP_GAME_LANGUAGE").ok().and_then(|wish| language_of(&wish)));
+    let wish = WISH.get_or_init(|| {
+        std::env::var("LARP_GAME_LANGUAGE")
+            .ok()
+            .and_then(|wish| language_of(&wish))
+            .or_else(|| ASKED_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    });
     match wish {
         Some(wish) => put_wide(wish, out, room),
         // SAFETY: the engine's room for it.

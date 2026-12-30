@@ -130,6 +130,14 @@ static STARVE_WAITING_ACK: AtomicBool = AtomicBool::new(false);
 static STARVE_UNACKED_STREAK: AtomicU64 = AtomicU64::new(0);
 static STARVE_PULSES: AtomicU64 = AtomicU64::new(0);
 static STARVE_ACKS: AtomicU64 = AtomicU64::new(0);
+/// Optional user-selected stream pool budget in bytes from F10 Advanced Options (`0` = Auto; >= 2000 MiB floor).
+static USER_STREAM_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_stream_pool_budget_mb(mb: Option<u64>) {
+    // Enforce >= 2000 MiB safety floor invariant when explicitly configured.
+    let bytes = mb.filter(|&m| m >= 2000).map_or(0, |m| m << 20);
+    USER_STREAM_BUDGET_BYTES.store(bytes, Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct StarvePulseState {
@@ -292,7 +300,11 @@ pub(super) fn begins(own: u64, asked: Option<u64>, addresses: u64, card: u64) ->
     }
     // (NVIDIA's card under Wine counts its memory otherwise: as in Tequila it keeps the engine's size.)
     let wine = crate::panels::f1::base::rig::on_wine() && crate::render::is_nvidia();
-    let size = (on("LARP_STREAM_POOL_12G") && !wine).then(|| begins_with(asked, own, addresses, card, on("LARP_STREAM_POOL_16G_CAP"))).flatten().unwrap_or(own);
+    let effective_asked = asked.or_else(|| {
+        let u = USER_STREAM_BUDGET_BYTES.load(Relaxed);
+        (u > 0).then_some(u)
+    });
+    let size = (on("LARP_STREAM_POOL_12G") && !wine).then(|| begins_with(effective_asked, own, addresses, card, on("LARP_STREAM_POOL_16G_CAP"))).flatten().unwrap_or(own);
     BEGAN.store(size, Release);
     size
 }

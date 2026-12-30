@@ -64,6 +64,8 @@ pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
 pub use xbox_led::set_other_light;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
+pub use pads::set_backend as set_controller_backend;
+pub use mouselook::set_raw_mouse;
 
 /// The one build of the game that this is made for (BLAKE3).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";

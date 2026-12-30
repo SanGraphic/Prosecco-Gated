@@ -67,6 +67,27 @@ const NOTHING: u64 = 1 << 20;
 const NONE: u32 = u32::MAX;
 const PADDED_CONSTANTS: &str = "constants that are read past their end";
 const EXAMPLES: u64 = 6;
+/// Live toggle for verbose skipped-draw logging (`skipped_draw_logging` / `LARP_LOG_SKIPPED_DRAWS`).
+static SKIPPED_DRAW_LOG: AtomicBool = AtomicBool::new(false);
+static SKIPPED_DRAW_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_skipped_draw_logging(on: bool) {
+    let prev = SKIPPED_DRAW_LOG.swap(on, Release);
+    if prev != on {
+        tracing::info!(enabled = on, "recorder: skipped draw logging {}", if on { "enabled" } else { "disabled" });
+    }
+}
+
+#[inline]
+fn log_skipped_draw(reason: &str, total_left_out: u64) {
+    if SKIPPED_DRAW_LOG.load(Relaxed) {
+        let n = SKIPPED_DRAW_LOG_COUNT.fetch_add(1, Relaxed) + 1;
+        if n <= 64 || n.is_power_of_two() {
+            tracing::warn!(count = n, total_left_out, reason, "SKIPPED_DRAW: draw call omitted");
+        }
+    }
+}
+
 /// The engine's layout of what shaders write.
 const WRITTEN: u32 = 3;
 /// The pixel program of the distant windows' lights (`PS_DistantWindowEmissivesDeferred`), whose draws the card counts.
@@ -2249,13 +2270,15 @@ impl Recorder {
             let held = if self.opt2 { None } else { Some(self.list()) };
             let list = held.as_ref();
             let Some(made) = self.graphics_program(bits) else {
-                r.counts.left_out.fetch_add(1, Relaxed);
+                let left = r.counts.left_out.fetch_add(1, Relaxed) + 1;
+                log_skipped_draw("no pipeline", left);
                 self.write_down(Pipe::Graphics, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
             if let Err(why) = self.bind_targets(list) {
                 r.why(&why);
-                r.counts.left_out.fetch_add(1, Relaxed);
+                let left = r.counts.left_out.fetch_add(1, Relaxed) + 1;
+                log_skipped_draw(&format!("targets: {why}"), left);
                 self.write_down(Pipe::Graphics, "LEFT OUT (targets)", None, None, None);
                 return;
             }

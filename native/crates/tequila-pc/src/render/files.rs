@@ -113,10 +113,16 @@ fn mip0_shed_step(was_active: bool, local: super::card::LocalVram, mode: Mip0She
     if mode == Mip0ShedMode::Off || local.physical == 0 {
         return false;
     }
-    if mode == Mip0ShedMode::Auto && local.physical > MIP0_SHED_MAX_VRAM {
+    let user_cap = super::card::user_vram_cap_bytes();
+    let effective_phys = if user_cap > 0 { local.physical.min(user_cap) } else { local.physical };
+    if mode == Mip0ShedMode::Auto && user_cap == 0 && effective_phys > MIP0_SHED_MAX_VRAM {
         return false;
     }
-    let activate = MIP0_SHED_ACTIVATE_MAX.min(local.physical.saturating_sub(MIP0_SHED_HEADROOM_ACTIVATE));
+    let activate = if user_cap > 0 {
+        effective_phys.saturating_sub(MIP0_SHED_HEADROOM_ACTIVATE)
+    } else {
+        MIP0_SHED_ACTIVATE_MAX.min(effective_phys.saturating_sub(MIP0_SHED_HEADROOM_ACTIVATE))
+    };
     let release = activate.saturating_sub(MIP0_SHED_RELEASE_HYSTERESIS);
     if local.used >= activate {
         true

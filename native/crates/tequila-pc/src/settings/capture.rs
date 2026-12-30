@@ -9,7 +9,7 @@
 //! Kill-switch: `LARP_DUMP_RAGE_CVARS=0` (or `off`/`false`/`no`) disables all
 //! capture work completely.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
@@ -31,7 +31,71 @@ use windows_sys::Win32::System::Memory::{
 };
 
 const ENV_VAR: &str = "LARP_DUMP_RAGE_CVARS";
-const MAX_DIFF_EVENTS: u32 = 32;
+const MAX_DIFF_EVENTS: u32 = 64;
+
+/// Retail 1.0.2.1 PE section RVA boundaries (verified against Prosecco-Native-V7.exe).
+const TEXT_RVA_START: usize = 0x0000_1000;
+const TEXT_RVA_END: usize = 0x05F4_1000;
+const RDATA_RVA_START: usize = 0x05F4_1000;
+const RDATA_RVA_END: usize = 0x067E_2000;
+const DATA_RVA_START: usize = 0x067E_2000;
+const DATA_RVA_END: usize = 0x0ABC_F000;
+
+/// Exact `SettingsManager` listener linked-list offset reversed from `frame_settings_mgr_apply` (`0x1D70C40`)
+/// and `notify_listeners` (`0x5BF9DA0`): 24-byte nodes `{ ctx: +0x00, callback: +0x08, next: +0x10 }`.
+const LISTENER_LIST_OFFSET: usize = 0x2450;
+
+/// Direct subsystem applier RVAs invoked by `apply_system_settings (0x22434A0)` on retail 1.0.2.1.
+const APPLY_SYSTEM_CALLEES: &[usize] = &[
+    0x2243_4A0, 0x554D_7D0, 0x5EA7_450, 0x5A7C_3D0, 0x2478_130, 0x0D8C_3A0,
+    0x5A38_690, 0x5C92_E70, 0x58AA_CB0, 0x58DD_9D0, 0x5EB7_7A0, 0x2481_E80,
+    0x2241_FD0, 0x599C_810, 0x5EDE_BC0, 0x5A82_130, 0x21F9_650, 0x5ED7_BA0,
+    0x5ED7_BB0, 0x5EBB_980, 0x58CB_810, 0x5EB7_870, 0x5EB7_8D0, 0x5EBB_990,
+    0x5EEF_340, 0x58A5_900, 0x2607_A00, 0x5AD0_9F0, 0x5ED8_050, 0x3289_530,
+    0x59D8_FC0, 0x5EDE_B90,
+];
+
+/// Verified `.text` reader sites for key `CSettings` fields (`manager + 0x848 + field_off`) used to
+/// locate per-pass quality lookup tables (sun shadow res 1280/1536/2048/4096, GI resolution/update rate,
+/// cloud shadows, reflections, glitter/club lamps, glass blur, reflected textures, wake distance, denoiser, pop variety).
+const CSETTINGS_READER_SITES: &[(&str, usize)] = &[
+    ("dir_shadow_0x4a0", 0x0161_07F),
+    ("dir_shadow_0x4a0", 0x04AA_5A4),
+    ("dir_shadow_0x4a0", 0x0523_ADB),
+    ("dir_shadow_0x4a0", 0x0765_19C),
+    ("dir_shadow_0x4a0", 0x0E0C_FF3),
+    ("gi_0x4a8", 0x0155_B39),
+    ("gi_0x4a8", 0x04AA_5AB),
+    ("gi_0x4a8", 0x0523_AE4),
+    ("gi_0x4a8", 0x0C9F_562),
+    ("reflection_0x4c4", 0x04FB_0C8),
+    ("reflection_0x4c4", 0x08EF_3C6),
+    ("reflection_0x4c4", 0x0CF4_DC4),
+    ("reflection_0x4c4", 0x0F97_CDB),
+    ("reflection_0x4c4", 0x112B_4BD),
+    ("reflection_0x4c4", 0x1256_FDA),
+    ("reflection_0x4c4", 0x13E8_902),
+    ("volumetrics_0x4d8", 0x04AA_7CF),
+    ("volumetrics_0x4d8", 0x0610_AE0),
+    ("volumetrics_0x4d8", 0x06FB_E7D),
+    ("volumetrics_0x4d8", 0x07B8_B3D),
+    ("volumetrics_0x4d8", 0x08DC_CB9),
+    ("water_0x4dc", 0x00B2_4C7),
+    ("water_0x4dc", 0x04AA_611),
+    ("water_0x4dc", 0x04AA_F8A),
+    ("bvh_0x4fc", 0x003E_1B8),
+    ("bvh_0x4fc", 0x0492_087),
+    ("bvh_0x4fc", 0x068F_805),
+    ("bvh_0x4fc", 0x0CD2_D21),
+    ("ssro_0x5b8", 0x022D_17C),
+    ("ssro_0x5b8", 0x07B8_BA6),
+    ("ssro_0x5b8", 0x0F99_0CB),
+    ("ssro_0x5b8", 0x160B_266),
+    ("ped_pop_0x6d0", 0x0070_56E),
+    ("ped_pop_0x6d0", 0x0143_DA4),
+    ("ped_pop_0x6d0", 0x04FC_A5A),
+    ("ped_pop_0x6d0", 0x055B_05A),
+];
 
 /// One entry from `SETTINGS` captured alongside its live runtime state.
 #[derive(Clone, Debug)]
@@ -50,8 +114,44 @@ pub(super) struct CatalogRow {
 
 struct CaptureState {
     out_txt: PathBuf,
+    mirror_txt: Option<PathBuf>,
     first_before: [u8; BLOCK_SIZE],
     last_after: [u8; BLOCK_SIZE],
+    watched_globals: Vec<usize>,
+    last_globals: BTreeMap<usize, u32>,
+}
+
+/// Captured live `SettingsManager` listener node from `manager + 0x2450`.
+#[derive(Clone, Debug)]
+struct ListenerEntry {
+    index: usize,
+    ctx_addr: usize,
+    ctx_rva: Option<usize>,
+    ctx_vtable_rva: Option<usize>,
+    callback_rva: usize,
+    csettings_offsets: Vec<usize>,
+    data_globals: Vec<usize>,
+    rdata_tables: Vec<usize>,
+}
+
+/// Captured live subsystem applier or reader site analysis.
+#[derive(Clone, Debug)]
+struct CodeSiteEntry {
+    tag: String,
+    rva: usize,
+    csettings_offsets: Vec<usize>,
+    data_globals: Vec<usize>,
+    rdata_tables: Vec<usize>,
+}
+
+/// Live pre-`original()` snapshot passed into `finish_post_apply()`.
+pub(super) struct PreApplySnapshot {
+    listeners: Vec<ListenerEntry>,
+    appliers: Vec<CodeSiteEntry>,
+    readers: Vec<CodeSiteEntry>,
+    watched_globals: Vec<usize>,
+    pre_values: BTreeMap<usize, u32>,
+    rdata_tables: BTreeMap<usize, Vec<u32>>,
 }
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -257,6 +357,326 @@ fn safe_read_bytes(addr: usize, len: usize) -> Option<Vec<u8>> {
 struct ManagerSibling {
     offset_in_manager: usize,
     diffs_vs_current: Vec<(usize, u32, u32)>,
+}
+
+/// Safe single `u32` read via `VirtualQuery`.
+fn safe_read_u32(addr: usize) -> Option<u32> {
+    let b = safe_read_bytes(addr, 4)?;
+    Some(u32::from_le_bytes(b.try_into().ok()?))
+}
+
+/// Safe single `usize` read via `VirtualQuery`.
+fn safe_read_usize(addr: usize) -> Option<usize> {
+    let b = safe_read_bytes(addr, 8)?;
+    Some(u64::from_le_bytes(b.try_into().ok()?) as usize)
+}
+
+/// Rockstar RAGE `0x9E` XOR string decoder (`plain[i] = enc[i] ^ (((i + 1) * 0x9E) & 0xFF)`).
+pub(super) fn decode_0x9e(enc: &[u8]) -> String {
+    let mut out = Vec::with_capacity(enc.len().min(96));
+    for (i, &b) in enc.iter().take(96).enumerate() {
+        let key = ((i + 1).wrapping_mul(0x9E) & 0xFF) as u8;
+        let ch = b ^ key;
+        if ch == 0 {
+            break;
+        }
+        if (0x20..=0x7E).contains(&ch) {
+            out.push(ch);
+        } else {
+            return String::new();
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Scans x86-64 code bytes starting at `code_rva` for RIP-relative targets (`[rip + disp32]`)
+/// pointing into `.data`/`.bss` (`DATA_RVA_START..DATA_RVA_END`) or `.rdata` (`RDATA_RVA_START..RDATA_RVA_END`),
+/// plus immediate 32-bit offsets matching `CSettings` fields (`0x450..0x6F8` or `0x000..0x2A8`).
+fn scan_code_references(code: &[u8], code_rva: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut data_globals = BTreeSet::new();
+    let mut rdata_tables = BTreeSet::new();
+    let mut csettings_offs = BTreeSet::new();
+
+    if code.len() < 7 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    for i in 0..code.len() - 6 {
+        let b0 = code[i];
+        let b1 = code[i + 1];
+        let b2 = code[i + 2];
+        // Common 7-byte RIP-relative encodings: REX(40..4F) + op(8B/89/8D/8A/88/3B/39/0F/C7/80/83) + ModRM(mod=00, rm=101 -> (m & 0xC7) == 0x05)
+        let is_rex_rip = (b0 & 0xF0) == 0x40
+            && matches!(b1, 0x8B | 0x89 | 0x8D | 0x8A | 0x88 | 0x3B | 0x39 | 0x03 | 0x2B | 0x63)
+            && (b2 & 0xC7) == 0x05;
+        // SSE/AVX scalar float RIP-relative: F3/F2 0F 10/11 ModRM(rm=101) or C5 F8/FA/FB 10/11 ModRM(rm=101)
+        let is_fp_rip = (matches!(b0, 0xF2 | 0xF3) && b1 == 0x0F && matches!(b2, 0x10 | 0x11 | 0x2E | 0x2F | 0x58..=0x5F) && i + 7 < code.len() && (code[i + 3] & 0xC7) == 0x05)
+            || (b0 == 0xC5 && matches!(b2, 0x10 | 0x11 | 0x2E | 0x2F | 0x58..=0x5F) && i + 7 < code.len() && (code[i + 3] & 0xC7) == 0x05);
+        // Non-REX 6-byte RIP-relative: 8B/89/8A/88/3B/39 + ModRM(rm=101)
+        let is_plain_rip = !is_rex_rip
+            && matches!(b0, 0x8B | 0x89 | 0x8A | 0x88 | 0x3B | 0x39)
+            && (b1 & 0xC7) == 0x05
+            && (i == 0 || (code[i - 1] & 0xF0) != 0x40);
+
+        let target_rva = if is_rex_rip {
+            let disp = i32::from_le_bytes(code[i + 3..i + 7].try_into().unwrap()) as isize;
+            (code_rva + i + 7).checked_add_signed(disp)
+        } else if is_fp_rip {
+            let disp = i32::from_le_bytes(code[i + 4..i + 8].try_into().unwrap()) as isize;
+            (code_rva + i + 8).checked_add_signed(disp)
+        } else if is_plain_rip {
+            let disp = i32::from_le_bytes(code[i + 2..i + 6].try_into().unwrap()) as isize;
+            (code_rva + i + 6).checked_add_signed(disp)
+        } else {
+            None
+        };
+
+        if let Some(t) = target_rva {
+            if (DATA_RVA_START..DATA_RVA_END).contains(&t) {
+                data_globals.insert(t);
+            } else if (RDATA_RVA_START..RDATA_RVA_END).contains(&t) {
+                rdata_tables.insert(t);
+            }
+        }
+
+        // Detect `[reg + disp32]` referencing `CSettings` fields (`0x450..0x6F8`) or `manager + 0x848 + field` (`0xC98..0xF40`)
+        if matches!(b0, 0x8B | 0x89 | 0x8A | 0x88 | 0x80 | 0x83 | 0x3B | 0x39) && (0x80..=0xBF).contains(&b1) {
+            let disp = u32::from_le_bytes(code[i + 2..i + 6].try_into().unwrap()) as usize;
+            if (0x450..BLOCK_SIZE).contains(&disp) {
+                csettings_offs.insert(disp);
+            } else if (0x848 + 0x450..0x848 + BLOCK_SIZE).contains(&disp) {
+                csettings_offs.insert(disp - 0x848);
+            }
+        }
+    }
+    (
+        csettings_offs.into_iter().collect(),
+        data_globals.into_iter().collect(),
+        rdata_tables.into_iter().collect(),
+    )
+}
+
+/// Walks the live 24-byte `SettingsManager` listener linked list at `manager + 0x2450`
+/// (verified from `notify_listeners` @ `0x5BF9DA0`: `{ ctx: +0x00, fn: +0x08, next: +0x10 }`).
+fn walk_settings_listeners(manager: usize, base: usize) -> Vec<ListenerEntry> {
+    let mut out = Vec::new();
+    if manager < 0x10000 || base == 0 {
+        return out;
+    }
+    let Some(mut node) = safe_read_usize(manager + LISTENER_LIST_OFFSET) else {
+        return out;
+    };
+    let mut seen = BTreeSet::new();
+    let mut idx = 0usize;
+    while node >= 0x10000 && idx < 256 && seen.insert(node) {
+        let Some(bytes) = safe_read_bytes(node, 24) else { break };
+        let ctx_addr = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        let cb_addr = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let next = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+
+        let cb_rva = cb_addr.checked_sub(base).filter(|&r| (TEXT_RVA_START..TEXT_RVA_END).contains(&r));
+        if let Some(callback_rva) = cb_rva {
+            let ctx_rva = ctx_addr.checked_sub(base).filter(|&r| r < DATA_RVA_END);
+            let ctx_vtable_rva = if ctx_addr >= 0x10000 {
+                safe_read_usize(ctx_addr)
+                    .and_then(|vt| vt.checked_sub(base))
+                    .filter(|&r| (RDATA_RVA_START..DATA_RVA_END).contains(&r))
+            } else {
+                None
+            };
+            let (offs, dglob, rtabs) = safe_read_bytes(base + callback_rva, 0x380)
+                .map(|c| scan_code_references(&c, callback_rva))
+                .unwrap_or_default();
+            out.push(ListenerEntry {
+                index: idx,
+                ctx_addr,
+                ctx_rva,
+                ctx_vtable_rva,
+                callback_rva,
+                csettings_offsets: offs,
+                data_globals: dglob,
+                rdata_tables: rtabs,
+            });
+        }
+        node = next;
+        idx += 1;
+    }
+    out
+}
+
+/// Scans `apply_system_settings (0x22434A0)` callees and known `CSettings` reader sites for `.data`/`.bss`
+/// globals and `.rdata` lookup tables.
+fn scan_appliers_and_readers(base: usize) -> (Vec<CodeSiteEntry>, Vec<CodeSiteEntry>) {
+    if base == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut appliers = Vec::new();
+    for &rva in APPLY_SYSTEM_CALLEES {
+        if let Some(code) = safe_read_bytes(base + rva, 0x380) {
+            let (offs, dglob, rtabs) = scan_code_references(&code, rva);
+            if !dglob.is_empty() || !rtabs.is_empty() || !offs.is_empty() {
+                appliers.push(CodeSiteEntry {
+                    tag: format!("apply_sys_{rva:#x}"),
+                    rva,
+                    csettings_offsets: offs,
+                    data_globals: dglob,
+                    rdata_tables: rtabs,
+                });
+            }
+        }
+    }
+    let mut readers = Vec::new();
+    for &(tag, rva) in CSETTINGS_READER_SITES {
+        let start = rva.saturating_sub(0x40);
+        if let Some(code) = safe_read_bytes(base + start, 0x240) {
+            let (offs, dglob, rtabs) = scan_code_references(&code, start);
+            if !dglob.is_empty() || !rtabs.is_empty() {
+                readers.push(CodeSiteEntry {
+                    tag: tag.to_owned(),
+                    rva,
+                    csettings_offsets: offs,
+                    data_globals: dglob,
+                    rdata_tables: rtabs,
+                });
+            }
+        }
+    }
+    (appliers, readers)
+}
+
+/// Walks ALL live runtime sub-struct vtables inside `0x000..0x6F8` (`vt[1]` -> `LEA RAX, [RIP+disp32]`
+/// -> `parStructureStaticData`), decoding live `0x9E`-encoded names (including `.bss`-initialized sub-structs!).
+fn capture_live_parstructures(block: &[u8; BLOCK_SIZE], base: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if base == 0 {
+        return lines;
+    }
+    for off in (0..BLOCK_SIZE).step_by(8) {
+        let ptr = u64::from_le_bytes(block[off..off + 8].try_into().unwrap()) as usize;
+        let Some(vt_rva) = ptr.checked_sub(base).filter(|&r| (RDATA_RVA_START..DATA_RVA_END).contains(&r)) else {
+            continue;
+        };
+        let Some(get_struct_fn) = safe_read_usize(base + vt_rva + 8) else { continue };
+        let Some(fn_rva) = get_struct_fn.checked_sub(base).filter(|&r| (TEXT_RVA_START..TEXT_RVA_END).contains(&r)) else {
+            continue;
+        };
+        // Inspect first 24 bytes of `parser_GetStructure()` for `48 8D 05 <disp32>` (`LEA RAX, [RIP+disp32]`)
+        // or `48 8B 05 <disp32>` (`MOV RAX, [RIP+disp32]`).
+        let Some(fn_bytes) = safe_read_bytes(base + fn_rva, 24) else { continue };
+        let mut struct_ptr: Option<usize> = None;
+        for i in 0..fn_bytes.len().saturating_sub(7) {
+            if fn_bytes[i] == 0x48 && matches!(fn_bytes[i + 1], 0x8D | 0x8B) && fn_bytes[i + 2] == 0x05 {
+                let disp = i32::from_le_bytes(fn_bytes[i + 3..i + 7].try_into().unwrap()) as isize;
+                if let Some(target_rva) = (fn_rva + i + 7).checked_add_signed(disp) {
+                    struct_ptr = if fn_bytes[i + 1] == 0x8B {
+                        safe_read_usize(base + target_rva)
+                    } else {
+                        Some(base + target_rva)
+                    };
+                    break;
+                }
+            }
+        }
+        let Some(sp) = struct_ptr else { continue };
+        let Some(sdata) = safe_read_bytes(sp, 64) else { continue };
+        let name_ptr = u64::from_le_bytes(sdata[0..8].try_into().unwrap()) as usize;
+        let name = safe_read_bytes(name_ptr, 64).map(|b| decode_0x9e(&b)).unwrap_or_default();
+        let name_disp = if name.is_empty() { format!("@rva+{:#x}", sp.saturating_sub(base)) } else { name };
+        lines.push(format!(
+            "  substruct +0x{off:03x}: vt=+{vt_rva:#x} getStruct=+{fn_rva:#x} parStructure=+{:#x} name=\"{name_disp}\"",
+            sp.saturating_sub(base)
+        ));
+    }
+    lines
+}
+
+/// Captures pre-`original()` state of all live `SettingsManager` listeners, subsystem appliers,
+/// and their referenced `.data`/`.bss` globals before `original(manager, block, flag)` runs.
+pub(super) fn prepare_pre_apply(manager: usize, base: usize) -> PreApplySnapshot {
+    let first_time = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+    if !first_time {
+        // Lightweight live diff: re-read the already discovered global watchlist (~microseconds).
+        let watched = CAPTURED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.watched_globals.clone())
+            .unwrap_or_default();
+        let mut pre_values = BTreeMap::new();
+        if base != 0 {
+            for &rva in &watched {
+                if let Some(v) = safe_read_u32(base + rva) {
+                    pre_values.insert(rva, v);
+                }
+            }
+        }
+        return PreApplySnapshot {
+            listeners: Vec::new(),
+            appliers: Vec::new(),
+            readers: Vec::new(),
+            watched_globals: watched,
+            pre_values,
+            rdata_tables: BTreeMap::new(),
+        };
+    }
+
+    let listeners = walk_settings_listeners(manager, base);
+    let (appliers, readers) = scan_appliers_and_readers(base);
+    let mut gset = BTreeSet::new();
+    let mut rset = BTreeSet::new();
+    for l in &listeners {
+        gset.extend(&l.data_globals);
+        rset.extend(&l.rdata_tables);
+    }
+    for a in &appliers {
+        gset.extend(&a.data_globals);
+        rset.extend(&a.rdata_tables);
+    }
+    for r in &readers {
+        gset.extend(&r.data_globals);
+        rset.extend(&r.rdata_tables);
+    }
+    let watched_globals: Vec<usize> = gset.into_iter().take(1024).collect();
+    let mut pre_values = BTreeMap::new();
+    let mut rdata_tables = BTreeMap::new();
+    if base != 0 {
+        for &rva in &watched_globals {
+            if let Some(v) = safe_read_u32(base + rva) {
+                pre_values.insert(rva, v);
+            }
+        }
+        for rva in rset.into_iter().take(256) {
+            if let Some(bytes) = safe_read_bytes(base + rva, 32) {
+                let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                // Keep tables that look like resolution/quality/float tables (avoid all-zero noise).
+                if words.iter().any(|&w| w != 0) {
+                    rdata_tables.insert(rva, words);
+                }
+            }
+        }
+    }
+    PreApplySnapshot {
+        listeners,
+        appliers,
+        readers,
+        watched_globals,
+        pre_values,
+        rdata_tables,
+    }
+}
+
+/// Optional mirror log path beside the running executable (`<exe_dir>/logs/rage_cvar_capture.txt`)
+/// so the capture file is always easy to find alongside `launcher.log`.
+fn resolve_mirror_dir(primary_dir: &Path) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    // If exe lives in `<root>/native/`, prefer `<root>/logs/`, else `<exe_dir>/logs/`.
+    let root = if exe_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("native")) {
+        exe_dir.parent().unwrap_or(exe_dir)
+    } else {
+        exe_dir
+    };
+    let mirror = root.join("logs");
+    (mirror != primary_dir).then_some(mirror)
 }
 
 /// Scans `manager + 0x000..0x2400` safely for sibling `0x6F8`-byte settings blocks
@@ -502,6 +922,7 @@ fn format_when(w: When) -> &'static str {
 }
 
 /// Renders both the human-readable `.txt` report and structured `.json` payload.
+#[allow(clippy::too_many_arguments)]
 fn build_reports(
     before: &[u8; BLOCK_SIZE],
     after: &[u8; BLOCK_SIZE],
@@ -512,6 +933,13 @@ fn build_reports(
     par_lines: &[String],
     dxgi_lines: &[String],
     audio_lines: &[String],
+    listeners: &[ListenerEntry],
+    appliers: &[CodeSiteEntry],
+    readers: &[CodeSiteEntry],
+    live_par_lines: &[String],
+    pre_globals: &BTreeMap<usize, u32>,
+    post_globals: &BTreeMap<usize, u32>,
+    rdata_tables: &BTreeMap<usize, Vec<u32>>,
 ) -> (String, String, usize) {
     let map = known_offset_map();
     let cov = covered_bytes(&map);
@@ -596,8 +1024,8 @@ fn build_reports(
         let _ = writeln!(txt, "  (none detected in manager+0x000..0x2400)");
     } else {
         for sib in siblings {
-            let _ = writeln!(txt, "  Sibling at manager+{:#x}: {} dword diffs vs current:", sib.offset_in_manager, sib.diffs_vs_current.len());
-            for &(off, a, b) in sib.diffs_vs_current.iter().take(64) {
+            let _ = writeln!(txt, "  Sibling at manager+{:#x}: {} dword diffs vs current (UNTRUNCATED):", sib.offset_in_manager, sib.diffs_vs_current.len());
+            for &(off, a, b) in &sib.diffs_vs_current {
                 let who = map.get(&off).map_or("UNMAPPED", |v| v.0);
                 let _ = writeln!(
                     txt,
@@ -653,6 +1081,91 @@ fn build_reports(
     ] {
         let val = std::env::var(k).unwrap_or_else(|_| "(unset)".into());
         let _ = writeln!(txt, "  ENV {k:28} = {val}");
+    }
+
+    let _ = writeln!(txt, "\n=== 7. LIVE SETTINGS_MANAGER LISTENERS (manager+0x2450, count={}) ===", listeners.len());
+    for l in listeners {
+        let offs: Vec<String> = l.csettings_offsets.iter().map(|o| format!("{o:#x}")).collect();
+        let dglobs: Vec<String> = l.data_globals.iter().take(16).map(|g| format!("{g:#x}")).collect();
+        let _ = writeln!(
+            txt,
+            "  Listener[{:2}]: cb=+{:#09x} ctx={:#x} (rva={:?}, vt={:?}) csettings=[{}] globals=[{}]",
+            l.index,
+            l.callback_rva,
+            l.ctx_addr,
+            l.ctx_rva.map(|v| format!("+{v:#x}")),
+            l.ctx_vtable_rva.map(|v| format!("+{v:#x}")),
+            offs.join(","),
+            dglobs.join(",")
+        );
+    }
+
+    let _ = writeln!(txt, "\n=== 8. APPLY_SYSTEM_SETTINGS (0x22434A0) APPLIERS ({}) & CSETTINGS READER SITES ({}) ===", appliers.len(), readers.len());
+    for site in appliers.iter().chain(readers.iter()) {
+        let offs: Vec<String> = site.csettings_offsets.iter().map(|o| format!("{o:#x}")).collect();
+        let dglobs: Vec<String> = site.data_globals.iter().take(16).map(|g| format!("{g:#x}")).collect();
+        let rtabs: Vec<String> = site.rdata_tables.iter().take(8).map(|r| format!("{r:#x}")).collect();
+        let _ = writeln!(
+            txt,
+            "  {:20} rva=+{:#09x} csettings=[{}] globals=[{}] rdata=[{}]",
+            site.tag,
+            site.rva,
+            offs.join(","),
+            dglobs.join(","),
+            rtabs.join(",")
+        );
+    }
+
+    let mut changed_globals = Vec::new();
+    for (&rva, &post_v) in post_globals {
+        let pre_v = pre_globals.get(&rva).copied().unwrap_or(0);
+        if pre_v != post_v {
+            changed_globals.push((rva, pre_v, post_v));
+        }
+    }
+    let _ = writeln!(
+        txt,
+        "\n=== 9. GLOBALS MODIFIED BY BOOT apply() ({} changed of {} watched) — PRIME CNF SUB-PASS TARGETS ===",
+        changed_globals.len(),
+        post_globals.len()
+    );
+    for &(rva, pre_v, post_v) in &changed_globals {
+        let _ = writeln!(
+            txt,
+            "  global +{rva:#010x}: {pre_v:#010x} (u32={pre_v}, f32={:.4}) -> {post_v:#010x} (u32={post_v}, f32={:.4})",
+            f32::from_bits(pre_v),
+            f32::from_bits(post_v)
+        );
+    }
+    let _ = writeln!(txt, "\n=== 10. LIVE NON-ZERO WATCHED SUB-PASS GLOBALS (POST-BOOT) ===");
+    for (&rva, &val) in post_globals {
+        if val != 0 {
+            let f = f32::from_bits(val);
+            let f_str = if f.is_finite() && (f.abs() >= 1e-4 && f.abs() <= 1e6) { format!("{f:.4}") } else { "-".into() };
+            let _ = writeln!(txt, "  +{rva:#010x}: {val:#010x} (u32={val:10} i32={:11} f32={f_str:>10})", val as i32);
+        }
+    }
+
+    let _ = writeln!(txt, "\n=== 11. RDATA QUALITY / RESOLUTION LOOKUP TABLES ({}) ===", rdata_tables.len());
+    for (&rva, words) in rdata_tables {
+        let ints: Vec<String> = words.iter().map(|w| format!("{w}")).collect();
+        let floats: Vec<String> = words
+            .iter()
+            .map(|&w| {
+                let f = f32::from_bits(w);
+                if f.is_finite() && (f == 0.0 || (f.abs() >= 1e-4 && f.abs() <= 1e5)) {
+                    format!("{f:.3}")
+                } else {
+                    "-".into()
+                }
+            })
+            .collect();
+        let _ = writeln!(txt, "  rdata +{rva:#010x}: u32=[{}] | f32=[{}]", ints.join(", "), floats.join(", "));
+    }
+
+    let _ = writeln!(txt, "\n=== 12. LIVE RUNTIME parStructure SUB-STRUCTS (ALL 35 INCLUDING .bss) ===");
+    for l in live_par_lines {
+        let _ = writeln!(txt, "{l}");
     }
 
     // Compact valid JSON payload for automated Wave D3.6 codegen/verification
@@ -721,9 +1234,12 @@ fn diff_blocks(prev: &[u8; BLOCK_SIZE], next: &[u8; BLOCK_SIZE]) -> Vec<(usize, 
     diffs
 }
 
-/// Called from `settings/mod.rs::apply()` with stack copies of the `0x6F8` block
-/// BEFORE and AFTER `applying()`. Never blocks gameplay; writes on a background thread.
-pub(super) fn on_apply(
+/// Called from `settings/mod.rs::apply()` AFTER `original(manager, block, flag)` completes,
+/// paired with `prepare_pre_apply()` so both `0x6F8` diffs AND live `.data`/`.bss` sub-pass global
+/// mutations are captured with zero gameplay frame-time cost.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_post_apply(
+    pre: PreApplySnapshot,
     manager: usize,
     current_at: usize,
     flag: u32,
@@ -736,44 +1252,82 @@ pub(super) fn on_apply(
     if !enabled() {
         return;
     }
+    let mut post_globals = BTreeMap::new();
+    if base != 0 {
+        for &rva in &pre.watched_globals {
+            if let Some(v) = safe_read_u32(base + rva) {
+                post_globals.insert(rva, v);
+            }
+        }
+    }
+
     let seq = APPLY_SEQ.fetch_add(1, Relaxed) + 1;
     let mut guard = CAPTURED.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         let out_dir = resolve_output_dir(settings_path);
         let out_txt = out_dir.join("rage_cvar_capture.txt");
         let out_json = out_dir.join("rage_cvar_capture.json");
+        let mirror_dir = resolve_mirror_dir(&out_dir);
+        let mirror_txt = mirror_dir.as_ref().map(|d| d.join("rage_cvar_capture.txt"));
+        let mirror_json = mirror_dir.as_ref().map(|d| d.join("rage_cvar_capture.json"));
         *guard = Some(CaptureState {
             out_txt: out_txt.clone(),
+            mirror_txt: mirror_txt.clone(),
             first_before: *before,
             last_after: *after,
+            watched_globals: pre.watched_globals.clone(),
+            last_globals: post_globals.clone(),
         });
         drop(guard);
 
-        // Snapshot manager siblings & parMember memory synchronously (microseconds, safe while manager lives),
-        // then offload all formatting, DXGI/WinMM queries, and file writes to a 1-shot background thread.
         let siblings = scan_manager_siblings(manager, current_at, before);
         let dict = rage_hash_dictionary();
         let par_lines = capture_parmember_windows(base, &dict);
+        let live_par_lines = capture_live_parstructures(before, base);
         let before_copy = *before;
         let after_copy = *after;
         let sp = settings_path.to_path_buf();
         let _ = std::thread::Builder::new().name("rage-cvar-capture".into()).spawn(move || {
             let dxgi = capture_dxgi_inventory();
             let audio = capture_audio_inventory();
-            let (txt, json, unmapped_cnt) =
-                build_reports(&before_copy, &after_copy, flag, &sp, &catalog, &siblings, &par_lines, &dxgi, &audio);
+            let (txt, json, unmapped_cnt) = build_reports(
+                &before_copy,
+                &after_copy,
+                flag,
+                &sp,
+                &catalog,
+                &siblings,
+                &par_lines,
+                &dxgi,
+                &audio,
+                &pre.listeners,
+                &pre.appliers,
+                &pre.readers,
+                &live_par_lines,
+                &pre.pre_values,
+                &post_globals,
+                &pre.rdata_tables,
+            );
             let _ = std::fs::create_dir_all(out_txt.parent().unwrap_or_else(|| Path::new(".")));
-            match (std::fs::write(&out_txt, &txt), std::fs::write(&out_json, &json)) {
+            let res_primary = (std::fs::write(&out_txt, &txt), std::fs::write(&out_json, &json));
+            if let (Some(mt), Some(mj)) = (&mirror_txt, &mirror_json) {
+                let _ = std::fs::create_dir_all(mt.parent().unwrap_or_else(|| Path::new(".")));
+                let _ = std::fs::write(mt, &txt);
+                let _ = std::fs::write(mj, &json);
+            }
+            match res_primary {
                 (Ok(()), Ok(())) => tracing::info!(
-                    "RAGE_CVAR_CAPTURE wrote {} and {} (block={}B unmapped_nonzero={} siblings={} catalog={})",
+                    "RAGE_CVAR_CAPTURE_V2 wrote {} and {} (block={}B unmapped_nonzero={} siblings={} listeners={} watched_globals={} catalog={})",
                     out_txt.display(),
                     out_json.display(),
                     BLOCK_SIZE,
                     unmapped_cnt,
                     siblings.len(),
+                    pre.listeners.len(),
+                    post_globals.len(),
                     catalog.len()
                 ),
-                (a, b) => tracing::warn!("RAGE_CVAR_CAPTURE write failed: txt={a:?} json={b:?}"),
+                (a, b) => tracing::warn!("RAGE_CVAR_CAPTURE_V2 write failed: txt={a:?} json={b:?}"),
             }
         });
         return;
@@ -784,30 +1338,60 @@ pub(super) fn on_apply(
     }
     let st = guard.as_mut().unwrap();
     let diffs_last = diff_blocks(&st.last_after, after);
-    if diffs_last.is_empty() {
+    let mut global_diffs = Vec::new();
+    for (&rva, &post_v) in &post_globals {
+        let prev_v = st.last_globals.get(&rva).copied().unwrap_or(0);
+        if prev_v != post_v {
+            global_diffs.push((rva, prev_v, post_v));
+        }
+    }
+    if diffs_last.is_empty() && global_diffs.is_empty() {
         return;
     }
     let diffs_boot = diff_blocks(&st.first_before, after);
     st.last_after = *after;
+    st.last_globals = post_globals;
     let out_txt = st.out_txt.clone();
+    let mirror_txt = st.mirror_txt.clone();
     drop(guard);
 
     let map = known_offset_map();
-    let mut entry = format!("\n=== LIVE APPLY #{seq} DIFF (flag={flag:#x}, changed_vs_prev={}, changed_vs_boot={}) ===\n", diffs_last.len(), diffs_boot.len());
+    let mut entry = format!(
+        "\n=== LIVE APPLY #{seq} DIFF (flag={flag:#x}, block_diffs={}, boot_diffs={}, global_diffs={}) ===\n",
+        diffs_last.len(),
+        diffs_boot.len(),
+        global_diffs.len()
+    );
     let mut summary = Vec::new();
     for (off, a, b) in diffs_last {
         let who = map.get(&off).map_or("UNMAPPED", |v| v.0);
         let _ = writeln!(
             entry,
-            "  0x{off:03x} ({who:38}): {a:#010x} (f={:.3}) -> {b:#010x} (f={:.3})",
+            "  BLOCK  0x{off:03x} ({who:38}): {a:#010x} (f={:.3}) -> {b:#010x} (f={:.3})",
             f32::from_bits(a),
             f32::from_bits(b)
         );
         summary.push(format!("0x{off:03x}({who}):{a:#x}->{b:#x}"));
     }
-    tracing::info!("RAGE_CVAR_DIFF apply#{seq}: {}", summary.join(", "));
+    for (rva, a, b) in global_diffs {
+        let _ = writeln!(
+            entry,
+            "  GLOBAL +{rva:#010x}: {a:#010x} (u32={a}, f={:.4}) -> {b:#010x} (u32={b}, f={:.4})",
+            f32::from_bits(a),
+            f32::from_bits(b)
+        );
+        if summary.len() < 12 {
+            summary.push(format!("+{rva:#x}:{a:#x}->{b:#x}"));
+        }
+    }
+    tracing::info!("RAGE_CVAR_DIFF_V2 apply#{seq}: {}", summary.join(", "));
     let _ = std::thread::Builder::new().name("rage-cvar-diff".into()).spawn(move || {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&out_txt) {
+            let _ = f.write_all(entry.as_bytes());
+        }
+        if let Some(mt) = mirror_txt
+            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&mt)
+        {
             let _ = f.write_all(entry.as_bytes());
         }
     });
@@ -876,17 +1460,25 @@ mod tests {
     #[test]
     fn wave_d35_capture_decodes_known_and_unmapped_nonzero_0x6f8_fields() {
         let mut before = [0u8; BLOCK_SIZE];
-        // Known mapped fields: directional_shadow_quality (0x4a0) = 2, resolution (0x654/0x658) = 1920x1080
+        // Known mapped fields: directional_shadow_quality (0x4a0) = 2, resolution (0x654/0x658) = 1920x1080,
+        // and Wave D3.6 newly decoded scattering_volume_quality (0x598) = 1, water_reflection_quality (0x5fc) = 2.
         before[0x4a0..0x4a4].copy_from_slice(&2i32.to_le_bytes());
+        before[0x598..0x59c].copy_from_slice(&1i32.to_le_bytes());
+        before[0x5fc..0x600].copy_from_slice(&2i32.to_le_bytes());
         before[0x654..0x658].copy_from_slice(&1920u32.to_le_bytes());
         before[0x658..0x65c].copy_from_slice(&1080u32.to_le_bytes());
-        // Unmapped gap fields: 0x4a4 = 2 (GI res candidate), 0x598 = 1.5f, 0x5fc = 3
+        // Still-unmapped gap fields: 0x4a4 (fsrQuality), 0x510 (fsrSharpen), 0x64c (refreshRate.num)
         before[0x4a4..0x4a8].copy_from_slice(&2u32.to_le_bytes());
-        before[0x598..0x59c].copy_from_slice(&1.5f32.to_bits().to_le_bytes());
-        before[0x5fc..0x600].copy_from_slice(&3u32.to_le_bytes());
+        before[0x510..0x514].copy_from_slice(&0.2f32.to_bits().to_le_bytes());
+        before[0x64c..0x650].copy_from_slice(&60u32.to_le_bytes());
 
         let mut after = before;
         after[0x4a0..0x4a4].copy_from_slice(&1i32.to_le_bytes());
+
+        let mut pre_g = BTreeMap::new();
+        pre_g.insert(0x0700_1234, 1536u32);
+        let mut post_g = BTreeMap::new();
+        post_g.insert(0x0700_1234, 2048u32);
 
         let (txt, json, unmapped_cnt) = build_reports(
             &before,
@@ -898,18 +1490,52 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &pre_g,
+            &post_g,
+            &BTreeMap::new(),
         );
         assert_eq!(unmapped_cnt, 3);
         assert!(txt.contains("0x4a4: hex=0x00000002"));
-        assert!(txt.contains("0x598:"));
-        assert!(txt.contains("1.5000"));
-        assert!(txt.contains("0x5fc: hex=0x00000003"));
+        assert!(txt.contains("0x510:"));
+        assert!(txt.contains("0.2000"));
+        assert!(txt.contains("MAPPED(scattering_volume_quality, I32+4)"));
+        assert!(txt.contains("MAPPED(water_reflection_quality, I32+4)"));
         assert!(txt.contains("MAPPED(directional_shadow_quality, I32+4)"));
         assert!(txt.contains("AFTER=0x00000001"));
+        assert!(txt.contains("global +0x07001234: 0x00000600 (u32=1536"));
+        assert!(txt.contains("-> 0x00000800 (u32=2048"));
         assert!(json.contains("\"unmapped_nonzero_count\": 3"));
         assert!(json.contains("\"offset\": \"0x4a4\""));
 
         let diffs = diff_blocks(&before, &after);
         assert_eq!(diffs, vec![(0x4a0, 2, 1)]);
+    }
+
+    #[test]
+    fn wave_d36_capture_v2_decodes_0x9e_strings_and_rip_targets() {
+        let plain = b"bounced_light_detail\0";
+        let enc: Vec<u8> = plain
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| b ^ (((i + 1) * 0x9E) & 0xFF) as u8)
+            .collect();
+        assert_eq!(decode_0x9e(&enc), "bounced_light_detail");
+
+        // Synthetic code at 0x1000000:
+        //   48 8B 05 <disp>  -> reads .data global at 0x0700_0000 (disp = 0x0700_0000 - 0x0100_0007 = 0x05FF_FFF9)
+        //   8B 81 F0 0C 00 00 -> reads manager + 0x848 + 0x4A8 (GI = 0x4A8)
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0x8B, 0x05]);
+        code.extend_from_slice(&(0x05FF_FFF9i32).to_le_bytes());
+        code.extend_from_slice(&[0x8B, 0x81]);
+        code.extend_from_slice(&(0x0000_0CF0u32).to_le_bytes());
+        code.extend_from_slice(&[0x90; 8]);
+        let (offs, dglob, _rtabs) = scan_code_references(&code, 0x0100_0000);
+        assert!(offs.contains(&0x4A8), "expected GI offset 0x4A8 in {offs:?}");
+        assert!(dglob.contains(&0x0700_0000), "expected .data global 0x07000000 in {dglob:?}");
     }
 }

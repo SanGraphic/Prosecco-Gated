@@ -1192,7 +1192,13 @@ fn draw_glass_card(canvas: &mut Canvas, rect: Rect, radius: f32, theme: &GlassTh
 }
 
 fn tab_font(model: &MenuModel, scale: f32) -> f32 {
-    (if model.tabs.len() > 5 { 11.5 } else { 13.5 }) * scale
+    (if model.tabs.len() > 6 {
+        10.5
+    } else if model.tabs.len() > 5 {
+        11.5
+    } else {
+        13.5
+    }) * scale
 }
 
 fn paint_settings_card(

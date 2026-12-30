@@ -104,6 +104,65 @@ pub fn toggle() {
     }
 }
 
+/// Explicitly sets the F9 performance overlay mode (`Off`, `Simple`, or `Full`).
+pub fn set_size(size: Size) {
+    toggles();
+    let mut held = sampler::lock();
+    let cur = TOGGLES.load(Ordering::Acquire);
+    if Size::of(cur) == size {
+        return;
+    }
+    let next = match size {
+        Size::Off => 0,
+        Size::Simple => 1,
+        Size::Full => 2,
+    };
+    TOGGLES.store(next, Ordering::Release);
+    match size {
+        Size::Off => {
+            *held = None;
+            sampler::clear();
+            super::tequila_perf::clear_backdrop_cache();
+            LATEST_RATE.store(0, Ordering::Relaxed);
+            super::hide_corner();
+        }
+        Size::Simple | Size::Full => {
+            if let Some(s) = held.as_mut() {
+                s.switch_session(next);
+            }
+        }
+    }
+}
+
+pub const HUD_SEC_GRAPH: u32 = 1 << 0;
+pub const HUD_SEC_CPU: u32 = 1 << 1;
+pub const HUD_SEC_VRAM: u32 = 1 << 2;
+pub const HUD_SEC_STORAGE: u32 = 1 << 3;
+pub const HUD_SEC_PIPELINES: u32 = 1 << 4;
+pub const HUD_SEC_ALL: u32 = HUD_SEC_GRAPH | HUD_SEC_CPU | HUD_SEC_VRAM | HUD_SEC_STORAGE | HUD_SEC_PIPELINES;
+
+/// Bitmask of enabled F9 HUD sections (all enabled by default).
+static HUD_SECTIONS: AtomicU32 = AtomicU32::new(HUD_SEC_ALL);
+
+/// Toggles an individual F9 HUD section live and invalidates the backdrop cache so layout updates immediately.
+pub fn set_section(bit: u32, on: bool) {
+    let prev = if on {
+        HUD_SECTIONS.fetch_or(bit, Ordering::AcqRel)
+    } else {
+        HUD_SECTIONS.fetch_and(!bit, Ordering::AcqRel)
+    };
+    let next = if on { prev | bit } else { prev & !bit };
+    if prev != next {
+        super::tequila_perf::clear_backdrop_cache();
+    }
+}
+
+/// Whether the given `HUD_SEC_*` section bit is currently enabled.
+#[inline]
+pub fn section_enabled(bit: u32) -> bool {
+    (HUD_SECTIONS.load(Ordering::Relaxed) & bit) != 0
+}
+
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);

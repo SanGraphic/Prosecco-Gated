@@ -166,6 +166,62 @@ pub enum Ours {
     HdrBrightness,
     /// The most nits the title makes a picture for, whatever the screen says (0: what that says).
     HdrPeak,
+    /// Console baseline profile preference (`0` Series S, `1` Series X, `2` PS5 Pro).
+    ConsolePreset,
+    /// Persisted output resolution selector in F10 Advanced Options (fallback when `LARP_RESOLUTION` is unset).
+    OutputResolution,
+    /// 3-way window presentation selector (`0` Borderless, `1` Fullscreen, `2` Windowed).
+    WindowModeEx,
+    /// Simple V-Sync On/Off toggle mapped to `sync_interval`.
+    Vsync,
+    /// Dynamic/static sampler anisotropic filtering level (`0`, `2`, `4`, `8`, `16`).
+    AnisoSamples,
+    /// Anisotropic filtering sampler scope (`0` smart, `1` repeating, `2` all, `3` off).
+    AnisoScope,
+    /// High-resolution / raw RT shadow pass mode (`0` off, `1` sun, `2` both).
+    RawShadows,
+    /// Live local VRAM headroom cap in MiB (`0` Auto, else `5120..=16384`).
+    VramBudgetCap,
+    /// RAGE stream pool target override in MiB (`0` Auto, else `2048..=8192`, >= 2000 MB floor).
+    StreamPoolBudget,
+    /// CPU core & thread placement policy (`0` auto, `1` split, `2` fast, `3` primary, `4` free).
+    CpuPlacement,
+    /// Retain compiled DX12 pipeline states in RAM (`0` auto, `1` on, `2` off).
+    KeepPipelinesInRam,
+    /// Asynchronous / non-skip pipeline compilation mode (`0` off/skip-on-miss, `1` on/wait).
+    AsyncPipelineCompile,
+    /// Swapchain frame generation proxy mode (`0` auto, `1` on, `2` off).
+    FgProxy,
+    /// In-game language / locale override (`0` auto/system, `1..=12` locale codes).
+    GameLanguage,
+    /// Live logging of draws skipped due to missing pipelines (`0` off, `1` on).
+    SkippedDrawLogging,
+    /// Crash stack dump & diagnostics capture on fatal exception (`0` off, `1` on).
+    CrashDumpCapture,
+    /// Next-start shader cache maintenance action (`0` keep, `1` clear, `2` rebuild).
+    ShaderCacheAction,
+    /// Settings profile action (`0` keep, `1` 6GB Series S 1:1, `2` reset defaults).
+    ImportProfile,
+    /// Target monitor index (`0` auto, `1..=4` display number).
+    MonitorOutput,
+    /// F9 HUD overlay display mode (`0` off, `1` simple, `2` full).
+    HudOverlay,
+    /// F9 HUD live section: frame-time graph (`0` off, `1` on).
+    HudFrameGraph,
+    /// F9 HUD live section: CPU/GPU/RAM utilization bars (`0` off, `1` on).
+    HudCpuBars,
+    /// F9 HUD live section: VRAM pool breakdown (`0` off, `1` on).
+    HudVramPools,
+    /// F9 HUD live section: loading/storage/bottleneck alerts (`0` off, `1` on).
+    HudStorageStats,
+    /// F9 HUD live section: runtime pipeline counters (`0` off, `1` on).
+    HudPipelineStats,
+    /// Windows audio output endpoint index (`0` default, `1..=4`).
+    AudioOutput,
+    /// Gamepad backend preference (`0` auto, `1` xinput, `2` dualsense-hid, `3` sdl).
+    ControllerBackend,
+    /// 1:1 raw WM_INPUT mouse aiming (`0` off, `1` on).
+    RawMouseInput,
 }
 
 impl Target {
@@ -268,14 +324,49 @@ impl Ours {
         match self {
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
-            Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
+            Ours::RecordSide
+            | Ours::KeepAwake
+            | Ours::PauseBars
+            | Ours::CutsceneBars
+            | Ours::AsyncPipelineCompile
+            | Ours::CrashDumpCapture
+            | Ours::HudFrameGraph
+            | Ours::HudCpuBars
+            | Ours::HudVramPools
+            | Ours::HudStorageStats
+            | Ours::HudPipelineStats
+            | Ours::RawMouseInput => "on",
             Ours::AspectRatio => "16:9",
-            Ours::PreloadWorkers => "auto",
+            Ours::PreloadWorkers
+            | Ours::VramBudgetCap
+            | Ours::StreamPoolBudget
+            | Ours::CpuPlacement
+            | Ours::KeepPipelinesInRam
+            | Ours::FgProxy
+            | Ours::GameLanguage
+            | Ours::MonitorOutput
+            | Ours::ControllerBackend => "auto",
             Ours::HdrBrightness => "1.00x",
             Ours::HdrPeak => "Display",
             Ours::ScreenshotFolder => "tequila",
             Ours::SpeakerVolume => "100%",
-            Ours::Pace | Ours::PauseIdle | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
+            Ours::ConsolePreset => "series-s",
+            Ours::OutputResolution => "1920x1080",
+            Ours::WindowModeEx => "borderless",
+            Ours::AnisoSamples => "16x",
+            Ours::AnisoScope => "smart",
+            Ours::AudioOutput => "default",
+            Ours::ShaderCacheAction | Ours::ImportProfile => "keep",
+            Ours::Pace
+            | Ours::PauseIdle
+            | Ours::SkipIntro
+            | Ours::SkipStart
+            | Ours::Supersampling
+            | Ours::Stretch
+            | Ours::Vsync
+            | Ours::RawShadows
+            | Ours::SkippedDrawLogging
+            | Ours::HudOverlay => "off",
         }
     }
 }
@@ -671,6 +762,73 @@ pub const PICTURE_RAGE_PASS_KEYS: &[&str] = &[
 /// Whether `key` is a genuine RAGE pass/quality field surfaced for granular control.
 pub fn is_rage_pass_cvar(key: &str) -> bool {
     PICTURE_RAGE_PASS_KEYS.contains(&key)
+}
+
+/// Wave D3.6: Keys routed to the dedicated F10 `"Advanced Options"` tab (all newly decoded
+/// RAGE `0x6F8` `CSettings` fields + engine/memory/display/HUD/input/diagnostics controls).
+pub const ADVANCED_OPTIONS_KEYS: &[&str] = &[
+    // Decoded RAGE CSettings graphics & sub-pass fields
+    "ambient_lighting_quality",
+    "hair_quality",
+    "particle_lighting_quality",
+    "scattering_volume_quality",
+    "volumetrics_raymarch_quality",
+    "terrain_quality",
+    "terrain_shadow_quality",
+    "water_reflection_quality",
+    "water_refraction_quality",
+    "sharpen_enabled",
+    "rage_anisotropic_filtering",
+    "hdr_filmic_mode",
+    "pop_ped_density_tier",
+    "pop_vehicle_density_tier",
+    "physics_quality",
+    "ai_behavior_quality",
+    "ai_components_quality",
+    "ai_motion_quality",
+    "ai_timeslicing_quality",
+    "audio_voice_budget",
+    "audio_ambisonic_budget",
+    "audio_env_groups",
+    "audio_env_metrics",
+    "audio_low_freq_update",
+    // Display / Preset / Texture / Shadows (Bucket A & UX)
+    "console_preset",
+    "output_resolution",
+    "window_mode_ex",
+    "monitor_output",
+    "vsync",
+    "anisotropic_filtering",
+    "anisotropic_scope",
+    "high_res_shadows",
+    // Memory / CPU / Pipeline / FG (Bucket A)
+    "vram_budget_cap",
+    "stream_pool_budget",
+    "cpu_thread_placement",
+    "keep_pipelines_in_memory",
+    "async_pipeline_compile",
+    "fg_proxy",
+    // F9 HUD Overlay Controls (Bucket C)
+    "hud_overlay",
+    "hud_frame_graph",
+    "hud_cpu_bars",
+    "hud_vram_pools",
+    "hud_storage_stats",
+    "hud_pipeline_stats",
+    // System / Input / Audio / Diagnostics (Bucket A & C)
+    "game_language",
+    "audio_output_device",
+    "controller_backend",
+    "raw_mouse_input",
+    "skipped_draw_logging",
+    "crash_dump_capture",
+    "shader_cache_action",
+    "settings_profile_action",
+];
+
+/// Whether `key` belongs on the F10 `"Advanced Options"` tab.
+pub fn is_advanced_option(key: &str) -> bool {
+    ADVANCED_OPTIONS_KEYS.contains(&key)
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
@@ -1792,6 +1950,541 @@ pub const SETTINGS: &[Setting] = &[
         When::Start("shaders are compiled before the title starts"),
         Some("LARP_PRELOAD_JOBS"),
     ),
+    // ---- Wave D3.6: Advanced Options — Newly Decoded RAGE 0x6F8 CSettings Fields ----
+    Setting {
+        key: "ambient_lighting_quality",
+        page: Page::Picture,
+        label: "Ambient lighting",
+        about: "Secondary ambient occlusion and skylight fill shading quality (rage__fwGraphicsSettings+0x494).",
+        target: Target::Field { at: 0x494, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Reset,
+        env: Some("LARP_AMBIENT_LIGHTING"),
+    },
+    Setting {
+        key: "hair_quality",
+        page: Page::Picture,
+        label: "Hair quality",
+        about: "Character hair strand density and shading fidelity (rage__fwGraphicsSettings+0x4B0).",
+        target: Target::Field { at: 0x4B0, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Start("hair strand buffers are sized when the renderer starts"),
+        env: Some("LARP_HAIR_QUALITY"),
+    },
+    Setting {
+        key: "particle_lighting_quality",
+        page: Page::Picture,
+        label: "Particle lighting",
+        about: "Light scattering and illumination on smoke, spray, and sparks (fwAdvancedGraphics+0x578).",
+        target: Target::Field { at: 0x578, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Reset,
+        env: Some("LARP_PARTICLE_LIGHTING"),
+    },
+    Setting {
+        key: "scattering_volume_quality",
+        page: Page::Picture,
+        label: "Volumetric fog scattering",
+        about: "Volumetric fog scattering and atmospheric light shaft quality (fwAdvancedGraphics+0x598).",
+        target: Target::Field { at: 0x598, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Reset,
+        env: Some("LARP_SCATTERING_VOLUME"),
+    },
+    Setting {
+        key: "volumetrics_raymarch_quality",
+        page: Page::Picture,
+        label: "Volumetric fog froxels",
+        about: "Froxel raymarch quality tier for volumetric fog and haze (fwAdvancedGraphics+0x5E4).",
+        target: Target::Field { at: 0x5E4, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Reset,
+        env: Some("LARP_VOLUMETRICS_RAYMARCH"),
+    },
+    Setting {
+        key: "terrain_quality",
+        page: Page::Picture,
+        label: "Terrain texture quality",
+        about: "Ground material layering, blending detail, and terrain surface resolution (fwAdvancedGraphics+0x5BC).",
+        target: Target::Field { at: 0x5BC, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Reset,
+        env: Some("LARP_TERRAIN_QUALITY"),
+    },
+    Setting {
+        key: "terrain_shadow_quality",
+        page: Page::Picture,
+        label: "Terrain shadow quality",
+        about: "Self-shadowing precision across ground and terrain geometry (fwAdvancedGraphics+0x5C0).",
+        target: Target::Field { at: 0x5C0, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Reset,
+        env: Some("LARP_TERRAIN_SHADOW_QUALITY"),
+    },
+    Setting {
+        key: "water_reflection_quality",
+        page: Page::Picture,
+        label: "Water reflection quality",
+        about: "Reflection pass quality tier across ocean, canals, and pools (fwAdvancedGraphics+0x5FC).",
+        target: Target::Field { at: 0x5FC, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Reset,
+        env: Some("LARP_WATER_REFLECTION_QUALITY"),
+    },
+    Setting {
+        key: "water_refraction_quality",
+        page: Page::Picture,
+        label: "Water refraction quality",
+        about: "Underwater refraction and optical distortion quality (fwAdvancedGraphics+0x600).",
+        target: Target::Field { at: 0x600, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Reset,
+        env: Some("LARP_WATER_REFRACTION_QUALITY"),
+    },
+    Setting {
+        key: "sharpen_enabled",
+        page: Page::Picture,
+        label: "Engine sharpen pass",
+        about: "Enables RAGE's native post-process sharpening toggle (fwAdvancedGraphics+0x5B0).",
+        target: Target::Field { at: 0x5B0, kind: Kind::Bool },
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_SHARPEN_ENABLED"),
+    },
+    Setting {
+        key: "rage_anisotropic_filtering",
+        page: Page::Picture,
+        label: "Engine anisotropic field",
+        about: "Native RAGE anisotropicFiltering field in fwGraphicsSettings (+0x498).",
+        target: Target::Field { at: 0x498, kind: Kind::U32 },
+        choices: &[c("off", 0.0), c("2x", 2.0), c("4x", 4.0), c("8x", 8.0), c("16x", 16.0)],
+        when: When::Reset,
+        env: Some("LARP_RAGE_ANISO"),
+    },
+    Setting {
+        key: "hdr_filmic_mode",
+        page: Page::Picture,
+        label: "HDR filmic tone mode",
+        about: "Enables RAGE's filmic HDR tone-mapping mode (fwGraphicsSettings+0x48C).",
+        target: Target::Field { at: 0x48C, kind: Kind::Bool },
+        choices: SWITCH,
+        when: When::Reset,
+        env: Some("LARP_HDR_FILMIC_MODE"),
+    },
+    Setting {
+        key: "pop_ped_density_tier",
+        page: Page::Picture,
+        label: "Population ped tier",
+        about: "Native RAGE pedestrian crowd density tier in fwPopulationSettings (+0x6D0).",
+        target: Target::Field { at: 0x6D0, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Now,
+        env: Some("LARP_POP_PED_TIER"),
+    },
+    Setting {
+        key: "pop_vehicle_density_tier",
+        page: Page::Picture,
+        label: "Population traffic tier",
+        about: "Native RAGE vehicle traffic density tier in fwPopulationSettings (+0x6D4).",
+        target: Target::Field { at: 0x6D4, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Now,
+        env: Some("LARP_POP_VEHICLE_TIER"),
+    },
+    Setting {
+        key: "physics_quality",
+        page: Page::Picture,
+        label: "Physics simulation quality",
+        about: "Native RAGE physics solver quality tier in fwPhysicsSettings (+0x6E8).",
+        target: Target::Field { at: 0x6E8, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Start("physics solver buffers are allocated at start"),
+        env: Some("LARP_PHYSICS_QUALITY"),
+    },
+    Setting {
+        key: "ai_behavior_quality",
+        page: Page::Picture,
+        label: "AI behavior quality",
+        about: "NPC AI behavior simulation complexity tier (fwAiSettings+0x688).",
+        target: Target::Field { at: 0x688, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Now,
+        env: Some("LARP_AI_BEHAVIOR"),
+    },
+    Setting {
+        key: "ai_components_quality",
+        page: Page::Picture,
+        label: "AI components quality",
+        about: "NPC AI subsystem component fidelity tier (fwAiSettings+0x68C).",
+        target: Target::Field { at: 0x68C, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Now,
+        env: Some("LARP_AI_COMPONENTS"),
+    },
+    Setting {
+        key: "ai_motion_quality",
+        page: Page::Picture,
+        label: "AI motion quality",
+        about: "NPC locomotion and pathfinding motion update quality (fwAiSettings+0x690).",
+        target: Target::Field { at: 0x690, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Now,
+        env: Some("LARP_AI_MOTION"),
+    },
+    Setting {
+        key: "ai_timeslicing_quality",
+        page: Page::Picture,
+        label: "AI timeslicing quality",
+        about: "Controls how aggressively distant AI ticks are timesliced (fwAiSettings+0x694).",
+        target: Target::Field { at: 0x694, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Now,
+        env: Some("LARP_AI_TIMESLICING"),
+    },
+    Setting {
+        key: "audio_voice_budget",
+        page: Page::Picture,
+        label: "Audio voice budget",
+        about: "Concurrent audio voice pool budget tier (fwAudioQualitySettings+0x6A8).",
+        target: Target::Field { at: 0x6A8, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Start("audio voice pools are sized at start"),
+        env: Some("LARP_AUDIO_VOICES"),
+    },
+    Setting {
+        key: "audio_ambisonic_budget",
+        page: Page::Picture,
+        label: "Audio ambisonic budget",
+        about: "Spatial ambisonic soundfield channel budget tier (fwAudioQualitySettings+0x6AC).",
+        target: Target::Field { at: 0x6AC, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Start("audio spatial buses are sized at start"),
+        env: Some("LARP_AUDIO_AMBISONIC"),
+    },
+    Setting {
+        key: "audio_env_groups",
+        page: Page::Picture,
+        label: "Audio environment groups",
+        about: "Acoustic environment occlusion group budget (fwAudioQualitySettings+0x6B0).",
+        target: Target::Field { at: 0x6B0, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Start("audio environment groups are built at start"),
+        env: Some("LARP_AUDIO_ENV_GROUPS"),
+    },
+    Setting {
+        key: "audio_env_metrics",
+        page: Page::Picture,
+        label: "Audio environment metrics",
+        about: "Acoustic ray/reflection metrics update fidelity (fwAudioQualitySettings+0x6B4).",
+        target: Target::Field { at: 0x6B4, kind: Kind::I32 },
+        choices: QUALITY,
+        when: When::Start("audio metrics buffers are sized at start"),
+        env: Some("LARP_AUDIO_ENV_METRICS"),
+    },
+    Setting {
+        key: "audio_low_freq_update",
+        page: Page::Picture,
+        label: "Audio low-freq update",
+        about: "Enables low-frequency acoustic environment refresh updates (fwAudioQualitySettings+0x6B8).",
+        target: Target::Field { at: 0x6B8, kind: Kind::Bool },
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_AUDIO_LF_UPDATE"),
+    },
+    // ---- Wave D3.6: Advanced Options — Display, Presets, Memory, CPU, HUD, System & Diagnostics ----
+    ours(
+        "console_preset",
+        "Console preset",
+        "Master baseline console profile preference saved for launcher and resolution rules (Series S / Series X / PS5 Pro).",
+        Ours::ConsolePreset,
+        &[c("series-s", 0.0), c("series-x", 1.0), c("ps5-pro", 2.0)],
+        When::Start("console profile baseline is selected before title boot"),
+        Some("LARP_CONSOLE_PROFILE"),
+    ),
+    ours(
+        "output_resolution",
+        "Output resolution",
+        "Output resolution persisted in settings.ini (used when LARP_RESOLUTION is not overridden by launcher).",
+        Ours::OutputResolution,
+        &[
+            c("1280x720", size(1280, 720)),
+            c("1600x900", size(1600, 900)),
+            c("1920x1080", size(1920, 1080)),
+            c("1920x1200", size(1920, 1200)),
+            c("2560x1080", size(2560, 1080)),
+            c("2560x1440", size(2560, 1440)),
+            c("2560x1600", size(2560, 1600)),
+            c("3440x1440", size(3440, 1440)),
+            c("3840x2160", size(3840, 2160)),
+        ],
+        When::Start("back buffers and render targets are sized once at start"),
+        None,
+    ),
+    ours(
+        "window_mode_ex",
+        "Window mode",
+        "Presentation mode: Borderless, Fullscreen, or Windowed.",
+        Ours::WindowModeEx,
+        &[c("borderless", 0.0), c("fullscreen", 1.0), c("windowed", 2.0)],
+        When::Now,
+        None,
+    ),
+    ours(
+        "monitor_output",
+        "Monitor",
+        "Selects which connected display monitor hosts the game window.",
+        Ours::MonitorOutput,
+        &[c("auto", 0.0), c("#1", 1.0), c("#2", 2.0), c("#3", 3.0), c("#4", 4.0)],
+        When::Now,
+        Some("LARP_MONITOR"),
+    ),
+    ours(
+        "vsync",
+        "V-Sync",
+        "Synchronizes swapchain presentation to display refresh (maps to sync_interval 0 / 1).",
+        Ours::Vsync,
+        SWITCH,
+        When::Now,
+        None,
+    ),
+    ours(
+        "anisotropic_filtering",
+        "Anisotropic filtering",
+        "Sharpens oblique textures such as roads and walls (Off / 2x / 4x / 8x / 16x).",
+        Ours::AnisoSamples,
+        &[c("off", 0.0), c("2x", 2.0), c("4x", 4.0), c("8x", 8.0), c("16x", 16.0)],
+        When::Start("sampler descriptions are compiled when the renderer starts"),
+        Some("LARP_ANISO"),
+    ),
+    ours(
+        "anisotropic_scope",
+        "Anisotropic scope",
+        "Smart filters world samplers at 16x and secondary clamped at 8x; Repeating/All/Off adjust breadth.",
+        Ours::AnisoScope,
+        &[c("smart", 0.0), c("repeating", 1.0), c("all", 2.0), c("off", 3.0)],
+        When::Start("sampler scope is chosen when the renderer starts"),
+        Some("LARP_ANISO_SCOPE"),
+    ),
+    ours(
+        "high_res_shadows",
+        "High-resolution shadows",
+        "Feeds raw unblurred shadow traces to DLSS Ray Reconstruction for sharper edges (off / sun / both).",
+        Ours::RawShadows,
+        &[c("off", 0.0), c("sun", 1.0), c("both", 2.0)],
+        When::Start("raw shadow shaders are loaded when the renderer starts"),
+        Some("LARP_RAW_SHADOWS"),
+    ),
+    ours(
+        "vram_budget_cap",
+        "VRAM budget cap",
+        "Live local VRAM ceiling used by the dynamic budgeter and mip-0 shedder to avoid PCIe spill.",
+        Ours::VramBudgetCap,
+        &[
+            c("auto", 0.0),
+            c("5.0 GB", 5120.0),
+            c("5.5 GB", 5632.0),
+            c("5.75 GB", 5888.0),
+            c("6.0 GB", 6144.0),
+            c("8.0 GB", 8192.0),
+            c("12.0 GB", 12288.0),
+            c("16.0 GB", 16384.0),
+        ],
+        When::Now,
+        Some("PROSECCO_VRAM_CAP_MB"),
+    ),
+    ours(
+        "stream_pool_budget",
+        "Stream pool budget",
+        "Maximum streaming pool target in MiB on >=14 GiB cards (Auto keeps safe >=2000 MB floor).",
+        Ours::StreamPoolBudget,
+        &[
+            c("auto", 0.0),
+            c("2048 MB", 2048.0),
+            c("2560 MB", 2560.0),
+            c("3072 MB", 3072.0),
+            c("4096 MB", 4096.0),
+            c("6144 MB", 6144.0),
+            c("8192 MB", 8192.0),
+        ],
+        When::Start("the streaming pool is sized once at graphics init"),
+        None,
+    ),
+    ours(
+        "cpu_thread_placement",
+        "CPU thread placement",
+        "Topology-aware core placement for engine, render, and background job pools.",
+        Ours::CpuPlacement,
+        &[c("auto", 0.0), c("split", 1.0), c("fast", 2.0), c("primary", 3.0), c("free", 4.0)],
+        When::Start("thread placement masks are applied as engine threads start"),
+        Some("LARP_CORES"),
+    ),
+    ours(
+        "keep_pipelines_in_memory",
+        "Keep pipelines in memory",
+        "Retains compiled DX12 PSOs in RAM to avoid repeat hitching (auto uses GPU VRAM tier).",
+        Ours::KeepPipelinesInRam,
+        &[c("auto", 0.0), c("on", 1.0), c("off", 2.0)],
+        When::Start("pipeline residency policy is set when the renderer starts"),
+        Some("LARP_COLD_PSO_EVICT_MODE"),
+    ),
+    ours(
+        "async_pipeline_compile",
+        "Async pipeline compilation",
+        "On waits cleanly on background pipeline compile with zero skipped draws; Off skips missing draws.",
+        Ours::AsyncPipelineCompile,
+        SWITCH,
+        When::Start("pipeline wait policy is set when the renderer starts"),
+        Some("LARP_PC_RENDER_WAIT_MODE"),
+    ),
+    ours(
+        "fg_proxy",
+        "Frame generation proxy",
+        "Controls swapchain proxy synchronization when using DLSS/FSR/XeSS frame generation.",
+        Ours::FgProxy,
+        &[c("auto", 0.0), c("on", 1.0), c("off", 2.0)],
+        When::Start("swapchain proxy mode is chosen at startup"),
+        Some("LARP_FG_PROXY"),
+    ),
+    ours(
+        "hud_overlay",
+        "HUD overlay (F9)",
+        "Sets live F9 performance, VRAM, and runtime telemetry panel visibility (off / simple / full).",
+        Ours::HudOverlay,
+        &[c("off", 0.0), c("simple", 1.0), c("full", 2.0)],
+        When::Now,
+        None,
+    ),
+    ours(
+        "hud_frame_graph",
+        "HUD: Frame time graph",
+        "Shows or hides the real-time frame-time sparkline inside the F9 overlay.",
+        Ours::HudFrameGraph,
+        SWITCH,
+        When::Now,
+        None,
+    ),
+    ours(
+        "hud_cpu_bars",
+        "HUD: CPU/GPU/RAM bars",
+        "Shows or hides CPU, GPU, and RAM utilization meters inside the F9 overlay.",
+        Ours::HudCpuBars,
+        SWITCH,
+        When::Now,
+        None,
+    ),
+    ours(
+        "hud_vram_pools",
+        "HUD: VRAM pool breakdown",
+        "Shows or hides per-pool local and shared VRAM usage breakdown inside the F9 overlay.",
+        Ours::HudVramPools,
+        SWITCH,
+        When::Now,
+        None,
+    ),
+    ours(
+        "hud_storage_stats",
+        "HUD: Limiter & load alerts",
+        "Shows or hides the live bottleneck advisor and loading/memory alert section in F9.",
+        Ours::HudStorageStats,
+        SWITCH,
+        When::Now,
+        None,
+    ),
+    ours(
+        "hud_pipeline_stats",
+        "HUD: Pipeline counters",
+        "Shows or hides compiled pipeline count and footer telemetry inside the F9 overlay.",
+        Ours::HudPipelineStats,
+        SWITCH,
+        When::Now,
+        None,
+    ),
+    ours(
+        "game_language",
+        "Language",
+        "Selects in-game UI and subtitle locale (Auto uses Windows locale).",
+        Ours::GameLanguage,
+        &[
+            c("auto", 0.0),
+            c("en-US", 1.0),
+            c("es-ES", 2.0),
+            c("fr-FR", 3.0),
+            c("de-DE", 4.0),
+            c("it-IT", 5.0),
+            c("pt-BR", 6.0),
+            c("ru-RU", 7.0),
+            c("pl-PL", 8.0),
+            c("ja-JP", 9.0),
+            c("ko-KR", 10.0),
+            c("zh-CN", 11.0),
+            c("zh-TW", 12.0),
+        ],
+        When::Start("the game queries system locale once at boot"),
+        Some("LARP_GAME_LANGUAGE"),
+    ),
+    ours(
+        "audio_output_device",
+        "Audio output",
+        "Selects preferred Windows audio output endpoint slot (default uses system default).",
+        Ours::AudioOutput,
+        &[c("default", 0.0), c("#1", 1.0), c("#2", 2.0), c("#3", 3.0), c("#4", 4.0)],
+        When::Start("audio output endpoint is bound when sound initializes"),
+        Some("LARP_AUDIO_DEVICE"),
+    ),
+    ours(
+        "controller_backend",
+        "Controller backend",
+        "Chooses live gamepad backend priority: Auto, XInput, DualSense HID, or SDL.",
+        Ours::ControllerBackend,
+        &[c("auto", 0.0), c("xinput", 1.0), c("dualsense-hid", 2.0), c("sdl", 3.0)],
+        When::Now,
+        Some("LARP_CONTROLLER_BACKEND"),
+    ),
+    ours(
+        "raw_mouse_input",
+        "Raw mouse input",
+        "Uses 1:1 WM_INPUT raw mouse deltas bypassing Windows pointer scaling.",
+        Ours::RawMouseInput,
+        SWITCH,
+        When::Now,
+        Some("LARP_RAW_MOUSE"),
+    ),
+    ours(
+        "skipped_draw_logging",
+        "Skipped draw logging",
+        "Logs draw calls skipped due to missing or pending pipeline states in launcher.log.",
+        Ours::SkippedDrawLogging,
+        SWITCH,
+        When::Now,
+        Some("LARP_LOG_SKIPPED_DRAWS"),
+    ),
+    ours(
+        "crash_dump_capture",
+        "Crash dump capture",
+        "Writes thread stack dumps and crash diagnostics on fatal exception or 30s hang.",
+        Ours::CrashDumpCapture,
+        SWITCH,
+        When::Now,
+        Some("LARP_CRASH_DUMP"),
+    ),
+    ours(
+        "shader_cache_action",
+        "Shader cache management",
+        "Keep leaves cache intact; Clear or Rebuild purges cache/pipelines/pc on next boot.",
+        Ours::ShaderCacheAction,
+        &[c("keep", 0.0), c("clear on restart", 1.0), c("rebuild on restart", 2.0)],
+        When::Start("shader cache maintenance executes before pipeline load"),
+        None,
+    ),
+    ours(
+        "settings_profile_action",
+        "Import / reset profile",
+        "Keep leaves settings untouched; 6GB Series S 1:1 or Reset applies clean baseline immediately.",
+        Ours::ImportProfile,
+        &[c("keep", 0.0), c("6gb-series-s", 1.0), c("reset-defaults", 2.0)],
+        When::Now,
+        None,
+    ),
 ];
 
 #[cfg(test)]
@@ -1972,5 +2665,28 @@ mod tests {
             assert!(s.choices.len() >= 2, "{key}");
         }
         assert!(!is_rage_pass_cvar("bounced_light_detail"));
+    }
+
+    #[test]
+    fn wave_d36_advanced_options_all_decoded_fields_and_controls_are_valid() {
+        assert_eq!(ADVANCED_OPTIONS_KEYS.len(), 52);
+        let mut field_offsets = std::collections::BTreeSet::new();
+        for s in SETTINGS {
+            if let Target::Field { at, .. } = s.target {
+                assert!(at < BLOCK_SIZE, "{} out of 0x6F8 block", s.key);
+                assert!(field_offsets.insert(at), "duplicate CSettings field offset {at:#x} on {}", s.key);
+            }
+        }
+        for &key in ADVANCED_OPTIONS_KEYS {
+            assert!(is_advanced_option(key), "{key}");
+            let s = SETTINGS[TEQUILAS..].iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} missing after TEQUILAS"));
+            assert!(s.choices.len() >= 2, "{key} needs >= 2 choices");
+            assert!(s.label.chars().count() <= 30, "{key} label too wide: {}", s.label);
+            assert!(lines(s.about, 74) <= 2, "{key} about > 2 lines: {}", s.about);
+            if let Target::Field { at, .. } = s.target {
+                assert!((0x450..BLOCK_SIZE).contains(&at), "{key} offset {at:#x} outside fwSystemSettingsCollection");
+                assert_eq!(s.target.layer_default(), None, "{key} must preserve native title default");
+            }
+        }
     }
 }

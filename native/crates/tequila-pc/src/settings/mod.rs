@@ -160,7 +160,54 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::DrawScale => part(text, 0.2, 1.5),
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
         // (Darner's variables take any number of these.)
-        Target::Ours(Ours::Adapter) => text.trim_start_matches('#').parse().ok().filter(|n| (1.0..=16.0).contains(n)),
+        Target::Ours(Ours::Adapter | Ours::MonitorOutput) => text.trim_start_matches('#').parse().ok().filter(|n| (1.0..=16.0).contains(n)),
+        Target::Ours(Ours::AudioOutput) => match word.as_str() {
+            "default" | "auto" | "0" => Some(0.0),
+            _ => text.trim_start_matches('#').parse().ok().filter(|n| (1.0..=4.0).contains(n)),
+        },
+        Target::Ours(Ours::VramBudgetCap) => match word.as_str() {
+            "auto" | "0" => Some(0.0),
+            _ => text.parse::<f64>().ok().filter(|n| (2048.0..=32768.0).contains(n)),
+        },
+        Target::Ours(Ours::AnisoSamples) => match word.as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            _ => word.trim_end_matches('x').parse::<u32>().ok().filter(|&n| matches!(n, 2 | 4 | 8 | 16)).map(f64::from),
+        },
+        Target::Ours(Ours::AnisoScope) => match word.as_str() {
+            "smart" => Some(0.0),
+            "repeating" => Some(1.0),
+            "all" => Some(2.0),
+            "off" | "0" => Some(3.0),
+            _ => None,
+        },
+        Target::Ours(Ours::RawShadows) => match word.as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "sun" => Some(1.0),
+            "both" | "1" | "on" | "true" | "yes" => Some(2.0),
+            _ => None,
+        },
+        Target::Ours(Ours::CpuPlacement) => match word.as_str() {
+            "auto" | "ccd" => Some(0.0),
+            "split" => Some(1.0),
+            "fast" => Some(2.0),
+            "primary" => Some(3.0),
+            "free" => Some(4.0),
+            _ => None,
+        },
+        Target::Ours(Ours::GameLanguage) => {
+            if matches!(word.as_str(), "auto" | "default" | "system") {
+                Some(0.0)
+            } else {
+                of.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text)).map(|c| c.value)
+            }
+        }
+        Target::Ours(Ours::ControllerBackend) => match word.as_str() {
+            "auto" => Some(0.0),
+            "xinput" => Some(1.0),
+            "dualsense" | "dualsense-hid" | "hid" => Some(2.0),
+            "sdl" => Some(3.0),
+            _ => None,
+        },
         Target::Ours(Ours::Pace) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
         Target::Ours(Ours::PreloadWorkers) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
         Target::Ours(Ours::PauseIdle) if text.parse::<u32>().is_ok() => text.parse().ok(),
@@ -496,7 +543,85 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
-        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling => {}
+        Ours::ConsolePreset => {
+            if let Some(v) = value {
+                let name = match v.round() as u32 {
+                    1 => "series-x",
+                    2 => "ps5-pro",
+                    _ => "series-s",
+                };
+                tracing::info!(console_preset = name, "settings: console baseline preference recorded");
+            }
+        }
+        Ours::WindowModeEx => {
+            if let Some(v) = value {
+                crate::system::window::set_window_mode_ex(v.round() as u32);
+            }
+        }
+        Ours::MonitorOutput => {
+            if let Some(v) = value {
+                crate::system::window::set_monitor(v.round() as u32);
+            }
+        }
+        Ours::AnisoSamples => crate::render::samplers::set_aniso(value.map(|v| v.round() as u32)),
+        Ours::AnisoScope => crate::render::samplers::set_aniso_scope(value.map(|v| v.round() as u32)),
+        Ours::RawShadows => crate::render::raw_shadows::set_mode(value.map(|v| v.round() as u32)),
+        Ours::VramBudgetCap => crate::render::card::set_vram_budget_cap_mb(value.map(|v| v.round() as u64)),
+        Ours::StreamPoolBudget => crate::system::set_stream_pool_budget_mb(value.map(|v| v.round() as u64)),
+        Ours::CpuPlacement => crate::engine::placement::set_cpu_placement_mode(value.map(|v| v.round() as u32)),
+        Ours::KeepPipelinesInRam => crate::render::start::set_keep_pipelines_in_ram(value.map(|v| v.round() as u32)),
+        Ours::AsyncPipelineCompile => crate::render::start::set_async_pipeline_compile(value.map(|v| v != 0.0)),
+        Ours::FgProxy => crate::render::generate::set_fg_proxy(value.unwrap_or(0.0) as u32),
+        Ours::GameLanguage => {
+            let lang = value.and_then(|v| {
+                const LANGS: &[&str] = &[
+                    "auto", "en-US", "es-ES", "fr-FR", "de-DE", "it-IT", "pt-BR",
+                    "ru-RU", "pl-PL", "ja-JP", "ko-KR", "zh-CN", "zh-TW",
+                ];
+                LANGS.get(v.round() as usize).copied()
+            });
+            crate::system::set_game_language(lang);
+        }
+        Ours::SkippedDrawLogging => crate::render::recorder::set_skipped_draw_logging(value == Some(1.0)),
+        Ours::CrashDumpCapture => crate::system::set_crash_dump_capture(value != Some(0.0)),
+        Ours::ShaderCacheAction => {
+            if let Some(dir) = home() {
+                let sentinel = dir.join("shader_cache_action.txt");
+                match value.map(|v| v.round() as u32) {
+                    Some(1) => {
+                        let _ = std::fs::write(&sentinel, "clear\n");
+                        tracing::info!("settings: scheduled shader cache clear on next restart");
+                    }
+                    Some(2) => {
+                        let _ = std::fs::write(&sentinel, "rebuild\n");
+                        tracing::info!("settings: scheduled shader cache rebuild on next restart");
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&sentinel);
+                    }
+                }
+            }
+        }
+        Ours::HudOverlay => {
+            if let Some(v) = value {
+                use tequila_overlay::overlay::perf::{self, Size};
+                let size = match v.round() as u32 {
+                    1 => Size::Simple,
+                    2 => Size::Full,
+                    _ => Size::Off,
+                };
+                perf::set_size(size);
+            }
+        }
+        Ours::HudFrameGraph => tequila_overlay::overlay::perf::set_section(tequila_overlay::overlay::perf::HUD_SEC_GRAPH, value != Some(0.0)),
+        Ours::HudCpuBars => tequila_overlay::overlay::perf::set_section(tequila_overlay::overlay::perf::HUD_SEC_CPU, value != Some(0.0)),
+        Ours::HudVramPools => tequila_overlay::overlay::perf::set_section(tequila_overlay::overlay::perf::HUD_SEC_VRAM, value != Some(0.0)),
+        Ours::HudStorageStats => tequila_overlay::overlay::perf::set_section(tequila_overlay::overlay::perf::HUD_SEC_STORAGE, value != Some(0.0)),
+        Ours::HudPipelineStats => tequila_overlay::overlay::perf::set_section(tequila_overlay::overlay::perf::HUD_SEC_PIPELINES, value != Some(0.0)),
+        Ours::AudioOutput => tequila_sound::set_output_device(value.unwrap_or(0.0) as u32),
+        Ours::ControllerBackend => tequila_input::set_controller_backend(value.unwrap_or(0.0) as u32),
+        Ours::RawMouseInput => tequila_input::set_raw_mouse(value != Some(0.0)),
+        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::OutputResolution | Ours::Vsync | Ours::ImportProfile => {}
     }
 }
 
@@ -532,7 +657,11 @@ pub fn output() -> Option<(u32, u32)> {
 /// What `resolution` comes to with `aspect_ratio` and `supersampling`, and what of it cannot be.
 fn chosen(opts: &[Opt]) -> Option<(shape::Shape, Option<String>)> {
     // (A size the engine lists gives way to the one in `uw-options.ini`: `LARP_ULTRAWIDE=1`.)
-    let given = opts.iter().find(|o| o.def.at_launch())?.value();
+    let given = opts
+        .iter()
+        .find(|o| o.def.at_launch())?
+        .value()
+        .or_else(|| opts.iter().find(|o| o.def.target == Target::Ours(Ours::OutputResolution)).and_then(Opt::value));
     if let Some(output) = engine::wide::asked().filter(|_| given.is_none_or(|v| title_lists(size_of(v).0, size_of(v).1))) {
         return Some((shape::Shape { output, smaller: None }, None));
     }
@@ -629,8 +758,65 @@ fn idle(of: &Setting) -> bool {
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
 /// does not, or that it only counts until the game ends.
 pub(crate) fn choose(key: &str, pick: Option<usize>) -> Result<(), String> {
+    if key == "settings_profile_action"
+        && let Some(action @ (1 | 2)) = pick
+    {
+        return apply_profile_action(action);
+    }
     let (path, def) = take(key, pick)?;
     keep_chosen(&path, def)
+}
+
+/// Applies a one-shot profile action from F10 Advanced Options (`1` = 6GB Series S 1:1 safe baseline,
+/// `2` = reset all graphics overrides to `default`) and resets the action selector back to `"default"`.
+fn apply_profile_action(action: usize) -> Result<(), String> {
+    let path = state().as_ref().ok_or("there are no settings")?.path.clone();
+    let preset: &[(&str, &str)] = match action {
+        1 => &[
+            ("upscaler", "dlss"),
+            ("upscaler_mode", "quality"),
+            ("frame_rate", "30"),
+            ("texture_detail", "full"),
+            ("vram_budget_cap", "auto"),
+            ("anisotropic_filtering", "16x"),
+            ("anisotropic_scope", "smart"),
+            ("keep_pipelines_in_memory", "auto"),
+        ],
+        2 => &[
+            ("global_illumination_quality", "default"),
+            ("reflection_quality", "default"),
+            ("directional_shadow_quality", "default"),
+            ("local_shadow_quality", "default"),
+            ("volumetrics_quality", "default"),
+            ("water_quality", "default"),
+            ("ambient_lighting_quality", "default"),
+            ("hair_quality", "default"),
+            ("particle_lighting_quality", "default"),
+            ("scattering_volume_quality", "default"),
+            ("volumetrics_raymarch_quality", "default"),
+            ("terrain_quality", "default"),
+            ("terrain_shadow_quality", "default"),
+            ("water_reflection_quality", "default"),
+            ("water_refraction_quality", "default"),
+            ("vram_budget_cap", "default"),
+            ("stream_pool_budget", "default"),
+        ],
+        _ => &[],
+    };
+    for &(k, v) in preset {
+        if let Ok(p) = named(k, v) {
+            let _ = take(k, p);
+            if let Some(def) = SETTINGS.iter().find(|s| s.key == k) {
+                let _ = keep_chosen(&path, def);
+            }
+        }
+    }
+    let _ = take("settings_profile_action", None);
+    if let Some(def) = SETTINGS.iter().find(|s| s.key == "settings_profile_action") {
+        let _ = keep_chosen(&path, def);
+    }
+    tracing::info!(action, "settings: applied F10 Advanced Options profile action");
+    Ok(())
 }
 
 /// An option gets another of its choices until the game ends. (While the player goes through them.)
@@ -667,7 +853,10 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
         return Ok((s.path.clone(), def));
     }
     tell(o);
-    if def.target.in_block() || def.target == Target::Upscaler {
+    if def.target == Target::Ours(Ours::Vsync) {
+        s.changed.push("sync_interval");
+        CHANGED.store(true, Release);
+    } else if def.target.in_block() || def.target == Target::Upscaler {
         s.changed.push(def.key);
         CHANGED.store(true, Release);
     }
@@ -797,6 +986,7 @@ fn tell_distance(opts: &[Opt], scale: Option<f64>) {
 unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let vsync_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::Vsync)).and_then(Opt::value);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
     unsafe {
@@ -807,7 +997,12 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                 continue;
             }
             let own = *o.own.get_or_insert(was);
-            let now = counts(o.def.key, o.value(), own).or_else(|| at_distance(o.def.key, own, scale?));
+            let requested = if o.def.key == "sync_interval" && o.value().is_none() {
+                vsync_override
+            } else {
+                o.value()
+            };
+            let now = counts(o.def.key, requested, own).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -900,13 +1095,16 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
         }
         (said, s.output.filter(|_| !given))
     });
-    if let Some((settings_path, rows)) = capture_payload {
-        let mut raw_after = [0u8; BLOCK_SIZE];
+    let capture_pre = if want_capture {
+        let base = BASE.get().copied().unwrap_or(0);
+        Some(capture::prepare_pre_apply(manager, base))
+    } else {
+        None
+    };
+    let mut raw_after = [0u8; BLOCK_SIZE];
+    if capture_payload.is_some() {
         // SAFETY: `block` is still the live `BLOCK_SIZE` RAGE settings block on this thread.
         unsafe { std::ptr::copy_nonoverlapping(block, raw_after.as_mut_ptr(), BLOCK_SIZE) };
-        let current_at = engine::places().ok().and_then(|p| p.settings.as_ref()).map_or(0, |m| m.current_at);
-        let base = BASE.get().copied().unwrap_or(0);
-        capture::on_apply(manager, current_at, flag, &raw_before, &raw_after, &settings_path, base, rows);
     }
     if let Some((Some(said), output)) = told {
         tracing::info!("settings: the engine's first ones: {said}");
@@ -919,10 +1117,16 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
         }
     }
     // SAFETY: the engine's function, with its own arguments.
-    unsafe {
+    let result = unsafe {
         let original: extern "system" fn(usize, *mut u8, u32) -> u64 = std::mem::transmute(ORIGINAL.load(Relaxed));
         original(manager, block, flag)
+    };
+    if let (Some(pre), Some((settings_path, rows))) = (capture_pre, capture_payload) {
+        let current_at = engine::places().ok().and_then(|p| p.settings.as_ref()).map_or(0, |m| m.current_at);
+        let base = BASE.get().copied().unwrap_or(0);
+        capture::finish_post_apply(pre, manager, current_at, flag, &raw_before, &raw_after, &settings_path, base, rows);
     }
+    result
 }
 
 /// Something waits for the engine to hear of it.
@@ -944,12 +1148,18 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     // (An upscaler is no setting of the engine's; what fits it is.)
     let larger = changed.contains(&"upscaler");
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let vsync_override = s.opts.iter().find(|o| o.def.target == Target::Ours(Ours::Vsync)).and_then(Opt::value);
     tell_distance(&s.opts, scale);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key)) || (larger && held::BY_UPSCALER.contains(&key))) else { continue };
-        let v = counts(key, o.value(), own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let requested = if key == "sync_interval" && o.value().is_none() {
+            vsync_override
+        } else {
+            o.value()
+        };
+        let v = counts(key, requested, own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         given.push(format!("{key} = {}", o.text(v)));

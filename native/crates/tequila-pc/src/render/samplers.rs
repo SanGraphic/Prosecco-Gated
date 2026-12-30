@@ -235,15 +235,42 @@ fn material_sampler(words: &[u32; 27], sampler: &D3D12_SAMPLER_DESC) -> bool {
         && looks(sampler)
 }
 
+/// Optional settings.ini override for anisotropic filtering samples (`u32::MAX` = unset; env `LARP_ANISO` wins).
+static ASKED_ANISO: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Optional settings.ini override for anisotropic scope (`u32::MAX` = unset; 0=smart, 1=repeating, 2=all, 3=off).
+static ASKED_ANISO_SCOPE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub(crate) fn set_aniso(samples: Option<u32>) {
+    ASKED_ANISO.store(samples.unwrap_or(u32::MAX), Relaxed);
+}
+
+pub(crate) fn set_aniso_scope(scope: Option<u32>) {
+    ASKED_ANISO_SCOPE.store(scope.unwrap_or(u32::MAX), Relaxed);
+}
+
 fn finer() -> Anisotropy {
     static SAID: OnceLock<Anisotropy> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
+        let samples_opt = var("LARP_ANISO").or_else(|| match ASKED_ANISO.load(Relaxed) {
+            u32::MAX => None,
+            n => Some(n.to_string()),
+        });
+        let scope_opt = var("LARP_ANISO_SCOPE").or_else(|| match ASKED_ANISO_SCOPE.load(Relaxed) {
+            0 => Some("smart".into()),
+            1 => Some("repeating".into()),
+            2 => Some("all".into()),
+            3 => Some("off".into()),
+            _ => None,
+        });
+        let force_16_opt = var("LARP_ANISO_16").or_else(|| {
+            if ASKED_ANISO.load(Relaxed) == 0 { Some("0".into()) } else { None }
+        });
         let a = Anisotropy::requested_with_scope(
-            var("LARP_ANISO").as_deref(),
-            var("LARP_ANISO_16").as_deref(),
+            samples_opt.as_deref(),
+            force_16_opt.as_deref(),
             var("LARP_ANISO_ALL").as_deref(),
-            var("LARP_ANISO_SCOPE").as_deref(),
+            scope_opt.as_deref(),
         );
         let scope_name = match a.scope {
             AnisoScope::Smart => "smart",

@@ -23,6 +23,13 @@ pub(crate) fn default_baseline(key: &str) -> &'static str {
         | "bounced_light_detail"
         | "reflection_quality"
         | "volumetrics_quality"
+        | "volumetrics_raymarch_quality"
+        | "scattering_volume_quality"
+        | "ambient_lighting_quality"
+        | "hair_quality"
+        | "terrain_shadow_quality"
+        | "water_reflection_quality"
+        | "water_refraction_quality"
         | "directional_shadow_quality"
         | "local_shadow_quality"
         | "shadow_soft_shadows"
@@ -34,6 +41,8 @@ pub(crate) fn default_baseline(key: &str) -> &'static str {
         "rt_local_shadows"
         | "rt_directional_shadows"
         | "volumetrics_lighting_quality"
+        | "particle_lighting_quality"
+        | "terrain_quality"
         | "shadow_alpha_shadow_quality"
         | "shadow_grass_shadows" => "low",
         "bvh_quality" => "high",
@@ -53,11 +62,21 @@ pub(crate) fn is_tracked(key: &str) -> bool {
 
 const TRACKED_KEYS: &[&str] = &[
     "resolution",
+    "output_resolution",
     "upscaler",
     "upscaler_mode",
     "texture_detail",
     "global_illumination_quality",
     "bounced_light_detail",
+    "ambient_lighting_quality",
+    "hair_quality",
+    "particle_lighting_quality",
+    "scattering_volume_quality",
+    "volumetrics_raymarch_quality",
+    "terrain_quality",
+    "terrain_shadow_quality",
+    "water_reflection_quality",
+    "water_refraction_quality",
     "reflection_quality",
     "rt_local_shadows",
     "rt_directional_shadows",
@@ -132,7 +151,7 @@ pub(crate) fn estimated_total_mib(resolution: [u32; 2], lookup: impl Fn(&str) ->
     let nr_active = nr_val.as_deref().is_some_and(|v| strip_wrapper(v).eq_ignore_ascii_case("on"));
 
     for &key in TRACKED_KEYS {
-        if matches!(key, "resolution" | "neural_rendering" | "neural_rendering_scale") {
+        if matches!(key, "resolution" | "output_resolution" | "neural_rendering" | "neural_rendering_scale") {
             continue;
         }
         if key == "frame_generator" && !fg_active {
@@ -235,7 +254,7 @@ fn cost_mib(key: &str, raw_value: &str, resolution: [u32; 2]) -> Option<i32> {
     let eff = if is_default_token(val) { default_baseline(key) } else { val };
 
     match key {
-        "resolution" => {
+        "resolution" | "output_resolution" => {
             let [w, h] = parse_resolution(raw_value, res)?;
             let mp = f64::from(w) * f64::from(h) / 1_000_000.0;
             let output = ((mp - REF_OUTPUT_MP) * 105.0).round().clamp(-120.0, 2000.0) as i32;
@@ -296,6 +315,48 @@ fn cost_mib(key: &str, raw_value: &str, resolution: [u32; 2]) -> Option<i32> {
         "bounced_light_detail" => {
             let t = quality_tier(raw_value, "medium")?;
             let base = [40.0, 75.0, 120.0, 175.0][t];
+            Some((base * res_scale).round() as i32)
+        }
+        "ambient_lighting_quality" => {
+            let t = quality_tier(raw_value, "medium")?;
+            let base = [15.0, 35.0, 60.0, 95.0][t];
+            Some((base * res_scale).round() as i32)
+        }
+        "hair_quality" => {
+            let t = quality_tier(raw_value, "medium")?;
+            Some([20, 45, 85, 140][t])
+        }
+        "particle_lighting_quality" => {
+            let t = quality_tier(raw_value, "low")?;
+            let base = [10.0, 25.0, 45.0, 75.0][t];
+            Some((base * res_scale).round() as i32)
+        }
+        "scattering_volume_quality" => {
+            let t = quality_tier(raw_value, "medium")?;
+            let base = [25.0, 50.0, 90.0, 145.0][t];
+            Some((base * res_scale).round() as i32)
+        }
+        "volumetrics_raymarch_quality" => {
+            let t = quality_tier(raw_value, "medium")?;
+            let base = [30.0, 65.0, 115.0, 185.0][t];
+            Some((base * res_scale).round() as i32)
+        }
+        "terrain_quality" => {
+            let t = quality_tier(raw_value, "low")?;
+            Some([35, 75, 135, 220][t])
+        }
+        "terrain_shadow_quality" => {
+            let t = quality_tier(raw_value, "medium")?;
+            Some([15, 35, 65, 110][t])
+        }
+        "water_reflection_quality" => {
+            let t = quality_tier(raw_value, "medium")?;
+            let base = [25.0, 55.0, 95.0, 155.0][t];
+            Some((base * res_scale).round() as i32)
+        }
+        "water_refraction_quality" => {
+            let t = quality_tier(raw_value, "medium")?;
+            let base = [15.0, 35.0, 65.0, 105.0][t];
             Some((base * res_scale).round() as i32)
         }
         "reflection_quality" => {

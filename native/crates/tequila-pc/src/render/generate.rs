@@ -96,6 +96,21 @@ impl Stands {
     }
 }
 
+/// Frame generation swapchain proxy mode (`0` Auto, `1` On, `2` Off).
+static FG_PROXY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn set_fg_proxy(mode: u32) {
+    let clamped = (mode as u8).min(2);
+    let prev = FG_PROXY_MODE.swap(clamped, Relaxed);
+    if prev != clamped {
+        tracing::info!(mode = clamped, "frame_generation: proxy mode updated (0=auto 1=on 2=off)");
+    }
+}
+
+pub(crate) fn fg_proxy_mode() -> u8 {
+    FG_PROXY_MODE.load(Relaxed)
+}
+
 /// So many pictures to each of the engine's frames from its next present on (0: none).
 pub fn ask(count: u32) {
     ASKED.store(count.min(MOST), Relaxed);

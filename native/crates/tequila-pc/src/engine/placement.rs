@@ -28,7 +28,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -235,12 +235,28 @@ fn wanted(mut found: Placement, mode: Mode, behind: Option<&str>) -> Placement {
     found
 }
 
+/// Optional settings.ini override for CPU placement mode (`u8::MAX` = unset; 0=auto, 1=split, 2=fast, 3=primary, 4=free).
+static ASKED_MODE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub(crate) fn set_cpu_placement_mode(mode: Option<u32>) {
+    ASKED_MODE.store(mode.map_or(u8::MAX, |v| (v as u8).min(4)), Relaxed);
+}
+
 fn asked() -> Mode {
     static ASKED: OnceLock<Mode> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let asked = std::env::var("LARP_CORES").ok();
-        mode(asked.as_deref(), &maker()).unwrap_or_else(|| {
-            tracing::warn!("threads: LARP_CORES={} is none of auto, ccd, split, fast, no-lpe, primary, title and free; fast it is", asked.unwrap_or_default());
+        let asked_env = std::env::var("LARP_CORES").ok();
+        let asked_ini = match ASKED_MODE.load(Relaxed) {
+            0 => Some("auto"),
+            1 => Some("split"),
+            2 => Some("fast"),
+            3 => Some("primary"),
+            4 => Some("free"),
+            _ => None,
+        };
+        let effective = asked_env.as_deref().or(asked_ini);
+        mode(effective, &maker()).unwrap_or_else(|| {
+            tracing::warn!("threads: LARP_CORES={} is none of auto, ccd, split, fast, no-lpe, primary, title and free; fast it is", effective.unwrap_or_default());
             Mode::Fast
         })
     })

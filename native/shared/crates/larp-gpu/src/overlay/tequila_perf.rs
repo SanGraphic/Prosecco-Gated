@@ -729,10 +729,12 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
         }
     }
 
-    pen.gap(if full { 10.0 } else { 7.0 });
-    let r = pen.block(Section::Graph, if full { 42.0 } else { 26.0 });
-    if let Some(c) = pen.canvas.as_deref_mut() {
-        paint_graph(c, r, s, snap, theme);
+    if super::perf::section_enabled(super::perf::HUD_SEC_GRAPH) {
+        pen.gap(if full { 10.0 } else { 7.0 });
+        let r = pen.block(Section::Graph, if full { 42.0 } else { 26.0 });
+        if let Some(c) = pen.canvas.as_deref_mut() {
+            paint_graph(c, r, s, snap, theme);
+        }
     }
 
     if !full {
@@ -742,6 +744,7 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
             paint_simple_trio(c, r, s, snap, theme);
         }
         if simple_shows_alert(snap)
+            && super::perf::section_enabled(super::perf::HUD_SEC_STORAGE)
             && let Some(lim) = snap.limiter.as_ref()
         {
             pen.gap(8.0);
@@ -750,10 +753,12 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
                 paint_simple_alert(c, r, s, lim, theme);
             }
         }
-        pen.gap(8.0);
-        let r = pen.block(Section::Footer, 17.0);
-        if let Some(c) = pen.canvas.as_deref_mut() {
-            paint_hints(c, r, s, theme);
+        if super::perf::section_enabled(super::perf::HUD_SEC_PIPELINES) {
+            pen.gap(8.0);
+            let r = pen.block(Section::Footer, 17.0);
+            if let Some(c) = pen.canvas.as_deref_mut() {
+                paint_hints(c, r, s, theme);
+            }
         }
         pen.gap(8.0);
         return;
@@ -765,7 +770,9 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
         paint_lows(c, r, s, snap, theme);
     }
 
-    if let Some(lim) = snap.limiter.as_ref() {
+    if super::perf::section_enabled(super::perf::HUD_SEC_STORAGE)
+        && let Some(lim) = snap.limiter.as_ref()
+    {
         pen.gap(12.0);
         let inner = pen.w / pen.s;
         let r = pen.block(Section::Limiter, limiter_block_h(lim, inner));
@@ -773,16 +780,20 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
             paint_limiter(c, r, s, lim, theme);
         }
         pen.gap(12.0);
-    } else {
+    } else if super::perf::section_enabled(super::perf::HUD_SEC_CPU) {
         pen.divider(theme);
     }
 
-    let r = pen.block(Section::Meters, 4.0 * 15.0 + 3.0 * 5.0);
-    if let Some(c) = pen.canvas.as_deref_mut() {
-        paint_meters(c, r, s, snap, theme);
+    if super::perf::section_enabled(super::perf::HUD_SEC_CPU) {
+        let r = pen.block(Section::Meters, 4.0 * 15.0 + 3.0 * 5.0);
+        if let Some(c) = pen.canvas.as_deref_mut() {
+            paint_meters(c, r, s, snap, theme);
+        }
     }
 
-    if let Some(vram) = snap.vram.as_ref() {
+    if super::perf::section_enabled(super::perf::HUD_SEC_VRAM)
+        && let Some(vram) = snap.vram.as_ref()
+    {
         pen.divider(theme);
         let r = pen.block(Section::Vram, vram_block_h(vram));
         if let Some(c) = pen.canvas.as_deref_mut() {
@@ -791,11 +802,13 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
         }
     }
 
-    pen.divider(theme);
-    let footer_h = if snap.framewarp.is_some() { 15.0 + 5.0 + 15.0 + 23.0 } else { 15.0 + 23.0 };
-    let r = pen.block(Section::Footer, footer_h);
-    if let Some(c) = pen.canvas.as_deref_mut() {
-        paint_footer(c, r, s, snap, theme);
+    if super::perf::section_enabled(super::perf::HUD_SEC_PIPELINES) {
+        pen.divider(theme);
+        let footer_h = if snap.framewarp.is_some() { 15.0 + 5.0 + 15.0 + 23.0 } else { 15.0 + 23.0 };
+        let r = pen.block(Section::Footer, footer_h);
+        if let Some(c) = pen.canvas.as_deref_mut() {
+            paint_footer(c, r, s, snap, theme);
+        }
     }
     pen.gap(13.0);
 }

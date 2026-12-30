@@ -52,6 +52,13 @@ pub(super) fn install() {
     larp_loader::before_a_crash_ends_it(crashed);
 }
 
+/// Whether crash stack dump & diagnostics capture runs on fatal crash (default: `true`).
+static CRASH_DUMP_CAPTURE: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_crash_dump_capture(on: bool) {
+    CRASH_DUMP_CAPTURE.store(on, Release);
+}
+
 /// The process is about to end, for the code at `at` crashed. What was handed in to be saved still goes to disk, and nothing goes on shaking.
 fn crashed(at: usize) {
     // (First of all: anything behind this may wait for what the thread that crashed holds.)
@@ -60,11 +67,13 @@ fn crashed(at: usize) {
         gone(CRASHED);
     });
     // (The thread that ends the game only looks at the clock. What the others wait for is what one wants to know.)
-    if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
-        tracing::error!("the game has stood still for half a minute and ends itself; this is where its threads are:");
-        larp_loader::dump_stacks();
+    if CRASH_DUMP_CAPTURE.load(Acquire) {
+        if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
+            tracing::error!("the game has stood still for half a minute and ends itself; this is where its threads are:");
+            larp_loader::dump_stacks();
+        }
+        crate::render::crashed(&larp_loader::locate(at));
     }
-    crate::render::crashed(&larp_loader::locate(at));
     within(Duration::from_secs(4), last_things);
 }
 

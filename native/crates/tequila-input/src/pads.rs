@@ -5,7 +5,7 @@
 //! menu changes the first two while the game runs, and sets the player's own map of the buttons.
 
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::feedback::Motors;
@@ -137,17 +137,53 @@ pub(crate) fn left_out() -> bool {
     *OUT
 }
 
+/// Preferred controller backend: 0 = Auto, 1 = XInput, 2 = DualSense HID, 3 = SDL.
+static BACKEND: AtomicU32 = AtomicU32::new(0);
+
+/// Sets preferred controller backend live (`0` Auto, `1` XInput, `2` DualSense HID, `3` SDL).
+pub fn set_backend(mode: u32) {
+    let clamped = mode.min(3);
+    if BACKEND.swap(clamped, Relaxed) != clamped {
+        CHANGES.fetch_add(1, Relaxed);
+        tracing::info!(backend = clamped, "pads: controller backend updated (0=auto 1=xinput 2=dualsense-hid 3=sdl)");
+    }
+}
+
+pub fn backend() -> u32 {
+    BACKEND.load(Relaxed)
+}
+
 /// What the pads read now, by their places; `xbox` is what the Xbox pads read before. For the game's thread: nothing here waits for a pad.
 pub(crate) fn read(xbox: &mut [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
-    if sdl::active() {
-        return sdl::pads();
+    match BACKEND.load(Relaxed) {
+        // XInput-only preference: skip SDL and read Windows XInput directly.
+        1 => {
+            xinput::read(xbox);
+            *xbox
+        }
+        // DualSense-HID preference: leave generic/XInput empty so native Sony HID takes priority.
+        2 => [None; PADS],
+        // SDL preference (falls back to XInput if SDL is unavailable).
+        3 => {
+            if sdl::active() {
+                return sdl::pads();
+            }
+            xinput::read(xbox);
+            *xbox
+        }
+        // Auto (default).
+        _ => {
+            if sdl::active() {
+                return sdl::pads();
+            }
+            xinput::read(xbox);
+            let mut places = *xbox;
+            if OURSELVES.load(Relaxed) {
+                fill(&mut places, others());
+            }
+            places
+        }
     }
-    xinput::read(xbox);
-    let mut places = *xbox;
-    if OURSELVES.load(Relaxed) {
-        fill(&mut places, others());
-    }
-    places
 }
 
 /// Turns the motors of the pad in a place. This can take a while.

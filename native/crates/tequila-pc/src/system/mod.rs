@@ -47,7 +47,9 @@ use windows::core::HRESULT;
 
 pub use alone::alone;
 pub use ending::{after_the_one_before, end};
-pub(crate) use ending::{again, ends_with_its_start, gone, lost};
+pub(crate) use ending::{again, ends_with_its_start, gone, lost, set_crash_dump_capture};
+pub(crate) use pool_size::set_stream_pool_budget_mb;
+pub(crate) use title::set_game_language;
 pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;

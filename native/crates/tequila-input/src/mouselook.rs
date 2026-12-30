@@ -142,6 +142,22 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
+static RAW_MOUSE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables 1:1 `WM_INPUT` raw mouse aiming deltas live (default: `true`).
+pub fn set_raw_mouse(on: bool) {
+    if RAW_MOUSE_ENABLED.swap(on, Ordering::Relaxed) != on {
+        if !on {
+            discard_raw();
+        }
+        tracing::info!(enabled = on, "mouse aiming: raw mouse input {}", if on { "enabled" } else { "disabled" });
+    }
+}
+
+#[allow(dead_code)]
+pub fn raw_mouse_enabled() -> bool {
+    RAW_MOUSE_ENABLED.load(Ordering::Relaxed)
+}
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RIGHT_STICK_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
@@ -303,6 +319,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
 
+    if !RAW_MOUSE_ENABLED.load(Ordering::Relaxed) {
+        discard_raw();
+        return;
+    }
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
     // SAFETY: these are the two look scales in the live LookInputBlock.
     let zoom = |at: usize| {

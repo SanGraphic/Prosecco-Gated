@@ -1,8 +1,40 @@
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Settings override for `keep_pipelines_in_memory` (`u8::MAX` = auto, `1` = keep/no evict, `2` = allow cold evict).
+static ASKED_KEEP_PIPELINES: AtomicU8 = AtomicU8::new(u8::MAX);
+/// Settings override for `async_pipeline_compile` (`u8::MAX` = default on, `0` = off/skip-on-miss, `1` = on/wait).
+static ASKED_ASYNC_COMPILE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub(crate) fn set_keep_pipelines_in_ram(mode: Option<u32>) {
+    ASKED_KEEP_PIPELINES.store(mode.map_or(u8::MAX, |v| (v as u8).min(2)), Ordering::Relaxed);
+}
+
+pub(crate) fn set_async_pipeline_compile(on: Option<bool>) {
+    ASKED_ASYNC_COMPILE.store(on.map_or(u8::MAX, u8::from), Ordering::Relaxed);
+}
+
+/// Checks for a one-shot `shader_cache_action.txt` sentinel written by F10 Advanced Options
+/// (`clear` or `rebuild`) and cleans `cache/pipelines/pc` safely before pipeline startup.
+fn apply_pending_shader_cache_action(places: &Places) {
+    let Some(data_dir) = crate::settings::home() else { return };
+    let sentinel = data_dir.join("shader_cache_action.txt");
+    let Ok(action) = std::fs::read_to_string(&sentinel) else { return };
+    let _ = std::fs::remove_file(&sentinel);
+    let action = action.trim().to_ascii_lowercase();
+    if matches!(action.as_str(), "clear" | "rebuild") {
+        let pc_cache = places.pipelines.join("pc");
+        if pc_cache.is_dir() {
+            match std::fs::remove_dir_all(&pc_cache) {
+                Ok(()) => tracing::info!(action = %action, path = %pc_cache.display(), "shader cache action applied cleanly on boot"),
+                Err(e) => tracing::warn!(action = %action, path = %pc_cache.display(), error = %e, "shader cache clear failed"),
+            }
+        }
+    }
+}
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -147,6 +179,7 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
 pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
+    apply_pending_shader_cache_action(places);
     let folder = folder(places);
     let began = Instant::now();
     let (came, windows_cache) = prepare::before_play(&device, places);
@@ -171,7 +204,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let evicts = match std::env::var("LARP_COLD_PSO_EVICT").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()) {
         Some(ref v) if matches!(v.as_str(), "1" | "on" | "true" | "yes") => true,
         Some(ref v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
-        _ => vram_budget.is_some_and(|b| b > 0 && b <= SMALL_VRAM_BUDGET),
+        _ => match ASKED_KEEP_PIPELINES.load(Ordering::Relaxed) {
+            1 => false, // keep pipelines in RAM
+            2 => true,  // cold eviction ON
+            _ => vram_budget.is_some_and(|b| b > 0 && b <= SMALL_VRAM_BUDGET),
+        },
     };
     let cold_turns = std::env::var("LARP_COLD_PSO_TURNS")
         .ok()
@@ -188,7 +225,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let viewed = Instant::now();
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
-    let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
+    let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0")
+        || ASKED_ASYNC_COMPILE.load(Ordering::Relaxed) == 0
+    {
+        Duration::ZERO
+    } else {
+        WAIT
+    };
     let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
     let seconds = if raw::armed() { raw::forms() } else { Vec::new() };
     let programs = programs.with_seconds(&[seconds, raw_shadows::wanted(), super::recorder::prove::asked(&pack)].concat());

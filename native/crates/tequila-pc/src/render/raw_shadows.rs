@@ -39,10 +39,24 @@ impl Mode {
     }
 }
 
+/// Optional settings.ini override for raw shadow mode (`u8::MAX` = unset; 0=off, 1=sun, 2=both; `LARP_RAW_SHADOWS` wins).
+static ASKED_MODE: AtomicU8 = AtomicU8::new(u8::MAX);
+
+pub(crate) fn set_mode(mode: Option<u32>) {
+    ASKED_MODE.store(mode.map_or(u8::MAX, |v| (v as u8).min(2)), Relaxed);
+}
+
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = Mode::of(std::env::var("LARP_RAW_SHADOWS").ok().as_deref());
+        let from_env = std::env::var("LARP_RAW_SHADOWS").ok();
+        let from_ini = match ASKED_MODE.load(Relaxed) {
+            0 => Some("off"),
+            1 => Some("sun"),
+            2 => Some("both"),
+            _ => None,
+        };
+        let mode = Mode::of(from_env.as_deref().or(from_ini));
         let what = match mode {
             Mode::Off => return mode,
             Mode::Sun => "the sun's raw while Ray Reconstruction makes the pictures, the lamps' as before (LARP_RAW_SHADOWS=sun)",

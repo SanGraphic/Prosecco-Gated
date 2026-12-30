@@ -1572,10 +1572,14 @@ impl CommittedRecycleCache {
         evicted
     }
 
-    fn drain_all(&self) -> Vec<ID3D12Resource> {
+    fn drain_all_with_bytes(&self) -> (Vec<ID3D12Resource>, u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.total_bytes = 0;
-        inner.entries.drain(..).map(|e| e.resource).collect()
+        let bytes = std::mem::take(&mut inner.total_bytes);
+        (inner.entries.drain(..).map(|e| e.resource).collect(), bytes)
+    }
+
+    fn drain_all(&self) -> Vec<ID3D12Resource> {
+        self.drain_all_with_bytes().0
     }
 
     fn stats(&self) -> (usize, u64) {
@@ -1863,7 +1867,15 @@ impl Textures {
         let (rtds_gone, rtds_freed) = self.alias.take_trimmed_empties(min_age, keep_spare_per_bucket.min(1));
         gone.extend(rtds_gone);
         freed_bytes += rtds_freed;
-        let recycled_gone = self.recycle_sink.recycle.drain_all();
+        // Wave D3.4.1: gentle pre-cliff / warm-spare trims (`keep_spare_per_bucket > 0`, firing every 2 s above
+        // 5,570 MiB) must NOT wipe `CommittedRecycleCache` (3-tier `sweep()` handles `<= 5,920M` / `<= 6,048M` /
+        // `> 6,048M` limits); only zero-spare emergency trims (`keep_spare_per_bucket == 0`) drain it to 0 MiB.
+        let (recycled_gone, recycled_freed) = if keep_spare_per_bucket == 0 {
+            self.recycle_sink.recycle.drain_all_with_bytes()
+        } else {
+            (Vec::new(), 0)
+        };
+        freed_bytes += recycled_freed;
         let freed_count = gone.len() as u32 + recycled_gone.len() as u32;
         if let Some(drops) = &self.drops {
             drops.release_heaps(gone);
@@ -4078,8 +4090,14 @@ mod tests {
             }
             assert_eq!(all.recycle_sink.recycle.stats().0, 1);
 
-            // 3. `trim_empties` must drain cache cleanly to 0 MiB.
-            all.trim_empties(Duration::ZERO, 0);
+            // 3. Gentle pre-cliff `trim_empties(_, 1)` MUST preserve parked film RTs; emergency `trim_empties(_, 0)`
+            //    drains cache cleanly to 0 MiB and reports reclaimed bytes!
+            let (n_gentle, _) = all.trim_empties(Duration::ZERO, 1);
+            assert_eq!(n_gentle, 0, "gentle keep_spare=1 pre-cliff trim must preserve parked recycle entries");
+            assert_eq!(all.recycle_sink.recycle.stats().0, 1);
+            let (n_emerg, b_emerg) = all.trim_empties(Duration::ZERO, 0);
+            assert_eq!(n_emerg, 1, "emergency keep_spare=0 trim must drain parked recycle entry");
+            assert!(b_emerg >= RECYCLE_MIN_BYTES);
             assert_eq!(all.recycle_sink.recycle.stats(), (0, 0));
 
             // 4. Non-retired `Tex` dropped directly without passing `FRAMES=6` retirement MUST NEVER park!

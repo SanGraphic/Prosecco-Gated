@@ -1,4 +1,4 @@
-//! Wave D3.7 (`v7.0.34-gated-d3.7`): Assembly-verified RAGE sub-pass overrides for
+//! Wave D3.7 / V4.1: Assembly-verified RAGE sub-pass overrides for
 //! retail build `b99f876b` (`Prosecco-Native-V7.exe`).
 //!
 //! Covers four direct RAGE data-table knobs that sit below the `0x6F8` `CSettings`
@@ -199,7 +199,7 @@ pub(super) fn install(build: &str, base: usize) {
     let highlights = HIGHLIGHTS_OPT.load(Relaxed);
     let clouds = CLOUD_SHADOWS_OPT.load(Relaxed);
     tracing::info!(
-        version = "v7.0.34-gated-d3.7",
+        version = option_env!("TEQUILA_BUILD_ID").unwrap_or("v7.0.35-gated-v4.1"),
         gi_resolution = gi_res,
         full_res_reflections = full_refl,
         highlights_in_reflections = highlights,

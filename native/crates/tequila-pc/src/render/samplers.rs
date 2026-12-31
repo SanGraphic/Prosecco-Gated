@@ -55,7 +55,9 @@ impl Samplers {
             let u = UNTOUCHED.load(Relaxed);
             let total = w + c + u;
             if total >= 16 && total.is_power_of_two() {
-                tracing::info!("aniso_smart: 16x_world={w} 8x_clamped={c} untouched={u}");
+                let world_x = self.finer.samples;
+                let clamp_x = world_x.min(8);
+                tracing::info!("aniso_smart: world_{world_x}x={w} clamped_{clamp_x}x={c} untouched={u}");
             }
         }
         // SAFETY: 52 bytes of numbers.

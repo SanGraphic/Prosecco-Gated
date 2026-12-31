@@ -2124,21 +2124,24 @@ mod d29_tests {
 
     #[test]
     fn wave_d29_hf29_smart_refit_period_and_killswitch() {
-        // 1. Wave D3.5 default (`fast_trace=true`): strips ALLOW_COMPACTION & promotes `FAST_BUILD -> FAST_TRACE` (`0xb -> 0x5` / `0x25`).
-        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, false, true, true), 0x5);
-        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, true, true, true), 0x25);
-        // 2. `PROSECCO_HF29_FAST_TRACE=0` (`fast_trace=false`): keeps `0xb -> 0x9` / `0x29`.
+        // 1. Wave V4.1 default (`fast_trace=false`, opt-in OFF): keeps NVIDIA DXR dynamic `0xb -> 0x9` / `0x29`.
+        assert!(!rays::hf29_fast_trace_from(None));
         assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, false, true, false), 0x9);
         assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, true, true, false), 0x29);
+        // 2. Opt-in `PROSECCO_HF29_FAST_TRACE=1` (`fast_trace=true`): promotes `0xb -> 0x5` / `0x25`.
+        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, false, true, true), 0x5);
+        assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, true, true, true), 0x25);
         // 3. Kill-switch (`PROSECCO_HF29_SMART_REFIT=0` -> smart=false) reverts 100% to D2.8 (`0xb` / `0x29`).
         assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, false, false, true), 0xb);
         assert_eq!(rays::hf29_smart_flags_with(true, 1, 0xb, true, false, true), 0x29);
 
         let sizes = [8192, 4097, 1536];
-        let period = 16u16;
-        // 4. Refits 1..=16 succeed with `again = true` and update scratch, 17th forces clean full rebuild (`again = false`).
+        let period = rays::hf29_refit_period_for(5200 << 20, 5920 << 20, None);
+        assert_eq!(period, 64);
+        assert_eq!(rays::hf29_refit_period_for(5800 << 20, 5920 << 20, None), 128);
+        // 4. Refits 1..=64 succeed with `again = true` and update scratch, 65th forces clean full rebuild (`again = false`).
         let mut streak = 0u16;
-        for step in 1..=16 {
+        for step in 1..=period {
             assert_eq!(
                 hf29_smart_plan(true, true, true, true, false, streak, period, 8192, sizes),
                 Ok((true, 1536)),
@@ -2146,11 +2149,11 @@ mod d29_tests {
             );
             streak += 1;
         }
-        assert_eq!(streak, 16);
+        assert_eq!(streak, period);
         assert_eq!(
             hf29_smart_plan(true, true, true, true, false, streak, period, 8192, sizes),
             Ok((false, 4352)),
-            "17th update must trigger periodic clean full rebuild"
+            "65th update must trigger periodic clean full rebuild"
         );
 
         // 4. Topology mismatch forces clean full rebuild even at streak=0.

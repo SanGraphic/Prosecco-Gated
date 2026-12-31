@@ -249,8 +249,8 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             _ => None,
         },
         Target::Ours(Ours::WakeDistance) => match word.as_str() {
-            "64m" | "64" | "-1" => Some(-1.0),
-            "128m" | "128" | "0" => Some(0.0),
+            // Retail RAGE `0x5b83070` only handles `0..=5` for `+0x60c`; legacy `64m`/`-1` safely clamps to `128m` (`0.0`).
+            "64m" | "64" | "-1" | "128m" | "128" | "0" => Some(0.0),
             "192m" | "192" | "1" => Some(1.0),
             "256m" | "256" | "2" => Some(2.0),
             "256m ultra" | "256m_ultra" | "ultra" | "3" => Some(3.0),
@@ -343,6 +343,13 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         }
         match choice(o.def, e.value) {
             Some(pick) => o.pick = pick,
+            // Wave V4.1 migration guard: legacy `wake_distance = 64m` (or `-1`) from V4 settings.ini safely clamps to `128m` (`0`).
+            None if o.def.target == Target::Ours(Ours::WakeDistance)
+                && matches!(e.value.trim().to_ascii_lowercase().as_str(), "64m" | "64" | "-1") =>
+            {
+                o.pick = Some(0);
+                tracing::warn!("settings: {at}: wake_distance = {} is unsupported by retail RAGE (+0x60c >= 0); clamped safely to 128m", e.value);
+            }
             // (`#` begins a comment here, so `adapter = #2` reads as nothing, too: the start reads that key by itself.)
             None if e.key == "adapter" && e.value.trim().is_empty() => o.pick = None,
             None if anothers_value(e.key, e.value) => {
@@ -1087,9 +1094,14 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
                     "sync_interval" => vsync_override,
                     "directional_shadow_quality" => sun_res_override,
                     "alpha_transmission" => glass_blur_override,
-                    "water_tessellation_quality" => wake_dist_override,
+                    "water_tessellation_quality" => wake_dist_override.map(|v| v.clamp(0.0, 3.0)),
                     _ => None,
                 }
+            };
+            let requested = if o.def.key == "water_tessellation_quality" {
+                requested.map(|v| v.clamp(0.0, 3.0))
+            } else {
+                requested
             };
             let now = counts(o.def.key, requested, own).or_else(|| at_distance(o.def.key, own, scale?));
             if let Some(v) = now {
@@ -1256,9 +1268,14 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
                 "sync_interval" => vsync_override,
                 "directional_shadow_quality" => sun_res_override,
                 "alpha_transmission" => glass_blur_override,
-                "water_tessellation_quality" => wake_dist_override,
+                "water_tessellation_quality" => wake_dist_override.map(|v| v.clamp(0.0, 3.0)),
                 _ => None,
             }
+        };
+        let requested = if key == "water_tessellation_quality" {
+            requested.map(|v| v.clamp(0.0, 3.0))
+        } else {
+            requested
         };
         let v = counts(key, requested, own).or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
         // SAFETY: by contract.
@@ -1650,7 +1667,8 @@ mod tests {
             ("rt_denoiser_quality", "raw", Some(3.0)),
             ("glass_blur_refraction", "off", Some(0.0)),
             ("glass_blur_refraction", "high", Some(2.0)),
-            ("wake_distance", "64m", Some(-1.0)),
+            ("wake_distance", "64m", Some(0.0)),
+            ("wake_distance", "-1", Some(0.0)),
             ("wake_distance", "128m", Some(0.0)),
             ("wake_distance", "256m ultra", Some(3.0)),
         ];
@@ -1661,7 +1679,8 @@ mod tests {
 
     #[test]
     fn wave_d37_block_bridged_knobs_write_exact_retail_csettings_fields() {
-        let mut all = opts("sun_shadow_resolution = 1536\nglass_blur_refraction = low\nwake_distance = 64m\n");
+        // Legacy `wake_distance = 64m` in settings.ini MUST migrate safely to `128m` (`0.0`) and never write `-1.0` to `+0x60C`!
+        let all = opts("sun_shadow_resolution = 1536\nglass_blur_refraction = low\nwake_distance = 64m\n");
         let mut bytes = vec![0u8; BLOCK_SIZE];
         let block = Block(bytes.as_mut_ptr());
         // Seed Series S defaults: 0x4A0=1 (1280), 0x4F4=2 (high), 0x60C=0 (128m).
@@ -1682,12 +1701,12 @@ mod tests {
             applying(&mut s, block);
             assert_eq!(block.get(0x4A0, Kind::I32), 0.0, "1536 must map to retail tier 0");
             assert_eq!(block.get(0x4F4, Kind::I32), 0.0, "glass blur low must map to 0");
-            assert_eq!(block.get(0x60C, Kind::I32), -1.0, "wake 64m must map to -1");
+            assert_eq!(block.get(0x60C, Kind::I32), 0.0, "legacy wake 64m must clamp safely to 0 (128m), never -1");
         }
         // Live update via changing(): switch to 4096 / high / 256m ultra.
         opt(&mut s.opts, "sun_shadow_resolution").select(Some(3)); // 4096 -> 3.0
         opt(&mut s.opts, "glass_blur_refraction").select(Some(1)); // high -> 2.0
-        opt(&mut s.opts, "wake_distance").select(Some(4));         // 256m ultra -> 3.0
+        opt(&mut s.opts, "wake_distance").select(Some(3));         // 256m ultra -> 3.0
         s.changed = vec!["directional_shadow_quality", "alpha_transmission", "water_tessellation_quality"];
         unsafe {
             changing(&mut s, block);

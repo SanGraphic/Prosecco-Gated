@@ -239,7 +239,7 @@ pub enum Ours {
     RtDenoiserQuality,
     /// Honest 2-tier glass blur & refraction (`0` low/blur off, `2` high/blur on -> `0x4F4`).
     GlassBlurRefraction,
-    /// Water wake & tessellation distance (`-1` 64m, `0` 128m, `1` 192m, `2` 256m, `3` 256m ultra).
+    /// Water wake & tessellation distance (`0` 128m default, `1` 192m, `2` 256m, `3` 256m ultra; RAGE `+0x60c` requires `>= 0`).
     WakeDistance,
 }
 
@@ -2544,7 +2544,7 @@ pub const SETTINGS: &[Setting] = &[
     ours(
         "gi_update_rate",
         "GI update rate",
-        "Radiance cache GI probe refresh rate (every frame, 50%, 25%, or fast).",
+        "GI probe refresh (default=Series S; 50%/25%=faster; fast=+50% GI).",
         Ours::GiUpdateRate,
         &[c("every frame", 0.0), c("reduced 50%", 1.0), c("reduced 25%", 2.0), c("fast", 3.0)],
         When::Now,
@@ -2598,9 +2598,9 @@ pub const SETTINGS: &[Setting] = &[
     ours(
         "wake_distance",
         "Wake distance",
-        "Water wake & tessellation distance (64m / 128m default / 192m / 256m).",
+        "Water wake & tessellation distance (128m default / 192m / 256m).",
         Ours::WakeDistance,
-        &[c("64m", -1.0), c("128m", 0.0), c("192m", 1.0), c("256m", 2.0), c("256m ultra", 3.0)],
+        &[c("128m", 0.0), c("192m", 1.0), c("256m", 2.0), c("256m ultra", 3.0)],
         When::Now,
         Some("LARP_WAKE_DISTANCE"),
     ),
@@ -2831,8 +2831,9 @@ mod tests {
         // 8. Glass blur (strictly 2-tier 0 / 2).
         let glass: Vec<_> = find("glass_blur_refraction").choices.iter().map(|c| (c.text, c.value)).collect();
         assert_eq!(glass, vec![("low", 0.0), ("high", 2.0)]);
-        // 9. Wake distance (-1..=3).
+        // 9. Wake distance (0..=3; retail RAGE +0x60c switch 0x5b83070 crashes on negative values).
         let wake: Vec<_> = find("wake_distance").choices.iter().map(|c| (c.text, c.value)).collect();
-        assert_eq!(wake, vec![("64m", -1.0), ("128m", 0.0), ("192m", 1.0), ("256m", 2.0), ("256m ultra", 3.0)]);
+        assert_eq!(wake, vec![("128m", 0.0), ("192m", 1.0), ("256m", 2.0), ("256m ultra", 3.0)]);
+        assert!(wake.iter().all(|(_, v)| *v >= 0.0));
     }
 }

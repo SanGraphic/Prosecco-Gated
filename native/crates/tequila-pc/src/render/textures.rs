@@ -145,9 +145,12 @@ const COLD_RTDS_MAX_DEMOTE_PER_SWEEP: usize = 8;
 /// - Severe over-physical (`> +128 MiB`, i.e. `> 6,048 MiB` on 6 GB): immediate async drain to `0 MiB`.
 const RECYCLE_MIN_BYTES: u64 = 1 << 20;
 const RECYCLE_MAX_BYTES_ONE: u64 = 16 << 20;
-const RECYCLE_CAP_ENTRIES: usize = 6;
-const RECYCLE_CAP_BYTES: u64 = 32 << 20;
-const RECYCLE_MAX_PER_KEY: usize = 3;
+/// Wave V4.1: healthy-VRAM cap bumped `32 -> 36 MiB` and `max_per_key 3 -> 4` so RAGE's quad-buffered
+/// `1920x1088` film RT chain (`4 × ~8.5 MiB = 34 MiB`) parks without mutual eviction; over-physical caps
+/// remain strictly `20 MiB / 2` entries and `> +128 MiB` immediately drains to `0 MiB`.
+const RECYCLE_CAP_ENTRIES: usize = 8;
+const RECYCLE_CAP_BYTES: u64 = 36 << 20;
+const RECYCLE_MAX_PER_KEY: usize = 4;
 const RECYCLE_TTL_FRAMES: u64 = 3600;
 const RECYCLE_CAP_ENTRIES_OVER: usize = 2;
 const RECYCLE_CAP_BYTES_OVER: u64 = 20 << 20;
@@ -4151,6 +4154,42 @@ mod tests {
             assert_eq!(ev_severe.len(), 2, "severe over-phys (> 128 MiB) must immediately drain all parked RTs");
             assert_eq!(all.recycle_sink.recycle.stats(), (0, 0));
             drop(ev_severe);
+
+            // 7. Wave V4.1 quad-buffered `1920x1088` film RT chain: under healthy VRAM (`<= physical`),
+            //    ALL 4 buffers (`4 x ~8.5 MiB <= 36 MiB`) MUST park and hit without mutual eviction!
+            let mut quad_raws = Vec::with_capacity(4);
+            let mut quad = Vec::with_capacity(4);
+            for i in 0..4usize {
+                let t = all.of(0xD320_0020 + i, &rt_8m).expect("quad film rt");
+                quad_raws.push(t.resource.as_raw() as usize);
+                quad.push(t);
+            }
+            drop(quad);
+            for i in 0..4usize {
+                all.let_go(0xD320_0020 + i, 0);
+            }
+            for _ in 0..FRAMES {
+                all.frame();
+            }
+            assert_eq!(all.recycle_sink.recycle.stats().0, 4, "V4.1 healthy cap (36 MiB / 4 per key) must park all 4 quad-buffered 1920x1088 film RTs");
+            let mut quad_hits = Vec::with_capacity(4);
+            for i in 0..4usize {
+                let t = all.of(0xD320_0030 + i, &rt_8m).expect("quad film hit");
+                assert!(quad_raws.contains(&(t.resource.as_raw() as usize)), "quad film RT #{i} must hit parked handle");
+                quad_hits.push(t);
+            }
+            assert_eq!(all.recycle_sink.recycle.stats().0, 0);
+            drop(quad_hits);
+            for i in 0..4usize {
+                all.let_go(0xD320_0030 + i, 0);
+            }
+            for _ in 0..FRAMES {
+                all.frame();
+            }
+            let ev_trim = all.recycle_sink.recycle.sweep(all.current_frame(), 64 << 20);
+            assert_eq!(ev_trim.len(), 2, "mild over-phys sweep must cap quad chain back down to 2 entries");
+            assert_eq!(all.recycle_sink.recycle.stats().0, 2);
+            drop(ev_trim);
         } else {
             assert_eq!(all.recycle_sink.recycle.stats().0, 0, "LARP_PC_RTDS_RECYCLE=0 must park nothing");
         }

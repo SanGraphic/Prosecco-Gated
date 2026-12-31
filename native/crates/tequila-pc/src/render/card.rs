@@ -394,10 +394,12 @@ impl SpillGuard {
         // so trims at `5,924–6,048 MiB` reclaim idle `space`/`TexPool` heaps instead of hitting `files_mib=0` backoff.
         let multi_pool = strained;
         let severe = strained && used >= base.saturating_add(Self::SEVERE_MARGIN);
+        // Wave V4.1: preserve >= 3 warm `space` heaps (12 MiB) normally and >= 2 (8 MiB) even in severe
+        // overcommit so `space_slack` never drains to `0 MiB` ahead of a zone-transition buffer burst.
         let (min_age, keep_spare_per_kind, keep_spare_space) = if severe {
-            (Duration::from_millis(200), 0, 1)
+            (Duration::from_millis(200), 0, 2)
         } else {
-            (Duration::from_millis(500), 1, 2)
+            (Duration::from_millis(500), 1, 3)
         };
         Some(TrimPlan { trim_number: self.trims, min_age, keep_spare_per_kind, multi_pool, keep_spare_space })
     }
@@ -423,7 +425,10 @@ static SPILL_GUARD: Mutex<SpillGuard> = Mutex::new(SpillGuard::new());
 static PRE_CLIFF_POLLS: AtomicU32 = AtomicU32::new(0);
 static PRE_CLIFF_TRIMS: AtomicU64 = AtomicU64::new(0);
 const PRE_CLIFF_CADENCE_POLLS: u32 = 40;
-const PRE_CLIFF_MIN_AGE: Duration = Duration::from_millis(1500);
+/// Wave V4.1: wait 2.5 s (up from 1.5 s) and preserve 3 warm `space` heaps (12 MiB) so pre-cliff trims
+/// never strip buffer headroom right before a zone-transition `CreateHeap` burst (`buffers 52.5 ms`).
+const PRE_CLIFF_MIN_AGE: Duration = Duration::from_millis(2500);
+const PRE_CLIFF_KEEP_SPARE_SPACE: usize = 3;
 
 pub(super) fn spill_trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -501,7 +506,7 @@ pub(super) fn look() {
                     if polls >= PRE_CLIFF_CADENCE_POLLS {
                         PRE_CLIFF_POLLS.store(0, Relaxed);
                         let (files_heaps, files_bytes) = super::files_card::trim_empties(PRE_CLIFF_MIN_AGE, 1);
-                        let (extra_heaps, extra_bytes) = super::hooks::trim_renderer_empties(PRE_CLIFF_MIN_AGE, 1, 2);
+                        let (extra_heaps, extra_bytes) = super::hooks::trim_renderer_empties(PRE_CLIFF_MIN_AGE, 1, PRE_CLIFF_KEEP_SPARE_SPACE);
                         let freed_bytes = files_bytes.saturating_add(extra_bytes);
                         if freed_bytes > 0 {
                             invalidate_look_cache();
@@ -971,7 +976,9 @@ mod tests {
             assert_eq!(g.observe(true, 5950 * MIB, room, phys, strained_ema, target), None);
         }
         let p1 = g.observe(true, 5950 * MIB, room, phys, strained_ema, target).expect("trim 1");
-        assert_eq!((p1.trim_number, p1.keep_spare_per_kind, p1.multi_pool, p1.keep_spare_space), (1, 1, true, 2));
+        assert_eq!((p1.trim_number, p1.keep_spare_per_kind, p1.multi_pool, p1.keep_spare_space), (1, 1, true, 3));
+        assert_eq!(PRE_CLIFF_MIN_AGE, Duration::from_millis(2500));
+        assert_eq!(PRE_CLIFF_KEEP_SPARE_SPACE, 3);
         // If trim freed 0 bytes, SpillGuard backs off immediately (doubled cooldown + +128 MiB threshold).
         g.record_result(5950 * MIB, strained_ema, 0);
         assert_eq!(g.cooldown_polls, SpillGuard::COOLDOWN_BASE * 2);
@@ -986,12 +993,12 @@ mod tests {
         }
         assert_eq!(g.trims, 1);
 
-        // 4. Severe physical overcommit (6250 MiB >= 5920 + 256) while strained -> multi_pool=true, keep_spare=0, space_spare=1!
+        // 4. Severe physical overcommit (6250 MiB >= 5920 + 256) while strained -> multi_pool=true, keep_spare=0, space_spare=2 (V4.1 floor)!
         for _ in 0..(SpillGuard::STREAK_STRAINED - 1) {
             assert_eq!(g.observe(true, 6250 * MIB, room, phys, strained_ema, target), None);
         }
         let p2 = g.observe(true, 6250 * MIB, room, phys, strained_ema, target).expect("trim 2");
-        assert_eq!((p2.trim_number, p2.keep_spare_per_kind, p2.multi_pool, p2.keep_spare_space), (2, 0, true, 1));
+        assert_eq!((p2.trim_number, p2.keep_spare_per_kind, p2.multi_pool, p2.keep_spare_space), (2, 0, true, 2));
         // Wave D2.7.4: freeing `16 MiB` (`>= MIN_EFFECTIVE_BYTES = 8 MiB`, e.g. 4 `space` heaps) with VRAM dropping
         // `>= 8 MiB` (`6250 -> 6234 MiB`) is credited as effective relief and relaxes backoff (no false `24 s` penalty)!
         g.record_result(6250 * MIB, strained_ema, 16 * MIB);

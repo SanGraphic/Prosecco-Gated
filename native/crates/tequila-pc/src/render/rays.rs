@@ -504,26 +504,58 @@ pub(super) fn smart_refit_on() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("PROSECCO_HF29_SMART_REFIT"))
 }
 
-/// Maximum consecutive `PERFORM_UPDATE` refits before a clean full rebuild resets BVH AABB bloat
-/// (`PROSECCO_HF29_REFIT_PERIOD`, Wave D3.5 default `16` = ~0.53 s at 30 FPS vs legacy `64` = 2.13 s,
-/// cutting AABB stretch 4x at Night while still eliminating ~94% of full BLAS rebuilds).
-pub(super) fn hf29_refit_period() -> u16 {
-    static PERIOD: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *PERIOD.get_or_init(|| {
+const HF29_REFIT_PERIOD_HEALTHY: u16 = 64;
+const HF29_REFIT_PERIOD_PRESSURE: u16 = 128;
+const HF29_PRESSURE_USED_BYTES: u64 = 5760 << 20;
+const HF29_PRESSURE_PHYS_MARGIN: u64 = 160 << 20;
+
+/// Resolves the dynamic HF29 refit period before a clean full rebuild resets BVH AABB bloat:
+/// - Explicit `PROSECCO_HF29_REFIT_PERIOD=<N>` override always wins verbatim.
+/// - Wave V4.1 default: `64` frames under healthy VRAM (matching D3.1's `0.90%` rebuild ratio) and
+///   `128` frames under cliff/over-physical pressure (`used >= 5,760 MiB` or `>= physical - 160 MiB`)
+///   to halve dynamic BLAS rebuild bandwidth when the 192 GB/s bus is tight.
+pub(super) fn hf29_refit_period_for(used: u64, physical: u64, env_override: Option<u16>) -> u16 {
+    if let Some(period) = env_override {
+        return period;
+    }
+    let cliff = used >= HF29_PRESSURE_USED_BYTES
+        || (physical > 0 && used >= physical.saturating_sub(HF29_PRESSURE_PHYS_MARGIN));
+    if cliff {
+        HF29_REFIT_PERIOD_PRESSURE
+    } else {
+        HF29_REFIT_PERIOD_HEALTHY
+    }
+}
+
+fn hf29_refit_period_env() -> Option<u16> {
+    static ENV: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
         std::env::var("PROSECCO_HF29_REFIT_PERIOD")
             .ok()
             .and_then(|v| v.trim().parse::<u16>().ok())
-            .unwrap_or(16)
     })
 }
 
-/// Kill switch for Wave D3.5 high-SAH `PREFER_FAST_TRACE` dynamic BLAS builds under HF29 smart safe-refit
-/// (`PROSECCO_HF29_FAST_TRACE=0` reverts `0xb -> 0x5/0x25` back to `0x9/0x29` `PREFER_FAST_BUILD`).
-/// Live RTX 4050 prebuild measurements show `0x5` adds only `+0.2–0.7%` VRAM and `+0%` build scratch while
-/// constructing a higher-SAH BVH tree and hierarchical refit for faster Nighttime RT ray traversal.
+/// Live VRAM-pressure-adaptive maximum consecutive `PERFORM_UPDATE` refits before a clean full rebuild.
+pub(super) fn hf29_refit_period() -> u16 {
+    let env_override = hf29_refit_period_env();
+    if let Some(period) = env_override {
+        return period;
+    }
+    let snap = super::card::local_vram_snapshot();
+    hf29_refit_period_for(snap.used, snap.physical, None)
+}
+
+/// Opt-in switch for `PREFER_FAST_TRACE` dynamic BLAS builds under HF29 smart safe-refit
+/// (`PROSECCO_HF29_FAST_TRACE=1` enables `0x5/0x25`; Wave V4.1 defaults OFF -> `0x9/0x29` `PREFER_FAST_BUILD`,
+/// matching NVIDIA DXR guidance for dynamic BLASes and eliminating D3.5–V4's `-1.3..-2.5 FPS` `>5.85G` regression).
+pub(super) fn hf29_fast_trace_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 pub(super) fn hf29_fast_trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::dlss_inputs::says("PROSECCO_HF29_FAST_TRACE"))
+    *ON.get_or_init(|| hf29_fast_trace_from(std::env::var("PROSECCO_HF29_FAST_TRACE").ok().as_deref()))
 }
 
 /// Kill switch for static `of_file` BLAS auto-compaction and geometry-key dedup (`PROSECCO_STATIC_BLAS_COMPACT=0` disables).
@@ -1110,11 +1142,12 @@ impl Rays {
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
         tracing::info!(
-            "V72_HF29 direct BLAS rebuild guard nvidia={nvidia}, enabled={}, smart_refit={}, fast_trace={}, refit_period={}, requested_flags=0xb, ib_cache_cap={} MiB, ib_cache_on={}",
+            "V72_HF29 direct BLAS rebuild guard nvidia={nvidia}, enabled={}, smart_refit={}, fast_trace={}, refit_period={}, refit_period_pressure={}, requested_flags=0xb, ib_cache_cap={} MiB, ib_cache_on={}",
             hf29_on(),
             smart_refit_on(),
             hf29_fast_trace_on(),
             hf29_refit_period(),
+            hf29_refit_period_env().unwrap_or(HF29_REFIT_PERIOD_PRESSURE),
             ib_cache_limit >> 20,
             cache_ib_on()
         );
@@ -1160,8 +1193,8 @@ impl Rays {
     }
 
     /// Keep the prior NVIDIA driver workaround for any remaining refits, stripping `ALLOW_COMPACTION`
-    /// at initial build time under smart safe-refit (`0xb -> 0x5` with `FAST_TRACE` default, or `0x9` when
-    /// `PROSECCO_HF29_FAST_TRACE=0`).
+    /// at initial build time under smart safe-refit (`0xb -> 0x9` `FAST_BUILD` by default, or `0x5` when
+    /// opt-in `PROSECCO_HF29_FAST_TRACE=1`).
     pub(super) fn submitted_flags(&self, of: &Inputs, again: bool) -> u32 {
         let wanted = of.wanted();
         if hf29_on() && smart_refit_on() {
@@ -1855,10 +1888,10 @@ fn hf29_flags(nvidia: bool, _kind: u32, flags: u32, again: bool) -> u32 {
     (flags & !mask) | PERFORM_UPDATE
 }
 
-/// Wave D2.9 / D3.5 smart safe-refit flags: strips `ALLOW_COMPACTION` at initial build time and on refit
-/// for the NVIDIA guarded `0xb` class. When `fast_trace` is enabled (Wave D3.5 default ON), promotes
-/// `FAST_BUILD -> FAST_TRACE` (`0xb -> 0x5` initial / `0x25` refit) for higher-SAH Nighttime ray traversal;
-/// when `fast_trace` is false (`PROSECCO_HF29_FAST_TRACE=0`), keeps `0x9` initial / `0x29` refit.
+/// Wave D2.9 / V4.1 smart safe-refit flags: strips `ALLOW_COMPACTION` at initial build time and on refit
+/// for the NVIDIA guarded `0xb` class. By default (`fast_trace=false`, NVIDIA DXR best practice for dynamic
+/// BLASes), keeps `0x9` initial / `0x29` refit (`ALLOW_UPDATE | FAST_BUILD`); when opt-in `fast_trace=true`
+/// (`PROSECCO_HF29_FAST_TRACE=1`), promotes `FAST_BUILD -> FAST_TRACE` (`0xb -> 0x5` initial / `0x25` refit).
 pub(super) fn hf29_smart_flags_with(nvidia: bool, kind: u32, flags: u32, again: bool, smart: bool, fast_trace: bool) -> u32 {
     if smart && hf29_target(nvidia, kind, flags) {
         let mut stripped = flags & !ALLOW_COMPACTION;

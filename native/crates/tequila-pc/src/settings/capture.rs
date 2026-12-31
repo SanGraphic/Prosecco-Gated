@@ -6,8 +6,9 @@
 //! frame-time overhead. Writes `<logs>/rage_cvar_capture.txt` and
 //! `<logs>/rage_cvar_capture.json`.
 //!
-//! Kill-switch: `LARP_DUMP_RAGE_CVARS=0` (or `off`/`false`/`no`) disables all
-//! capture work completely.
+//! Opt-in diagnostic capture: `LARP_DUMP_RAGE_CVARS=1` (or `on`/`true`/`yes`) enables
+//! capture; Wave V4.1 defaults this OFF so normal play pays strictly `0.00 ms` main-thread
+//! work and `0 B` capture disk I/O on boot and every live F10 edit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -173,16 +174,13 @@ static ENABLED: OnceLock<bool> = OnceLock::new();
 static CAPTURED: Mutex<Option<CaptureState>> = Mutex::new(None);
 static APPLY_SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// Whether live RAGE cvar/struct capture is enabled (default ON; `0`/`off`/`false`/`no` disables).
+/// Whether live RAGE cvar/struct capture is enabled (Wave V4.1 opt-in OFF by default; `1`/`on`/`true`/`yes` enables).
 pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| parse_enabled(std::env::var(ENV_VAR).ok().as_deref()))
 }
 
 fn parse_enabled(val: Option<&str>) -> bool {
-    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => false,
-        _ => true,
-    }
+    val.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// Resolves the output directory for `rage_cvar_capture.{txt,json}`:
@@ -1731,14 +1729,16 @@ mod tests {
 
     #[test]
     fn wave_d35_capture_kill_switch_disables_cleanly() {
-        assert!(parse_enabled(None));
-        assert!(parse_enabled(Some("")));
-        assert!(parse_enabled(Some("1")));
-        assert!(parse_enabled(Some("on")));
+        assert!(!parse_enabled(None));
+        assert!(!parse_enabled(Some("")));
         assert!(!parse_enabled(Some("0")));
         assert!(!parse_enabled(Some("off")));
         assert!(!parse_enabled(Some("FALSE")));
         assert!(!parse_enabled(Some("no")));
+        assert!(parse_enabled(Some("1")));
+        assert!(parse_enabled(Some("on")));
+        assert!(parse_enabled(Some("TRUE")));
+        assert!(parse_enabled(Some("yes")));
     }
 
     #[test]

@@ -343,7 +343,6 @@ fn cost_mib(key: &str, raw_value: &str, resolution: [u32; 2]) -> Option<i32> {
             Some(if on { (115.0 * res_scale).round() as i32 } else { 0 })
         }
         "wake_distance" => match eff {
-            "64m" => Some(-12),
             "128m" => Some(0),
             "192m" => Some(18),
             "256m" => Some(42),
@@ -641,7 +640,8 @@ mod tests {
         assert_eq!(delta_mib("sun_shadow_resolution", "1280", "1536", r1080), Some(34));
         assert_eq!(delta_mib("cloud_shadows", "512", "1536", r1080), Some(44));
         assert_eq!(delta_mib("full_res_reflections", "off", "on", r1080), Some(115));
-        assert_eq!(delta_mib("wake_distance", "128m", "64m", r1080), Some(-12));
+        assert_eq!(delta_mib("wake_distance", "128m", "64m", r1080), None);
+        assert_eq!(delta_mib("wake_distance", "128m", "192m", r1080), Some(18));
         assert_eq!(delta_mib("wake_distance", "128m", "256m", r1080), Some(42));
     }
 }

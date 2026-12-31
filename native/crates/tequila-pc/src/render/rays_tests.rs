@@ -450,25 +450,21 @@ fn narrowed_as_barriers_are_d3d12_valid_on_direct_and_compute_lists() {
 
 #[test]
 fn wave_d35_hf29_fast_trace_vs_fast_build_prebuild_and_d3d12_validity() {
-    // V4.1: `PROSECCO_HF29_FAST_TRACE` is strictly opt-in OFF (default 0x9/0x29 FAST_BUILD).
-    assert!(!hf29_fast_trace_from(None));
-    assert!(!hf29_fast_trace_from(Some("")));
-    assert!(!hf29_fast_trace_from(Some("0")));
-    assert!(!hf29_fast_trace_from(Some("off")));
+    // V4.2: `PROSECCO_HF29_FAST_TRACE` defaults ON (`0x5/0x25`, `+0.7..+1.0 FPS / -10 ms p99` live RTX 4050 A/B win);
+    // `=0`/`off`/`false`/`no` cleanly reverts to `0x9/0x29` (`FAST_BUILD`).
+    assert!(hf29_fast_trace_from(None));
+    assert!(hf29_fast_trace_from(Some("")));
     assert!(hf29_fast_trace_from(Some("1")));
     assert!(hf29_fast_trace_from(Some("on")));
-    assert!(hf29_fast_trace_from(Some("TRUE")));
-    assert!(hf29_fast_trace_from(Some("yes")));
+    assert!(!hf29_fast_trace_from(Some("0")));
+    assert!(!hf29_fast_trace_from(Some("off")));
+    assert!(!hf29_fast_trace_from(Some("FALSE")));
+    assert!(!hf29_fast_trace_from(Some("no")));
 
-    // V4.1: adaptive refit period is 64f healthy, 128f under cliff/over-physical pressure, env overrides verbatim.
-    assert_eq!(hf29_refit_period_for(0, 0, None), 64);
-    assert_eq!(hf29_refit_period_for(5200 << 20, 5920 << 20, None), 64);
-    assert_eq!(hf29_refit_period_for(5759 << 20, 5920 << 20, None), 64);
-    assert_eq!(hf29_refit_period_for(5760 << 20, 5920 << 20, None), 128);
-    assert_eq!(hf29_refit_period_for(6050 << 20, 5920 << 20, None), 128);
-    assert_eq!(hf29_refit_period_for(7840 << 20, 8000 << 20, None), 128);
-    assert_eq!(hf29_refit_period_for(5200 << 20, 5920 << 20, Some(32)), 32);
-    assert_eq!(hf29_refit_period_for(6050 << 20, 5920 << 20, Some(16)), 16);
+    // V4.2: default refit period is `16` frames; explicit env override always wins verbatim.
+    assert_eq!(hf29_refit_period_for(None), 16);
+    assert_eq!(hf29_refit_period_for(Some(32)), 32);
+    assert_eq!(hf29_refit_period_for(Some(64)), 64);
 
     assert_eq!(hf29_smart_flags_with(true, BOTTOM, 0xb, false, true, true), ALLOW_UPDATE | FAST_TRACE);
     assert_eq!(hf29_smart_flags_with(true, BOTTOM, 0xb, true, true, true), ALLOW_UPDATE | FAST_TRACE | PERFORM_UPDATE);

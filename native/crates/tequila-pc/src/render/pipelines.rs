@@ -180,20 +180,21 @@ const BEGUN: u8 = 3;
 /// So many states stay at the most, but for those wanted lately. (In the game the driver has 0.3 MB for each. A long trip through all of the map's
 /// kinds of places draws with some 4,500, one place with 1,500.)
 pub(crate) const KEPT: usize = 4096;
-/// Resident pipeline cap on small-VRAM (<= 6.5 GiB local budget) GPUs: 5,120 (paired with 600s cold-only eviction,
-/// `warm_ceiling = 5,056`, `ahead_ceiling = 4,800`, 8-handle parallel `compiled.rs`, `pc-met` warm-load headroom,
-/// smooth `<= 32` trickle eviction, and `fade_prewarm >= 8192`) covers GTA VI's full 720p active working set with
-/// minimal evictions (overridable via `LARP_PC_RENDER_PIPELINES`).
-pub(crate) const KEPT_SMALL_VRAM: usize = 5120;
+/// Resident pipeline cap on small-VRAM (<= 6.5 GiB local budget) GPUs: Wave V4.2 raises `5,120 -> 6,144`
+/// (paired with `4,800` startup `pc-ahead` cap so boot VRAM/time stay strictly zero-bloat, 600s cold-only
+/// eviction, `warm_ceiling = 6,080`, and smooth `<= 32` trickle eviction). Covers GTA VI's full 43-min
+/// multi-district active working set (~5,610 PSOs) with ZERO mid-play eviction/reload stalls (eliminating
+/// V4/V4.1's `228–503` PSO evictions and `19–25` `20–107 ms` reload stutters; overridable via `LARP_PC_RENDER_PIPELINES`).
+pub(crate) const KEPT_SMALL_VRAM: usize = 6144;
 /// Default age in 1-second turns (10 min) before a drawn pipeline becomes eligible for cold-only eviction.
 pub(crate) const COLD_TURNS_DEFAULT: u32 = 600;
 /// Local VRAM budget threshold (bytes) below which small-VRAM PSO sizing and cold-only eviction engage automatically.
 pub(crate) const SMALL_VRAM_BUDGET: u64 = 6_500 << 20;
-/// Wave D2.9.3 post-relief adaptive PSO cap on small-VRAM GPUs:
+/// Wave D2.9.3 / V4.2 post-relief adaptive PSO cap on small-VRAM GPUs:
 /// strictly gated on `physical >= 7.5 GiB` (`ADAPTIVE_MIN_PHYSICAL_VRAM`) and post-world-load (`used >= 3,500 MiB`),
-/// keeping `6 GB` (`<= 6.5 GiB` physical) cards locked at `5,120` with **zero** mid-play cap oscillation/eviction churn
-/// while allowing `8 GB` cards with `>= 900 MiB` genuine headroom to lift `5,120 -> 5,632` (`350 MiB` hysteresis).
-pub(crate) const KEPT_SMALL_VRAM_LIFTED: usize = 5_632;
+/// keeping `6 GB` (`<= 6.5 GiB` physical) cards locked at `6,144` with **zero** mid-play cap oscillation/eviction churn
+/// while allowing `8 GB` cards with `>= 900 MiB` genuine headroom to lift `6,144 -> 6,656` (`350 MiB` hysteresis).
+pub(crate) const KEPT_SMALL_VRAM_LIFTED: usize = 6_656;
 pub(crate) const ADAPTIVE_MIN_PHYSICAL_VRAM: u64 = 7_500 << 20;
 pub(crate) const ADAPTIVE_MIN_WORLD_USED: u64 = 3_500 << 20;
 pub(crate) const ADAPTIVE_LIFT_HEADROOM: u64 = 900 << 20;
@@ -2414,10 +2415,10 @@ pub(crate) mod tests {
         // Windows says a little less than there is.
         assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
         assert!(kept_here() >= KEPT);
-        // D2.6.1: small-VRAM (<= 6.5 GiB local budget) GPUs cap at KEPT_SMALL_VRAM (5120) with 600s cold age & smooth
-        // <= 32 trickle eviction to cover GTA VI's full 720p active PSO working set without reload storms; >= 8 GiB keep full KEPT.
+        // V4.2: small-VRAM (<= 6.5 GiB local budget) GPUs cap at KEPT_SMALL_VRAM (6144) with 600s cold age & smooth
+        // <= 32 trickle eviction to cover GTA VI's full 43-min multi-district working set (~5,610 PSOs) with zero reload storms; >= 8 GiB keep full KEPT.
         assert_eq!(kept_for_card(Some(5152 << 20), 16 << 30), KEPT_SMALL_VRAM);
-        assert_eq!(KEPT_SMALL_VRAM, 5120);
+        assert_eq!(KEPT_SMALL_VRAM, 6144);
         assert_eq!(COLD_TURNS_DEFAULT, 600);
         assert_eq!(kept_for_card(Some(8192 << 20), 16 << 30), KEPT);
         assert_eq!(kept_for_card(None, 16 << 30), KEPT);

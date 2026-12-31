@@ -199,7 +199,7 @@ pub(super) fn install(build: &str, base: usize) {
     let highlights = HIGHLIGHTS_OPT.load(Relaxed);
     let clouds = CLOUD_SHADOWS_OPT.load(Relaxed);
     tracing::info!(
-        version = option_env!("TEQUILA_BUILD_ID").unwrap_or("v7.0.35-gated-v4.1"),
+        version = option_env!("TEQUILA_BUILD_ID").unwrap_or("v7.0.36-gated-v4.2"),
         gi_resolution = gi_res,
         full_res_reflections = full_refl,
         highlights_in_reflections = highlights,
@@ -298,7 +298,9 @@ unsafe fn apply_rt_table_at(base: usize) -> u32 {
     for (i, s) in stock.iter().enumerate() {
         let row = RT_TABLE_RVA + i * RT_ROW_STRIDE;
         unsafe {
-            if gi_opt != UNSET_U8 {
+            // Wave V4.2: `gi_opt == 1` (`medium`) is Series S stock — preserve stock rows (especially Row 0 Q0
+            // `mult=2, clipmaps=3`) untouched instead of upgrading Q0 upward; only override on Low (0) / High (2) / Ultra (3).
+            if gi_opt != UNSET_U8 && gi_opt != 1 {
                 let (spacing, mult, scale, clipmaps) = gi_resolution_params(gi_opt);
                 changes += u32::from(write_v(base, row + OFF_PROBE_SPACING, spacing));
                 changes += u32::from(write_v(base, row + OFF_PROBE_MULT, mult));
@@ -308,6 +310,12 @@ unsafe fn apply_rt_table_at(base: usize) -> u32 {
                 if !atlas_32_allowed {
                     changes += u32::from(write_v(base, row + OFF_PROBE_ATLAS, 16i32));
                 }
+            } else if gi_opt == 1 {
+                changes += u32::from(write_v(base, row + OFF_PROBE_SPACING, s.spacing));
+                changes += u32::from(write_v(base, row + OFF_PROBE_MULT, s.mult));
+                changes += u32::from(write_v(base, row + OFF_PROBE_SCALE, s.scale));
+                changes += u32::from(write_v(base, row + OFF_CLIPMAPS, s.clipmaps));
+                changes += u32::from(write_v(base, row + OFF_PROBE_ATLAS, s.atlas));
             }
             if refl_opt != UNSET_U8 {
                 let shift = if refl_opt == 1 { 0i32 } else { 1i32 };
@@ -436,6 +444,11 @@ mod tests {
         install(super::super::image::BUILD, base);
         assert!(READY.load(Relaxed));
         assert_eq!(mem, orig, "Series S default must touch zero bytes");
+
+        // Wave V4.2: explicit `medium` (tier 1 = Series S stock) must also touch ZERO bytes (preserving Q0 row!).
+        set_gi_resolution(Some(1));
+        apply_rt_table();
+        assert_eq!(mem, orig, "explicit medium (Series S stock) must not overwrite Q0 or any stock row");
 
         // GI resolution Low (32/2/2.0/3c) + mirror-safe atlas=16 + Full-res reflections ON + Highlights ON.
         set_gi_resolution(Some(0));

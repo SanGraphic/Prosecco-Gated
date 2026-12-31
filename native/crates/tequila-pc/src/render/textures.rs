@@ -156,7 +156,12 @@ const RECYCLE_CAP_ENTRIES_OVER: usize = 2;
 const RECYCLE_CAP_BYTES_OVER: u64 = 20 << 20;
 const RECYCLE_MAX_PER_KEY_OVER: usize = 2;
 const RECYCLE_TTL_FRAMES_OVER: u64 = 1200;
+/// Sustained severe over-physical threshold (`> +128 MiB` for `RECYCLE_SEVERE_SWEEPS` consecutive sweeps,
+/// or immediate drain at `> +256 MiB`) so 1-frame transient cutscene spikes don't evict parked `1920x1088`
+/// film RTs seconds before playback.
 const RECYCLE_DRAIN_OVER_PHYS: u64 = 128 << 20;
+const RECYCLE_INSTANT_DRAIN_OVER_PHYS: u64 = 256 << 20;
+const RECYCLE_SEVERE_SWEEPS: u8 = 3;
 
 #[inline]
 fn cold_rtds_idle_frames(phys_overflow_bytes: u64) -> u64 {
@@ -1477,6 +1482,7 @@ struct RecycledEntry {
 struct RecycleInner {
     entries: VecDeque<RecycledEntry>,
     total_bytes: u64,
+    severe_streak: u8,
 }
 
 /// Bounded FIFO/MRU cache for GPU-retired (`FRAMES = 6`, `Arc::strong_count == 1`, `COMMON` layout)
@@ -1545,9 +1551,23 @@ impl CommittedRecycleCache {
     }
 
     fn sweep(&self, frame: u64, phys_overflow_bytes: u64) -> Vec<ID3D12Resource> {
-        let (max_entries, max_bytes, ttl, _) = Self::limits(phys_overflow_bytes);
         let mut evicted = Vec::new();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (max_entries, max_bytes, ttl, _) = if phys_overflow_bytes > RECYCLE_INSTANT_DRAIN_OVER_PHYS {
+            inner.severe_streak = RECYCLE_SEVERE_SWEEPS;
+            (0, 0, 0, 0)
+        } else if phys_overflow_bytes > RECYCLE_DRAIN_OVER_PHYS {
+            inner.severe_streak = inner.severe_streak.saturating_add(1);
+            if inner.severe_streak >= RECYCLE_SEVERE_SWEEPS {
+                (0, 0, 0, 0)
+            } else {
+                // Transient 1–2 sweep spike: cap to 2 entries (20 MiB) instead of nuking film RTs before cutscene playback.
+                (RECYCLE_CAP_ENTRIES_OVER, RECYCLE_CAP_BYTES_OVER, RECYCLE_TTL_FRAMES_OVER, RECYCLE_MAX_PER_KEY_OVER)
+            }
+        } else {
+            inner.severe_streak = 0;
+            Self::limits(phys_overflow_bytes)
+        };
         if inner.entries.is_empty() {
             return evicted;
         }
@@ -4149,13 +4169,17 @@ mod tests {
                 all.frame();
             }
             assert_eq!(all.recycle_sink.recycle.stats().0, 2);
-            // Severe over-phys (`> 128 MiB`) MUST immediately drain cache to `0 MiB`!
-            let ev_severe = all.recycle_sink.recycle.sweep(all.current_frame(), RECYCLE_DRAIN_OVER_PHYS + (1 << 20));
-            assert_eq!(ev_severe.len(), 2, "severe over-phys (> 128 MiB) must immediately drain all parked RTs");
+            // Wave V4.2 severe over-phys (`> 128 MiB`) hysteresis: 1st & 2nd transient sweeps keep up to 2 film RTs,
+            // 3rd consecutive severe sweep drains to `0 MiB` cleanly (and `> 256 MiB` drains immediately)!
+            let sev = RECYCLE_DRAIN_OVER_PHYS + (1 << 20);
+            assert!(all.recycle_sink.recycle.sweep(all.current_frame(), sev).is_empty(), "1st transient severe sweep must keep 2 parked film RTs");
+            assert!(all.recycle_sink.recycle.sweep(all.current_frame(), sev).is_empty(), "2nd transient severe sweep must keep 2 parked film RTs");
+            let ev_severe = all.recycle_sink.recycle.sweep(all.current_frame(), sev);
+            assert_eq!(ev_severe.len(), 2, "3rd consecutive severe over-phys (> 128 MiB) sweep must drain all parked RTs");
             assert_eq!(all.recycle_sink.recycle.stats(), (0, 0));
             drop(ev_severe);
 
-            // 7. Wave V4.1 quad-buffered `1920x1088` film RT chain: under healthy VRAM (`<= physical`),
+            // 7. Wave V4.1/V4.2 quad-buffered `1920x1088` film RT chain: under healthy VRAM (`<= physical`),
             //    ALL 4 buffers (`4 x ~8.5 MiB <= 36 MiB`) MUST park and hit without mutual eviction!
             let mut quad_raws = Vec::with_capacity(4);
             let mut quad = Vec::with_capacity(4);
@@ -4190,6 +4214,11 @@ mod tests {
             assert_eq!(ev_trim.len(), 2, "mild over-phys sweep must cap quad chain back down to 2 entries");
             assert_eq!(all.recycle_sink.recycle.stats().0, 2);
             drop(ev_trim);
+            // Extreme over-phys (`> 256 MiB`) drains immediately on 1st sweep!
+            let ev_instant = all.recycle_sink.recycle.sweep(all.current_frame(), RECYCLE_INSTANT_DRAIN_OVER_PHYS + (1 << 20));
+            assert_eq!(ev_instant.len(), 2, "> 256 MiB extreme over-phys must drain immediately");
+            assert_eq!(all.recycle_sink.recycle.stats(), (0, 0));
+            drop(ev_instant);
         } else {
             assert_eq!(all.recycle_sink.recycle.stats().0, 0, "LARP_PC_RTDS_RECYCLE=0 must park nothing");
         }

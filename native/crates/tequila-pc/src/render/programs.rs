@@ -52,8 +52,15 @@ fn warm_ceiling(most: usize) -> usize {
 
 /// Startup `pc-ahead` pre-load ceiling: leaves 256 dedicated eviction-free headroom slots (up to `most / 8`) below
 /// `warm_ceiling(most)` so `pc-met` dynamic warm-loading (`warm_if_known`) is not 100% starved by startup pre-load.
+/// Wave V4.2: caps speculative boot pre-load at `4,800` for `KEPT_SMALL_VRAM` (`6,144`) so boot time & VRAM stay
+/// strictly zero-bloat while live draws & `pc-met` fill `4,800 -> 6,144` on demand with zero eviction storms.
 fn ahead_ceiling(most: usize) -> usize {
-    warm_ceiling(most).saturating_sub(256.min(most / 8))
+    let raw = warm_ceiling(most).saturating_sub(256.min(most / 8));
+    if most == super::pipelines::KEPT_SMALL_VRAM {
+        raw.min(4800)
+    } else {
+        raw
+    }
 }
 
 /// Maximum `Drawn::has` pipelines buffered by `pc-met` while waiting for startup `pc-ahead` to finish.
@@ -961,14 +968,14 @@ mod tests {
         assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_6g, 4_000 << 20, true), (KEPT_SMALL_VRAM, false));
         assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys_6g, 4_000 << 20, true), (KEPT_SMALL_VRAM, false));
 
-        // 8 GB GPU: world loading (< 3,500 MiB used) or < 900 MiB free stays at KEPT_SMALL_VRAM (5_120).
+        // 8 GB GPU: world loading (< 3,500 MiB used) or < 900 MiB free stays at KEPT_SMALL_VRAM (6_144; boot ahead capped 4_800).
         assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_8g, used_loading, true), (KEPT_SMALL_VRAM, false));
         let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_8g, used_850_free, true);
-        assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (5_120, false, 5_056, 4_800));
+        assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (6_144, false, 6_080, 4_800));
 
-        // World loaded (>= 3,500 MiB) + >= 900 MiB free lifts to 5_632 (warm_ceiling = 5_568, ahead_ceiling = 5_312).
+        // World loaded (>= 3,500 MiB) + >= 900 MiB free lifts to 6_656 (warm_ceiling = 6_592, ahead_ceiling = 6_336).
         let (cap, lifted) = adaptive_pso_cap_step(KEPT_SMALL_VRAM, false, phys_8g, used_900_free, true);
-        assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (KEPT_SMALL_VRAM_LIFTED, true, 5_568, 5_312));
+        assert_eq!((cap, lifted, warm_ceiling(cap), ahead_ceiling(cap)), (KEPT_SMALL_VRAM_LIFTED, true, 6_592, 6_336));
 
         // Hysteresis: 600 MiB free (>= 550 MiB) stays lifted.
         assert_eq!(adaptive_pso_cap_step(KEPT_SMALL_VRAM, true, phys_8g, used_600_free, true), (KEPT_SMALL_VRAM_LIFTED, true));

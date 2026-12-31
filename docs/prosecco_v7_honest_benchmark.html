@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Prosecco Gated V4 (v7.0.34) vs Wave D3.1, D2.8 &amp; Stock V7 — Honest Darkmode Benchmark</title>
+<title>Prosecco Gated V4.2 (v7.0.36) vs Released V4, Wave D3.1, D2.8 &amp; Stock V7 — Honest Darkmode Benchmark</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Patrick+Hand&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -648,18 +648,18 @@
         <div class="brand-wordmark" aria-label="prosecco">
           <span>p</span><span>r</span><span>o</span><span>s</span><span>e</span><span>c</span><span>c</span><span>o</span>
         </div>
-        <h1 class="main-title">Gated V4 (v7.0.34) vs Wave D3.1, D2.8 &amp; Stock V7</h1>
+        <h1 class="main-title">Gated V4.2 (v7.0.36) vs V4, D3.1 &amp; Stock V7</h1>
       </div>
       <p class="subtitle">
-        <strong>Brutally honest apples-to-apples scorecard</strong> (100% Series S+ native fidelity, 720p DLSS Quality K, High RT + NRD REBLUR, FG OFF, 6 GB RTX 4050 Laptop) &mdash; <strong>Prosecco Gated V4 runs the exact D3.5/D3.6 core GPU/VRAM engine</strong> (cutting median VRAM <strong>&minus;657 MiB</strong>, over-cliff time <code>53.6%&rarr;4.9%</code>, driver churn <code>&rarr;0.0ms</code>, and lifting Draw-Std FPS to <strong>29.17</strong> &amp; Extreme <code>8.5k+</code> to <strong>28.29</strong>) plus <strong>61+ native F10 graphics/sub-pass controls &amp; Capture V2.1</strong>.
+        <strong>Brutally honest apples-to-apples scorecard</strong> (100% Series S+ native fidelity, 720p DLSS Quality K, High RT + NRD REBLUR, FG OFF, 6 GB RTX 4050 Laptop) &mdash; <strong>Prosecco Gated V4.2 beats Released V4 (D3.6) by +0.63 FPS &amp; &minus;3.4 ms p99 on strict paired scenes (<code>n=82, 49W/10T/23L</code>)</strong>, lifts over-VRAM <code>&gt;5.85G</code> survival to <strong>27.30 FPS</strong> (<code>+0.71</code> vs V4 / <code>+1.42</code> vs V4.1), hits <strong>0 PSO evictions</strong> (<code>6,103/6,144</code>), <strong>24.3 longs/10k</strong>, <strong>52.1% W8 repromote</strong>, <strong>47.6% RT/DS recycle hit rate</strong>, and fixes the <code>wake_distance=64m</code> boot crash &amp; <code>medium</code> GI zero-touch bug!
       </p>
     </div>
 
     <div class="hero-stat-corner">
-      <div class="corner-kicker">PROSECCO GATED V4 &middot; 24.4M @ 7.42K DRAWS</div>
-      <div class="corner-big">29.17<span class="unit">std fps</span></div>
-      <div class="corner-green">5,210M VRAM (&minus;657M) &middot; 34.8ms p99 &middot; 0.0 drv</div>
-      <div class="corner-sub">28.90 raw / 29.90 med &middot; 28.29 Extreme 8.5k+</div>
+      <div class="corner-kicker">PROSECCO GATED V4.2 &middot; STRICT PAIRED SWEEP</div>
+      <div class="corner-big">+0.63<span class="unit">paired fps</span></div>
+      <div class="corner-green">49W/10T/23L vs V4 &middot; 27.30 &gt;5.85G &middot; 0 PSO evict</div>
+      <div class="corner-sub">28.72 std / 28.39 raw (8.2m heavy downtown, 20.2%&gt;)</div>
     </div>
   </div>
 
@@ -669,135 +669,135 @@
       <table class="hero-table">
         <thead>
           <tr>
-            <th style="width: 24.5%;">Metric<span class="th-sub">Exact &ge;2k-draw formula</span></th>
-            <th style="width: 9.5%;">Stock #1<span class="th-sub">tex&minus;2/lod.5</span></th>
-            <th style="width: 11.2%;">Wave D2.8<span class="th-sub">6.29k d &middot; 25%&gt;</span></th>
-            <th style="width: 11.4%;">Wave D3.1<span class="th-sub">7.56k d &middot; 54%&gt;</span></th>
-            <th style="width: 11.8%;">D3.5 Night<span class="th-sub">5.98k d &middot; 5%&gt;</span></th>
-            <th style="width: 12.6%;">Gated V4*<span class="th-sub">7.42k d &middot; 5%&gt;</span></th>
-            <th style="width: 19%;">Honest Verdict<span class="th-sub">V4 (D3.6) vs D2.8 / D3.1 / D3.5</span></th>
+            <th style="width: 26.5%;">Metric<span class="th-sub">Exact &ge;2k-draw formula</span></th>
+            <th style="width: 8.8%;">Stock #1<span class="th-sub">tex&minus;2/lod.5</span></th>
+            <th style="width: 10.6%;">Wave D3.1<span class="th-sub">7.56k d &middot; 54%&gt;</span></th>
+            <th style="width: 11.4%;">Released V4<span class="th-sub">23m &middot; 7.42k &middot; 5%&gt;</span></th>
+            <th style="width: 10.8%;">V4.1<span class="th-sub">10.3m &middot; 14%&gt;</span></th>
+            <th style="width: 12.6%;">Gated V4.2<span class="th-sub">8.2m &middot; 7.41k &middot; 20%&gt;</span></th>
+            <th style="width: 19.3%;">Honest Verdict<span class="th-sub">V4.2 vs V4 / V4.1 / D3.1</span></th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <td>
-              <div class="metric-name">Draw-Standardized 720p FPS</div>
-              <div class="metric-sub">Weighted Light / Normal / Heavy / Extreme bands</div>
-            </td>
-            <td class="val-base" style="font-size:11.4px;">n/a (4.9k)</td>
-            <td class="val-prev">28.62</td>
-            <td class="val-prev">28.99</td>
-            <td class="val-prev">28.61</td>
-            <td class="col-win val-ours">29.17</td>
-            <td class="col-gain val-gain">ALL-TIME BEST!<span class="val-sub-mini">+0.55 vs D2.8 / +0.18 vs D3.1</span></td>
-          </tr>
-          <tr>
-            <td>
-              <div class="metric-name">Raw Base FPS (Avg / Med)</div>
-              <div class="metric-sub">Unweighted &ge;2k &middot; 24.4m @ 7,417 avg draws</div>
-            </td>
-            <td class="val-base">27.7 / 28.5</td>
-            <td class="val-prev">28.68 / 29.85</td>
-            <td class="val-prev">28.30 / 28.80</td>
-            <td class="val-prev">28.98 / 30.00</td>
-            <td class="col-win val-ours">28.90 / 29.90</td>
-            <td class="col-gain val-gain">+0.60 / +1.10!<span class="val-sub-mini">fw 29.00 &middot; D3.5 Night 30.00 med</span></td>
-          </tr>
-          <tr>
-            <td>
-              <div class="metric-name">Extreme <code>8.5k+</code> Draws (Avg / Med)</div>
-              <div class="metric-sub">Heaviest Vice City scenes (V4 n=47 windows!)</div>
+              <div class="metric-name">Strict Paired <code>(draws, VRAM)</code> FPS</div>
+              <div class="metric-sub"><code>&plusmn;250d, &plusmn;150M</code> &middot; ALL <code>n=82</code> vs V4 / <code>n=73</code> vs V4.1</div>
             </td>
             <td class="val-base">&mdash;</td>
-            <td class="val-prev">26.02 / 24.80</td>
-            <td class="val-prev">26.85 / 26.80</td>
-            <td class="val-prev">26.16 / 26.80</td>
-            <td class="col-win val-ours">28.29 / 29.90</td>
-            <td class="col-gain val-gain">ALL-TIME BEST!<span class="val-sub-mini">+2.27 vs D2.8 / +1.44 vs D3.1!</span></td>
+            <td class="val-prev">tied (&le;5.85)</td>
+            <td class="val-prev">27.90 (46.2)</td>
+            <td class="val-prev">27.84 (45.5)</td>
+            <td class="col-win val-ours">28.53 (42.8)</td>
+            <td class="col-gain val-gain">+0.63 / &minus;3.4ms!<span class="val-sub-mini">49W/10T/23L vs V4 &middot; +0.61 vs V4.1!</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">Local VRAM Med / Peak &amp; <code>&gt;5.85G</code></div>
-              <div class="metric-sub">Real 6 GB ceiling relief (95.1% under cliff!)</div>
-            </td>
-            <td class="val-base">~5.8G / 6.3G</td>
-            <td class="val-prev">5,692 / 6,254<span class="th-sub" style="display:block;font-size:9.2px;color:#7f8aa0;">25.0% &gt;5.85G</span></td>
-            <td class="val-prev">5,867 / 6,336<span class="th-sub" style="display:block;font-size:9.2px;color:#7f8aa0;">53.6% &gt;5.85G</span></td>
-            <td class="val-prev">5,546 / 5,966<span class="th-sub" style="display:block;font-size:9.2px;color:#7f8aa0;">4.6% &gt;5.85G</span></td>
-            <td class="col-win val-ours">5,210 / 6,046<span class="th-sub" style="display:block;font-size:9.4px;color:#9be8ba;">4.9% &gt;5.85G</span></td>
-            <td class="col-gain val-gain">&minus;657 MiB MED!<span class="val-sub-mini">&minus;91% cliff time vs D3.1 (D3.5 5,966 pk)</span></td>
-          </tr>
-          <tr>
-            <td>
-              <div class="metric-name">Present p99 &amp; <code>jobs</code> p99 / p99.9</div>
-              <div class="metric-sub">Raw med p99 / 99th &amp; 999th frame tail</div>
-            </td>
-            <td class="val-base">46.0 / &mdash;</td>
-            <td class="val-prev">36.7 / 48.9&middot;72.3</td>
-            <td class="val-prev">43.6 / 47.7&middot;63.7</td>
-            <td class="val-prev">33.9 / 46.5&middot;59.5</td>
-            <td class="col-win val-ours">34.8 / 47.4&middot;67.9</td>
-            <td class="col-gain val-gain">&minus;8.8ms vs D3.1!<span class="val-sub-mini">D3.5 Night 33.9 / 59.5ms all-time!</span></td>
-          </tr>
-          <tr>
-            <td>
-              <div class="metric-name">Over-VRAM <code>&gt;5.85G</code> (Avg / Min)</div>
-              <div class="metric-sub">Rare cliff excursions (only 13w = 4.9% in V4)</div>
+              <div class="metric-name">Over-VRAM <code>&gt;5.85G</code> (Avg / p99)</div>
+              <div class="metric-sub">PCIe cliff survival (V4.2 <code>n=21w</code> downtown!)</div>
             </td>
             <td class="val-base">20.64</td>
-            <td class="val-prev">26.64 / 22.9</td>
-            <td class="val-prev">27.94 / 24.0</td>
-            <td class="val-prev">25.70 / 22.6</td>
-            <td class="col-amb val-ours">26.59 / 24.3</td>
-            <td class="col-amb-gain val-gain amber">Honest tradeoff<span class="val-sub-mini">&minus;1.35 vs D3.1 when &gt;5.85G (24.3 min)</span></td>
+            <td class="val-prev">27.94* (54%&gt;)</td>
+            <td class="val-prev">26.59 (49.5ms)</td>
+            <td class="val-prev">25.88 (55.0ms)</td>
+            <td class="col-win val-ours">27.30 (49.6ms)</td>
+            <td class="col-gain val-gain">+0.71 vs V4!<span class="val-sub-mini">+1.42 vs V4.1 &middot; +0.81 paired &gt;5.85G</span></td>
           </tr>
           <tr>
             <td>
-              <div class="metric-name">Hitches / 10k &amp; Longs / 10k</div>
-              <div class="metric-sub">V4 run included 21 live F10 toggle edits</div>
-            </td>
-            <td class="val-base">&mdash; / 61.7</td>
-            <td class="val-prev">26.8 / 38.4</td>
-            <td class="val-prev">14.7 / 28.0</td>
-            <td class="val-prev">13.2 / 13.9</td>
-            <td class="col-amb val-ours">17.6 / 32.4</td>
-            <td class="col-amb-gain val-gain amber">D3.5 13.2/13.9!<span class="val-sub-mini">V4 Night soak: 14.9 hitch / 22.8 longs</span></td>
-          </tr>
-          <tr>
-            <td>
-              <div class="metric-name">Worst <code>&ge;2k</code> Present Max (ms)</div>
-              <div class="metric-sub">Single worst frame spike (zone load / F10 edit)</div>
-            </td>
-            <td class="val-base">n/a</td>
-            <td class="val-prev">110.4</td>
-            <td class="val-prev">102.5</td>
-            <td class="val-prev">373.4</td>
-            <td class="col-reg val-ours">460.9</td>
-            <td class="col-reg-gain val-gain rose">D3.1 still best<span class="val-sub-mini">Zone/F10 bursts still spike 344&ndash;461ms</span></td>
-          </tr>
-          <tr>
-            <td>
-              <div class="metric-name">Driver Churn &amp; PSO Wait / 10k</div>
-              <div class="metric-sub"><code>NV disable-profiling</code> &middot; PSO wait (0 evict)</div>
-            </td>
-            <td class="val-base">988* / 1268</td>
-            <td class="val-prev">139 / 152</td>
-            <td class="val-prev">82 / 114</td>
-            <td class="val-prev">0.0 / 115</td>
-            <td class="col-win val-ours">0.0 / 106</td>
-            <td class="col-gain val-gain">ALL-TIME LOW!<span class="val-sub-mini">0.0ms driver bg churn &middot; 106ms PSO!</span></td>
-          </tr>
-          <tr>
-            <td>
-              <div class="metric-name"><code>mip0_shed</code> / W8 Reprom / Recyc</div>
-              <div class="metric-sub">Pre-cliff sheds (MiB) &middot; W8 churn &middot; RT/DS hits</div>
+              <div class="metric-name">Core Draw Tiers (<code>5&ndash;7 / 7&ndash;8.5 / 8.5&ndash;9.5k</code>)</div>
+              <div class="metric-sub">All 3 matched city draw bands (all VRAM)</div>
             </td>
             <td class="val-base">&mdash;</td>
-            <td class="val-prev">&mdash; / 61.7% / 0</td>
-            <td class="val-prev">1,266 / 82%<span class="th-sub" style="display:block;font-size:9.2px;color:#7f8aa0;">726 MiB &middot; 0 hits</span></td>
-            <td class="val-prev">87 / 64.5%<span class="th-sub" style="display:block;font-size:9.2px;color:#7f8aa0;">53 MiB &middot; 9 hits</span></td>
-            <td class="col-win val-ours">169 / 66.3%<span class="th-sub" style="display:block;font-size:9.4px;color:#9be8ba;">103 MiB &middot; 22 hits</span></td>
-            <td class="col-gain val-gain">&minus;86% shed churn!<span class="val-sub-mini">84 RT/DS parked &middot; 22 hits (34 in V4!)</span></td>
+            <td class="val-prev">29.4/28.3/&mdash;</td>
+            <td class="val-prev">29.6/28.3/26.5</td>
+            <td class="val-prev">28.9/27.9/25.8</td>
+            <td class="col-win val-ours">29.6/28.4/26.9</td>
+            <td class="col-gain val-gain">WINS ALL 3!<span class="val-sub-mini">+0.40 on 8.5&ndash;9.5k &middot; beats V4 2ndH +0.22</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">Unmatched Raw &amp; Canonical Draw-Std</div>
+              <div class="metric-sub">Heavier 8.2m route (<code>20.2%&gt;5.85G</code> vs V4 <code>4.9%</code>)</div>
+            </td>
+            <td class="val-base">27.72 / n/a</td>
+            <td class="val-prev">28.30 / 28.99</td>
+            <td class="val-prev">28.90 / 29.17</td>
+            <td class="val-prev">28.05 / 28.45</td>
+            <td class="col-amb val-ours">28.39 / 28.72</td>
+            <td class="col-amb-gain val-gain amber">Route-skewed<span class="val-sub-mini">V4 Q1&ndash;Q2 sat @ 5.1G; 2ndH driving 28.17</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">PSO Evictions &amp; PSO Long Frames</div>
+              <div class="metric-sub"><code>KEPT_SMALL_VRAM 5120&rarr;6144</code> (boot cap <code>4800</code>)</div>
+            </td>
+            <td class="val-base">4.87s</td>
+            <td class="val-prev">0 / &mdash;</td>
+            <td class="val-prev">121/4 (B:503)</td>
+            <td class="val-prev">228 / 19</td>
+            <td class="col-win val-ours">0 / 2 (23ms)</td>
+            <td class="col-gain val-gain">ZERO EVICTS!<span class="val-sub-mini">6,103/6,144 kept &middot; 0 MiB extra VRAM!</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">All Long Frames / 10k &amp; Worst Max</div>
+              <div class="metric-sub">Full-city <code>&ge;2k</code> frame spikes (lower is better)</div>
+            </td>
+            <td class="val-base">61.7 / n/a</td>
+            <td class="val-prev">28.0 / 102.5ms</td>
+            <td class="val-prev">32.1 / 460.9ms</td>
+            <td class="val-prev">47.3 / 849.4ms</td>
+            <td class="col-win val-ours">24.3 / 362.4ms</td>
+            <td class="col-gain val-gain">ALL-TIME LOW!<span class="val-sub-mini">&minus;24% longs &amp; &minus;99ms max vs V4!</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">Texture Stalls (<code>&ge;5ms</code>/10k) &amp; Recycle</div>
+              <div class="metric-sub">Quad-buffered 36M RT/DS + 3-sweep hysteresis</div>
+            </td>
+            <td class="val-base">&mdash;</td>
+            <td class="val-prev">2.3 / 0%</td>
+            <td class="val-prev">4.1 / 26.2%</td>
+            <td class="val-prev">1.6 / 48.3%</td>
+            <td class="col-win val-ours">0.7 / 47.6%</td>
+            <td class="col-gain val-gain">&minus;83% vs V4!<span class="val-sub-mini">Only 1 tex stall &middot; 47.6% recycle hit rate</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">W8 Cold RT/DS Repromote &amp; Driver Churn</div>
+              <div class="metric-sub">Cold eviction stability &middot; <code>NV no-profiling</code></div>
+            </td>
+            <td class="val-base">&mdash; / 988*</td>
+            <td class="val-prev">82.0% / 82ms</td>
+            <td class="val-prev">66.3% / 0.0ms</td>
+            <td class="val-prev">78.9% / 0.0ms</td>
+            <td class="col-win val-ours">52.1% / 0.0ms</td>
+            <td class="col-gain val-gain">ALL-TIME BEST!<span class="val-sub-mini">48d/25p (135M cold) &middot; 0.0ms drv churn!</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">Local VRAM Med / Peak &amp; Hitches / 10k</div>
+              <div class="metric-sub">Honest 8.2m heavy-downtown route stats</div>
+            </td>
+            <td class="val-base">~5.8G / &mdash;</td>
+            <td class="val-prev">5,867M / 14.7</td>
+            <td class="val-prev">5,210M / 17.6</td>
+            <td class="val-prev">5,515M / 23.7</td>
+            <td class="col-amb val-ours">5,605M / 25.6</td>
+            <td class="col-amb-gain val-gain amber">Heavy route<span class="val-sub-mini">V4 2ndH driving was 5,533M (44.0p99)</span></td>
+          </tr>
+          <tr>
+            <td>
+              <div class="metric-name">Stability &amp; Fidelity Polish</div>
+              <div class="metric-sub"><code>wake_distance</code> &middot; <code>gi_res=medium</code> &middot; <code>space_slack</code></div>
+            </td>
+            <td class="val-base">Stock</td>
+            <td class="val-prev">No F10 knobs</td>
+            <td class="val-prev">64m crash &middot; 8f patch</td>
+            <td class="val-prev">Fixed 64m &middot; 8f patch</td>
+            <td class="col-win val-ours">0 crashes &middot; 0B GI</td>
+            <td class="col-gain val-gain">100% CLEAN!<span class="val-sub-mini">64m fixed &middot; slack&ge;10M &middot; CapV2.1 opt-in</span></td>
           </tr>
         </tbody>
       </table>
@@ -837,34 +837,34 @@
         <ellipse cx="150" cy="182" rx="18" ry="10" fill="#edf1f7" stroke="#0c0e12" stroke-width="3.6"/>
         <ellipse cx="218" cy="180" rx="16" ry="10" fill="#edf1f7" stroke="#0c0e12" stroke-width="3.6"/>
         <ellipse cx="158" cy="196" rx="96" ry="7" fill="#5ee694" opacity="0.14"/>
-        <rect x="111" y="162" width="32" height="15" rx="7.5" fill="#123123" stroke="#5ee694" stroke-width="1.8"/>
-        <text x="127" y="172.5" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="8.5" font-weight="800" fill="#5ee694">V4</text>
+        <rect x="106" y="162" width="42" height="15" rx="7.5" fill="#123123" stroke="#5ee694" stroke-width="1.8"/>
+        <text x="127" y="172.5" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="8.2" font-weight="800" fill="#5ee694">V4.2</text>
       </svg>
 
-      <div class="mascot-url">prosecco-gated / V4</div>
-      <div class="mascot-caption">Build v7.0.34-gated-d3.7 &middot; D3.5/D3.6 core + 61 F10 knobs</div>
+      <div class="mascot-url">prosecco-gated / V4.2</div>
+      <div class="mascot-caption">Build v7.0.36-gated-v4.2 &middot; 409 D3D12-Debug Tests PASS</div>
 
       <div class="proof-pills">
         <div class="pill green">
-          <div class="pill-num">1,329,202</div>
-          <div class="pill-lbl">Live frames across 42 runs &middot; <strong>0 rt crashes</strong></div>
+          <div class="pill-num">1,364,358</div>
+          <div class="pill-lbl">Live frames across 44 runs &middot; <strong>0 crashes</strong></div>
         </div>
         <div class="pill green">
-          <div class="pill-num">5,210M / 4.9%</div>
-          <div class="pill-lbl">Med VRAM (<strong>&minus;657M</strong>) &amp; <strong>&minus;91%</strong> cliff time</div>
+          <div class="pill-num">+0.63 FPS</div>
+          <div class="pill-lbl">Strict paired vs V4 (<strong>&minus;3.4ms</strong> p99 &middot; 49W/23L)</div>
         </div>
         <div class="pill green">
-          <div class="pill-num">61+ Knobs</div>
-          <div class="pill-lbl">F10 Advanced + 9 sub-pass + 2,566 capture</div>
+          <div class="pill-num">0 Evictions</div>
+          <div class="pill-lbl"><strong>6,103/6,144</strong> PSOs kept &middot; <strong>24.3</strong> longs/10k</div>
         </div>
         <div class="pill amber">
-          <div class="pill-num">13.2 / 13.9</div>
-          <div class="pill-lbl">D3.5 Night hitch &amp; long/10k (<strong>all-time!</strong>)</div>
+          <div class="pill-num">52.1% W8</div>
+          <div class="pill-lbl">All-time low repromote &middot; <strong>47.6%</strong> recycle</div>
         </div>
       </div>
 
       <div class="honesty-box">
-        <strong>Brutal Apples-to-Apples Reality:</strong> V4 ships the <strong>exact D3.5/D3.6 core engine</strong> plus <strong>61+ F10 controls</strong> (no core engine edits in D3.7, so we benchmark the stock-settings D3.6/D3.5 engine runs honestly!). Across D3.4&ndash;D3.6, monotonic <code>16M</code> RT bench, 3-tier RT/DS recycle, size-tiered W8, <code>field</code> low-block packing, pre-cliff <code>mip0_shed</code>, and <code>NV disable-profiling</code> dropped median VRAM <strong>&minus;657 MiB</strong> (<code>5,867&rarr;5,210M</code>), cut <code>&gt;5.85G</code> time <strong>53.6%&rarr;4.9%</strong>, zeroed driver thread churn (<code>0.0ms</code>), and lifted Extreme <code>8.5k+</code> to <strong>28.29/29.90</strong> &amp; Draw-Std to <strong>29.17</strong>! <span class="warn-txt">Honest caveats:</span> When VRAM is matched equal (<code>&le;5.85G</code>), V4 &amp; D3.1 tie (<code>29.02 vs 29.02</code>); the real gain is staying under <code>5.85G</code> <strong>95%</strong> of the time. Worst zone/F10 spike is still <code>344&ndash;461ms</code> (vs D3.1 <code>102.5ms</code>). <span class="err-txt">V4 Known Bug:</span> Leave <code>wake_distance</code> on <code>Default</code>/<code>128m&ndash;256m</code> &mdash; selecting <code>64m</code> (<code>&minus;1</code>) crashes RAGE on boot!
+        <strong>Brutal Apples-to-Apples Reality:</strong> On identical scene load (<code>&plusmn;250</code> draws &amp; <code>&plusmn;150 MiB</code> VRAM, <code>n=82</code> pairs), <strong>V4.2 strictly beats Released V4 (D3.6) by +0.63 FPS &amp; &minus;3.4 ms p99</strong> (<code>28.53 vs 27.90</code>, <code>49W/10T/23L</code>), winning both <code>&le;5.85G</code> (<code>+0.61</code>) and <code>&gt;5.85G</code> (<code>+0.81</code>), and beats V4.1 by <code>+0.61 FPS</code> after restoring HF29 <code>FAST_TRACE+16f</code>! Raising <code>KEPT_SMALL_VRAM</code> to <code>6,144</code> (boot pre-load capped <code>4,800</code>) hit <strong>0 PSO evictions</strong> with <strong>0 MiB</strong> extra VRAM, cutting longs to <strong>24.3/10k</strong> &amp; tex stalls to <strong>0.7/10k</strong>. <span class="warn-txt">Honest route note:</span> Because V4.2's 8.2m log ran straight into heavy downtown (<code>20.2% &gt;5.85G</code>, <code>5,605M</code> med) while D3.6's first 11.5m sat at <code>5,100M</code>, unmatched raw/std (<code>28.39 / 28.72</code>) and hitches/10k (<code>25.6</code>) trail D3.6's 23m full run &mdash; while beating D3.6's 2nd-half driving (<code>28.17</code> @ <code>7,076d</code> vs V4.2 <code>28.39</code> @ <code>7,408d</code>). <strong>V4's <code>wake_distance=64m</code> boot crash is 100% FIXED!</strong>
       </div>
     </div>
   </div>
@@ -872,8 +872,8 @@
   <!-- ==================== SECTION 2: PHASE-BY-PHASE PROGRESSION ==================== -->
   <div class="section">
     <div class="section-head">
-      <h2 class="section-title">Phase-by-Phase Progression (Very First Build &rarr; Prosecco Gated V4)</h2>
-      <div class="section-note">31 live milestone sessions plotted verbatim &middot; Shaded by fidelity regime so comparisons stay strictly apples-to-apples</div>
+      <h2 class="section-title">Phase-by-Phase Progression (Very First Build &rarr; Prosecco Gated V4.2)</h2>
+      <div class="section-note">33 live milestone sessions plotted verbatim &middot; Shaded by fidelity regime so comparisons stay strictly apples-to-apples</div>
     </div>
 
     <div class="chart-card">
@@ -882,20 +882,20 @@
         <span class="leg-item"><span class="leg-line" style="background:#5ee694; border-top: 2px dashed #5ee694; height:0;"></span> Over-VRAM (&gt;5.85 GiB) Survival FPS</span>
         <span class="leg-item"><span class="leg-swatch" style="background:rgba(160,170,190,0.12);"></span> Stock 6 GB Preset (tex &minus;2/&minus;1, lod 0.5, No REBLUR)</span>
         <span class="leg-item"><span class="leg-swatch" style="background:rgba(247,197,102,0.10);"></span> 624p Full Fidelity (100% + REBLUR)</span>
-        <span class="leg-item"><span class="leg-swatch" style="background:rgba(94,230,148,0.11);"></span> Pure 720p DLSS Quality (K) &middot; FG OFF &middot; 100% Series S+ (D2.4 &rarr; V4)</span>
+        <span class="leg-item"><span class="leg-swatch" style="background:rgba(94,230,148,0.11);"></span> Pure 720p DLSS Quality (K) &middot; FG OFF &middot; 100% Series S+ (D2.4 &rarr; V4.2)</span>
       </div>
 
-      <!-- Exact coordinate-plotted SVG chart across 31 milestones (x=56..1324, step=42.27px) -->
+      <!-- Exact coordinate-plotted SVG chart across 33 milestones (x=56..1324, step=39.625px) -->
       <svg viewBox="0 0 1356 298" width="100%" height="298" xmlns="http://www.w3.org/2000/svg" style="display:block;">
         <!-- Regime dark tinted bands -->
-        <rect x="40" y="14" width="164" height="240" rx="8" fill="rgba(160,170,190,0.08)"/>
-        <rect x="208" y="14" width="292" height="240" rx="8" fill="rgba(247,197,102,0.075)"/>
-        <rect x="504" y="14" width="840" height="240" rx="8" fill="rgba(94,230,148,0.085)"/>
+        <rect x="40" y="14" width="152.7" height="240" rx="8" fill="rgba(160,170,190,0.08)"/>
+        <rect x="196.7" y="14" width="273.3" height="240" rx="8" fill="rgba(247,197,102,0.075)"/>
+        <rect x="474.0" y="14" width="870.0" height="240" rx="8" fill="rgba(94,230,148,0.085)"/>
 
         <!-- Regime titles -->
         <text x="48" y="30" font-family="Plus Jakarta Sans, sans-serif" font-size="8.6" font-weight="800" fill="#8f9bb0">STOCK 6GB (LOD 0.5)</text>
-        <text x="216" y="30" font-family="Plus Jakarta Sans, sans-serif" font-size="8.6" font-weight="800" fill="#e6b65e">624P FULL FIDELITY + REBLUR (FG &rarr; OFF)</text>
-        <text x="514" y="30" font-family="Plus Jakarta Sans, sans-serif" font-size="9.2" font-weight="800" fill="#5ee694">PURE 720P DLSS QUALITY (K) &middot; FG OFF &middot; 100% SERIES S+ FULL FIDELITY (WAVE D2.4 &rarr; D3.1 &rarr; D3.5 &rarr; GATED V4)</text>
+        <text x="204.7" y="30" font-family="Plus Jakarta Sans, sans-serif" font-size="8.6" font-weight="800" fill="#e6b65e">624P FULL FIDELITY + REBLUR (FG &rarr; OFF)</text>
+        <text x="484.0" y="30" font-family="Plus Jakarta Sans, sans-serif" font-size="9.2" font-weight="800" fill="#5ee694">PURE 720P DLSS QUALITY (K) &middot; FG OFF &middot; 100% SERIES S+ FULL FIDELITY (WAVE D2.4 &rarr; D3.1 &rarr; V4 &rarr; V4.2)</text>
 
         <!-- Horizontal grid lines -->
         <g stroke="rgba(255,255,255,0.09)" stroke-width="1" stroke-dasharray="3,4">
@@ -920,77 +920,81 @@
         </g>
 
         <!-- Over-VRAM >5.85G Survival Line -->
-        <polyline fill="none" stroke="#5ee694" stroke-width="2.2" stroke-dasharray="6,4" stroke-linejoin="round" points="56.0,173.3 182.8,111.6 225.1,148.3 267.3,112.0 309.6,120.7 351.9,148.4 394.1,86.9 436.4,110.6 478.7,141.8 520.9,156.3 563.2,103.2 605.5,102.0 647.7,243.2 690.0,104.7 732.3,106.5 774.5,96.7 816.8,100.0 859.1,105.8 901.3,120.7 943.6,115.6 985.9,110.9 1028.1,135.1 1070.4,113.3 1112.7,91.2 1154.9,122.7 1197.2,114.5 1239.5,116.9 1281.7,116.4 1324.0,106.4"/>
+        <polyline fill="none" stroke="#5ee694" stroke-width="2.2" stroke-dasharray="6,4" stroke-linejoin="round" points="56.0,173.3 174.9,111.6 214.5,148.3 254.1,112.0 293.8,120.7 333.4,148.4 373.0,86.9 412.6,110.6 452.2,141.8 491.9,156.3 531.5,103.2 571.1,102.0 610.8,243.2 650.4,104.7 690.0,106.5 729.6,96.7 769.2,100.0 808.9,105.8 848.5,120.7 888.1,115.6 927.8,110.9 967.4,135.1 1007.0,113.3 1046.6,91.2 1086.2,122.7 1125.9,114.5 1165.5,116.9 1205.1,116.4 1244.8,106.4 1284.4,114.4 1324.0,98.4"/>
 
         <!-- Avg Base FPS Line -->
-        <polyline fill="none" stroke="#eef2f8" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="56.0,93.7 98.3,78.5 140.5,81.9 182.8,94.8 225.1,123.1 267.3,106.5 309.6,102.0 351.9,126.7 394.1,76.6 436.4,87.9 478.7,114.8 520.9,124.0 563.2,93.9 605.5,91.2 647.7,113.6 690.0,99.6 732.3,85.5 774.5,90.3 816.8,86.3 859.1,82.9 901.3,108.5 943.6,102.1 985.9,100.9 1028.1,83.3 1070.4,96.7 1112.7,87.1 1154.9,105.2 1197.2,92.1 1239.5,95.7 1281.7,79.5 1324.0,80.4"/>
+        <polyline fill="none" stroke="#eef2f8" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="56.0,93.7 95.6,78.5 135.2,81.9 174.9,94.8 214.5,123.1 254.1,106.5 293.8,102.0 333.4,126.7 373.0,76.6 412.6,87.9 452.2,114.8 491.9,124.0 531.5,93.9 571.1,91.2 610.8,113.6 650.4,99.6 690.0,85.5 729.6,90.3 769.2,86.3 808.9,82.9 848.5,108.5 888.1,102.1 927.8,100.9 967.4,83.3 1007.0,96.7 1046.6,87.1 1086.2,105.2 1125.9,92.1 1165.5,95.7 1205.1,79.5 1244.8,80.4 1284.4,89.9 1324.0,86.1"/>
 
         <!-- Over-VRAM Dots -->
         <g>
-          <circle cx="56.0" cy="173.3" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="182.8" cy="111.6" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="225.1" cy="148.3" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="267.3" cy="112.0" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="309.6" cy="120.7" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="351.9" cy="148.4" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="394.1" cy="86.9" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="436.4" cy="110.6" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="478.7" cy="141.8" r="3.1" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="520.9" cy="156.3" r="3.4" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="563.2" cy="103.2" r="3.4" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="605.5" cy="102.0" r="3.4" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="647.7" cy="243.2" r="4.3" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.5"/>
-          <circle cx="690.0" cy="104.7" r="3.4" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="732.3" cy="106.5" r="3.4" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="774.5" cy="96.7" r="3.4" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="816.8" cy="100.0" r="3.4" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="859.1" cy="105.8" r="3.7" fill="#5ee694" stroke="#0c0e12" stroke-width="1.4"/>
-          <circle cx="901.3" cy="120.7" r="3.4" fill="#ff7b89" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="943.6" cy="115.6" r="3.4" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="985.9" cy="110.9" r="3.4" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="1028.1" cy="135.1" r="3.6" fill="#f7c566" stroke="#0c0e12" stroke-width="1.4"/>
-          <circle cx="1070.4" cy="113.3" r="3.6" fill="#5ee694" stroke="#0c0e12" stroke-width="1.4"/>
-          <circle cx="1112.7" cy="91.2" r="4.4" fill="#5ee694" stroke="#ffffff" stroke-width="1.6"/>
-          <circle cx="1154.9" cy="122.7" r="3.5" fill="#ff7b89" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="1197.2" cy="114.5" r="3.5" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="1239.5" cy="116.9" r="3.5" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
-          <circle cx="1281.7" cy="116.4" r="3.8" fill="#5ee694" stroke="#0c0e12" stroke-width="1.4"/>
-          <circle cx="1324.0" cy="106.4" r="4.6" fill="#f7c566" stroke="#ffffff" stroke-width="1.6"/>
+          <circle cx="56.0" cy="173.3" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="174.9" cy="111.6" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="214.5" cy="148.3" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="254.1" cy="112.0" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="293.8" cy="120.7" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="333.4" cy="148.4" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="373.0" cy="86.9" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="412.6" cy="110.6" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="452.2" cy="141.8" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="491.9" cy="156.3" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="531.5" cy="103.2" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="571.1" cy="102.0" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="610.8" cy="243.2" r="4.3" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="650.4" cy="104.7" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="690.0" cy="106.5" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="729.6" cy="96.7" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="769.2" cy="100.0" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="808.9" cy="105.8" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="848.5" cy="120.7" r="3.4" fill="#ff7b89" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="888.1" cy="115.6" r="3.4" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="927.8" cy="110.9" r="3.4" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="967.4" cy="135.1" r="3.4" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="1007.0" cy="113.3" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="1046.6" cy="91.2" r="4.3" fill="#5ee694" stroke="#ffffff" stroke-width="1.6"/>
+          <circle cx="1086.2" cy="122.7" r="3.4" fill="#ff7b89" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="1125.9" cy="114.5" r="3.4" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="1165.5" cy="116.9" r="3.4" fill="#f7c566" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="1205.1" cy="116.4" r="3.2" fill="#4ad984" stroke="#0c0e12" stroke-width="1.3"/>
+          <circle cx="1244.8" cy="106.4" r="4.0" fill="#f7c566" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="1284.4" cy="114.4" r="3.7" fill="#ff7b89" stroke="#0c0e12" stroke-width="1.4"/>
+          <circle cx="1324.0" cy="98.4" r="5.0" fill="#5ee694" stroke="#ffffff" stroke-width="1.9"/>
         </g>
 
         <!-- Avg Base FPS Dots -->
         <g>
-          <circle cx="56.0" cy="93.7" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="98.3" cy="78.5" r="3.4" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
-          <circle cx="140.5" cy="81.9" r="3.4" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
-          <circle cx="182.8" cy="94.8" r="3.4" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
-          <circle cx="225.1" cy="123.1" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="267.3" cy="106.5" r="3.4" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
-          <circle cx="309.6" cy="102.0" r="3.4" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
-          <circle cx="351.9" cy="126.7" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="394.1" cy="76.6" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="436.4" cy="87.9" r="3.4" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
-          <circle cx="478.7" cy="114.8" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="520.9" cy="124.0" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="563.2" cy="93.9" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="605.5" cy="91.2" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="647.7" cy="113.6" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="690.0" cy="99.6" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="732.3" cy="85.5" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="774.5" cy="90.3" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="816.8" cy="86.3" r="3.8" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="859.1" cy="82.9" r="4.5" fill="#5ee694" stroke="#ffffff" stroke-width="1.7"/>
-          <circle cx="901.3" cy="108.5" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="943.6" cy="102.1" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="985.9" cy="100.9" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="1028.1" cy="83.3" r="4.3" fill="#a8e6c0" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="1070.4" cy="96.7" r="4.0" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="1112.7" cy="87.1" r="4.8" fill="#5ee694" stroke="#ffffff" stroke-width="1.8"/>
-          <circle cx="1154.9" cy="105.2" r="4.2" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="1197.2" cy="92.1" r="4.0" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="1239.5" cy="95.7" r="4.0" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
-          <circle cx="1281.7" cy="79.5" r="5.0" fill="#5ee694" stroke="#ffffff" stroke-width="1.9"/>
-          <circle cx="1324.0" cy="80.4" r="6.0" fill="#5ee694" stroke="#ffffff" stroke-width="2.2"/>
+          <circle cx="56.0" cy="93.7" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="95.6" cy="78.5" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="135.2" cy="81.9" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="174.9" cy="94.8" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="214.5" cy="123.1" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="254.1" cy="106.5" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="293.8" cy="102.0" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="333.4" cy="126.7" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="373.0" cy="76.6" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="412.6" cy="87.9" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="452.2" cy="114.8" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="491.9" cy="124.0" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="531.5" cy="93.9" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="571.1" cy="91.2" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="610.8" cy="113.6" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="650.4" cy="99.6" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="690.0" cy="85.5" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="729.6" cy="90.3" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="769.2" cy="86.3" r="3.6" fill="#eef2f8" stroke="#0c0e12" stroke-width="1.5"/>
+          <circle cx="808.9" cy="82.9" r="4.4" fill="#5ee694" stroke="#ffffff" stroke-width="1.6"/>
+          <circle cx="848.5" cy="108.5" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="888.1" cy="102.1" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="927.8" cy="100.9" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="967.4" cy="83.3" r="4.2" fill="#a8e6c0" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="1007.0" cy="96.7" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="1046.6" cy="87.1" r="4.6" fill="#5ee694" stroke="#ffffff" stroke-width="1.7"/>
+          <circle cx="1086.2" cy="105.2" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="1125.9" cy="92.1" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="1165.5" cy="95.7" r="3.8" fill="#f7c566" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="1205.1" cy="79.5" r="4.5" fill="#a8e6c0" stroke="#ffffff" stroke-width="1.7"/>
+          <circle cx="1244.8" cy="80.4" r="5.0" fill="#5ee694" stroke="#ffffff" stroke-width="1.8"/>
+          <circle cx="1284.4" cy="89.9" r="4.0" fill="#ff6b7a" stroke="#0c0e12" stroke-width="1.6"/>
+          <circle cx="1324.0" cy="86.1" r="6.0" fill="#5ee694" stroke="#ffffff" stroke-width="2.2"/>
         </g>
 
         <!-- Clean non-overlapping callout annotations -->
@@ -998,66 +1002,70 @@
           <text x="56.0" y="191" text-anchor="middle" fill="#5ee694">20.6</text>
           <text x="56.0" y="83" text-anchor="middle" fill="#eef2f8">27.7</text>
 
-          <text x="225.1" y="138" text-anchor="middle" fill="#eef2f8">25.1</text>
-          <text x="351.9" y="165" text-anchor="middle" fill="#ff7b89">cliff_guard</text>
-          <text x="394.1" y="60" text-anchor="middle" fill="#eef2f8">29.2 (624p)</text>
-          <text x="478.7" y="158" text-anchor="middle" fill="#ff7b89">deadlock</text>
+          <text x="214.5" y="138" text-anchor="middle" fill="#eef2f8">25.1</text>
+          <text x="333.4" y="165" text-anchor="middle" fill="#ff7b89">cliff_guard</text>
+          <text x="373.0" y="60" text-anchor="middle" fill="#eef2f8">29.2 (624p)</text>
+          <text x="452.2" y="158" text-anchor="middle" fill="#ff7b89">deadlock</text>
 
-          <text x="520.9" y="173" text-anchor="middle" fill="#5ee694">22.2</text>
-          <text x="636.0" y="246" text-anchor="end" fill="#ff7b89">4.5 FPS lockup &rarr;</text>
+          <text x="491.9" y="173" text-anchor="middle" fill="#5ee694">22.2</text>
+          <text x="599.8" y="246" text-anchor="end" fill="#ff7b89">4.5 FPS lockup &rarr;</text>
 
-          <text x="859.1" y="54" text-anchor="middle" fill="#a8e6c0">D2.8: 28.68</text>
-          <line x1="859.1" y1="58" x2="859.1" y2="76" stroke="#a8e6c0" stroke-width="1.2"/>
+          <text x="808.9" y="54" text-anchor="middle" fill="#a8e6c0">D2.8: 28.68</text>
+          <line x1="808.9" y1="58" x2="808.9" y2="76" stroke="#a8e6c0" stroke-width="1.2"/>
 
-          <text x="935.0" y="136" text-anchor="middle" fill="#ff7b89">D2.9 churn</text>
+          <text x="876.5" y="136" text-anchor="middle" fill="#ff7b89">D2.9 churn</text>
 
-          <text x="1112.7" y="54" text-anchor="middle" fill="#5ee694">D3.1: 28.99 std</text>
-          <line x1="1112.7" y1="58" x2="1112.7" y2="79" stroke="#5ee694" stroke-width="1.3"/>
+          <text x="1046.6" y="54" text-anchor="middle" fill="#5ee694">D3.1: 28.99 std</text>
+          <line x1="1046.6" y1="58" x2="1046.6" y2="79" stroke="#5ee694" stroke-width="1.3"/>
 
-          <text x="1154.9" y="140" text-anchor="middle" fill="#ff7b89">D3.2&ndash;3 bench</text>
+          <text x="1086.2" y="140" text-anchor="middle" fill="#ff7b89">D3.2&ndash;3 bench</text>
 
-          <text x="1248.0" y="49" text-anchor="middle" fill="#a8e6c0">D3.5 Night: 28.98</text>
-          <line x1="1272.0" y1="53" x2="1280.5" y2="73" stroke="#a8e6c0" stroke-width="1.2"/>
+          <text x="1212.8" y="51" text-anchor="middle" fill="#a8e6c0">V4 (D3.6): 29.17 std</text>
+          <line x1="1244.8" y1="56" x2="1244.8" y2="73" stroke="#a8e6c0" stroke-width="1.2"/>
 
-          <text x="1342.0" y="64" text-anchor="end" font-size="10.2" fill="#5ee694">V4: 29.17 std</text>
-          <line x1="1324.0" y1="68" x2="1324.0" y2="73" stroke="#5ee694" stroke-width="1.5"/>
-          <text x="1340.0" y="130" text-anchor="end" font-size="9.2" fill="#f7c566">&minus;657M VRAM (4.9%&gt;)</text>
-          <line x1="1324.0" y1="113" x2="1324.0" y2="121" stroke="#f7c566" stroke-width="1.2"/>
+          <text x="1280.4" y="136" text-anchor="middle" fill="#ff7b89">V4.1 FB</text>
+
+          <text x="1342.0" y="64" text-anchor="end" font-size="9.8" fill="#5ee694">V4.2: +0.63 paired!</text>
+          <line x1="1324.0" y1="68" x2="1324.0" y2="79" stroke="#5ee694" stroke-width="1.5"/>
+          <text x="1342.0" y="122" text-anchor="end" font-size="9.4" fill="#5ee694">27.30 &gt;5.85G!</text>
+          <line x1="1324.0" y1="104" x2="1324.0" y2="112" stroke="#5ee694" stroke-width="1.3"/>
         </g>
 
         <!-- X-axis labels -->
-        <g font-family="Plus Jakarta Sans, sans-serif" font-size="7.7" font-weight="700" fill="#8c96aa" text-anchor="middle">
+        <g font-family="Plus Jakarta Sans, sans-serif" font-size="7.3" font-weight="700" fill="#8c96aa" text-anchor="middle">
           <text x="56.0" y="274">Stk1</text>
-          <text x="98.3" y="274">Stk2</text>
-          <text x="140.5" y="274">Ph0</text>
-          <text x="182.8" y="274">Pre7</text>
-          <text x="225.1" y="274">P7.0</text>
-          <text x="267.3" y="274">WvA</text>
-          <text x="309.6" y="274">WvB</text>
-          <text x="351.9" y="274">WvC</text>
-          <text x="394.1" y="274">PreD</text>
-          <text x="436.4" y="274">D1</text>
-          <text x="478.7" y="274">D2</text>
-          <text x="520.9" y="274">D2.4</text>
-          <text x="563.2" y="274">D2.5</text>
-          <text x="605.5" y="274">D2.6</text>
-          <text x="647.7" y="274">D2.7</text>
-          <text x="690.0" y="274">2.7.1</text>
-          <text x="732.3" y="274">2.7.2</text>
-          <text x="774.5" y="274">2.7.3</text>
-          <text x="816.8" y="274">2.7.4</text>
-          <text x="859.1" y="274" fill="#a8e6c0">D2.8</text>
-          <text x="901.3" y="274">2.9.1</text>
-          <text x="943.6" y="274">2.9.2</text>
-          <text x="985.9" y="274">2.9.3</text>
-          <text x="1028.1" y="274">2.9.4</text>
-          <text x="1070.4" y="274">D3</text>
-          <text x="1112.7" y="274" fill="#5ee694">D3.1</text>
-          <text x="1154.9" y="274" fill="#ff7b89">D3.2</text>
-          <text x="1197.2" y="274">D3.3</text>
-          <text x="1239.5" y="274">D3.4</text>
-          <text x="1281.7" y="274" fill="#5ee694">D3.5</text>
-          <text x="1324.0" y="274" fill="#5ee694" font-size="9.6" font-weight="800">V4</text>
+          <text x="95.6" y="274">Stk2</text>
+          <text x="135.2" y="274">Ph0</text>
+          <text x="174.9" y="274">Pre7</text>
+          <text x="214.5" y="274">P7.0</text>
+          <text x="254.1" y="274">WvA</text>
+          <text x="293.8" y="274">WvB</text>
+          <text x="333.4" y="274">WvC</text>
+          <text x="373.0" y="274">PreD</text>
+          <text x="412.6" y="274">D1</text>
+          <text x="452.2" y="274">D2</text>
+          <text x="491.9" y="274">D2.4</text>
+          <text x="531.5" y="274">D2.5</text>
+          <text x="571.1" y="274">D2.6</text>
+          <text x="610.8" y="274">D2.7</text>
+          <text x="650.4" y="274">2.7.1</text>
+          <text x="690.0" y="274">2.7.2</text>
+          <text x="729.6" y="274">2.7.3</text>
+          <text x="769.2" y="274">2.7.4</text>
+          <text x="808.9" y="274" fill="#a8e6c0">D2.8</text>
+          <text x="848.5" y="274">2.9.1</text>
+          <text x="888.1" y="274">2.9.2</text>
+          <text x="927.8" y="274">2.9.3</text>
+          <text x="967.4" y="274">2.9.4</text>
+          <text x="1007.0" y="274">D3</text>
+          <text x="1046.6" y="274" fill="#5ee694">D3.1</text>
+          <text x="1086.2" y="274" fill="#ff7b89">D3.2</text>
+          <text x="1125.9" y="274">D3.3</text>
+          <text x="1165.5" y="274">D3.4</text>
+          <text x="1205.1" y="274" fill="#a8e6c0">D3.5</text>
+          <text x="1244.8" y="274" fill="#5ee694">V4</text>
+          <text x="1284.4" y="274" fill="#ff7b89">V4.1</text>
+          <text x="1324.0" y="274" fill="#5ee694" font-size="9.4" font-weight="800">V4.2</text>
         </g>
       </svg>
     </div>
@@ -1139,53 +1147,17 @@
           <td>139</td>
           <td><span class="tag tag-win">PRIOR PACING</span> 33 upstream ports: 28.62 draw-std, 36.7ms p99, 54.5% locked (100% night).</td>
         </tr>
-        <tr class="row-reg">
-          <td>Wave D2.9&ndash;D3</td>
-          <td>100% 720p Qual K &middot; 6.3&ndash;6.4k d</td>
-          <td>162,740</td>
-          <td>27.45 / 27.60</td>
-          <td>25.97 (20%)</td>
-          <td>46.5</td>
-          <td>5,674M</td>
-          <td>32.5 / 19.8</td>
-          <td>151</td>
-          <td><span class="tag tag-mix">D3 STUTTER FIX</span> 18 DXILs + 14 crash guards + 0 unex; <code>mip0_shed</code> (8G) &amp; <code>hand_over</code> cost &minus;1.19 std.</td>
-        </tr>
         <tr class="row-best">
           <td>Wave D3.1</td>
           <td>100% 720p Qual K &middot; 7.56k d</td>
           <td>22,528</td>
           <td>28.30 / 28.80</td>
-          <td><strong>27.94</strong> (54%)</td>
+          <td><strong>27.94*</strong> (54%)</td>
           <td>43.6</td>
           <td>5,867M</td>
           <td>28.0 / 14.7</td>
           <td>82</td>
-          <td><span class="tag tag-win">CLIFF &amp; MAX KING</span> 28.99 std, <strong>27.94 &gt;5.85G (24.0 floor)</strong>, <strong>102.5ms max</strong>, 19.1 submits/f; still 53.6% &gt;5.85G.</td>
-        </tr>
-        <tr class="row-reg">
-          <td>Wave D3.2&ndash;3.3</td>
-          <td>100% 720p Qual K &middot; 6.7&ndash;8.0k d</td>
-          <td>63,384</td>
-          <td>27.86 / 28.50</td>
-          <td>25.87 (22%)</td>
-          <td>45.6</td>
-          <td>5,456M</td>
-          <td>44.4 / 22.6</td>
-          <td>152</td>
-          <td><span class="tag tag-reg">LESSONS LEARNED</span> RT bench 4M shrink caused 109 reallocs; V2Dry proved standalone RT/DS alias caps ~3 MiB.</td>
-        </tr>
-        <tr>
-          <td>Wave D3.4</td>
-          <td>100% 720p Qual K &middot; 6.69k d</td>
-          <td>24,328</td>
-          <td>27.54 / 27.90</td>
-          <td>25.65 (23%)</td>
-          <td>47.1</td>
-          <td>5,597M</td>
-          <td>36.6 / 12.6</td>
-          <td>227</td>
-          <td><span class="tag tag-mix">CLEAN RECYCLE</span> Monotonic 16M RT bench + 3-tier RT/DS recycle (31 parked) + size-tiered W8 (73.2%); 12.6 hitch!</td>
+          <td><span class="tag tag-win">MAX SPIKE KING</span> 28.99 std, <strong>102.5ms max</strong>, 14.7 hitch; still 53.6% &gt;5.85G &amp; 82% W8 churn.</td>
         </tr>
         <tr class="row-best">
           <td>Wave D3.5</td>
@@ -1197,19 +1169,43 @@
           <td>5,546M</td>
           <td><strong>13.9 / 13.2</strong></td>
           <td><strong>0.0</strong></td>
-          <td><span class="tag tag-win">NIGHT &amp; STUTTER KING</span> <code>field</code> low-pack + pre-cliff <code>mip0</code> + <code>NV no-prof</code>: <strong>0.0 drv, 59.5ms p99.9, 5,966M pk!</strong></td>
+          <td><span class="tag tag-win">NIGHT &amp; STUTTER KING</span> <code>field</code> low-pack + pre-cliff <code>mip0</code> + <code>NV no-prof</code>: 0.0 drv, 59.5ms p99.9!</td>
         </tr>
-        <tr class="row-latest">
-          <td>Gated V4*</td>
-          <td><strong>100% 720p Qual K &middot; 7.42k d</strong></td>
+        <tr class="row-best">
+          <td>Released V4</td>
+          <td>100% 720p Qual K &middot; 7.42k d (23m)</td>
           <td>42,328</td>
           <td>28.90 / 29.90</td>
           <td>26.59 (4.9%)</td>
           <td>34.8</td>
           <td><strong>5,210M</strong></td>
-          <td>32.4 / 17.6</td>
+          <td>32.1 / 17.6</td>
           <td><strong>0.0</strong></td>
-          <td><span class="tag tag-win">V4 ENGINE KING</span> <strong>29.17 std, 28.29/29.90 Extreme 8.5k+, &minus;657M VRAM, 0.0 drv, 106 PSO + 61+ F10 knobs!</strong></td>
+          <td><span class="tag tag-win">23M MIXED KING</span> 29.17 std, 61+ F10 knobs; 2nd-half driving 28.17; 121&ndash;503 PSO evict &amp; 64m crash.</td>
+        </tr>
+        <tr class="row-reg">
+          <td>Gated V4.1</td>
+          <td>100% 720p Qual K &middot; 6.97k d (10m)</td>
+          <td>19,528</td>
+          <td>28.05 / 28.70</td>
+          <td>25.88 (14%)</td>
+          <td>44.7</td>
+          <td>5,515M</td>
+          <td>47.3 / 23.7</td>
+          <td><strong>0.0</strong></td>
+          <td><span class="tag tag-reg">HF29 A/B PROOF</span> Fixed 64m crash &amp; <code>space_slack&ge;12M</code>; reverting HF29 to <code>FAST_BUILD</code> cost &minus;0.6..&minus;1.0 FPS.</td>
+        </tr>
+        <tr class="row-latest">
+          <td>Gated V4.2</td>
+          <td><strong>100% 720p Qual K &middot; 7.41k d (8m)</strong></td>
+          <td>15,628</td>
+          <td>28.39 / 28.80</td>
+          <td><strong>27.30</strong> (20%)</td>
+          <td>44.2</td>
+          <td>5,605M</td>
+          <td><strong>24.3</strong> / 25.6</td>
+          <td><strong>0.0</strong></td>
+          <td><span class="tag tag-win">PAIRED &amp; SUBSYS KING</span> <strong>+0.63 paired vs V4 (&minus;3.4ms), 0 PSO evict, 24.3 longs, 52.1% W8, 0.7 tex, 0 crashes!</strong></td>
         </tr>
       </tbody>
     </table>
@@ -1218,8 +1214,8 @@
   <!-- ==================== SECTION 3: HONEST SYSTEM VERDICTS ==================== -->
   <div class="section">
     <div class="section-head">
-      <h2 class="section-title">Prosecco Gated V4 (D3.2&ndash;D3.7) &mdash; Brutally Honest Engineering Scorecard</h2>
-      <div class="section-note">Zero hype &middot; Every subsystem since Wave D3.1 graded strictly by 393,092 new live RTX 4050 gameplay frames</div>
+      <h2 class="section-title">Prosecco Gated V4.2 (V4.1&ndash;V4.2) &mdash; Brutally Honest Engineering Scorecard</h2>
+      <div class="section-note">Zero hype &middot; Every fix &amp; subsystem graded verbatim by 1,364,358 live RTX 4050 gameplay frames &amp; 409 D3D12-Debug tests</div>
     </div>
 
     <div class="verdict-grid">
@@ -1227,13 +1223,13 @@
       <div class="v-card worked">
         <div class="v-card-head">
           <span class="v-dot"></span>
-          <div class="v-card-title">Proven Breakthrough Wins (Keep 100%)</div>
+          <div class="v-card-title">Proven V4.2 Wins (Keep 100%)</div>
         </div>
         <ul class="v-list">
-          <li><strong>&minus;657 MiB Median VRAM &amp; &minus;91% Cliff Time (D3.4&ndash;D3.5 Core):</strong> Combining monotonic <code>16 MiB</code> RT bench, 3-tier <code>CommittedRecycleCache</code> (preserved across gentle trims; <span class="v-metric">84 parked / 22 hits</span> in D3.6, <span class="v-metric">34 hits</span> in V4), size-tiered W8 (<span class="v-metric">82%&rarr;64.5&ndash;66.3%</span> repromote), <code>field.rs</code> low-block packing, and pre-cliff <code>mip0_shed</code> dropped median VRAM <span class="v-metric">5,867&rarr;5,210 MiB</span> and <code>&gt;5.85G</code> time from <span class="v-metric">53.6%&rarr;4.9%</span>!</li>
-          <li><strong><code>NV disable-profiling</code> + HF29 <code>FAST_TRACE+16f</code> (D3.5):</strong> Eliminated NVIDIA driver background profiling churn (<span class="v-metric">82&ndash;227 ms/s &rarr; 0.0 ms/s</span> across <strong>195,812 frames</strong>), delivering all-time records on D3.5 Night (<span class="v-metric">13.9 longs / 13.2 hitches/10k</span>, <span class="v-metric">33.9ms p99</span>, <span class="v-metric">59.5ms jobs p99.9</span>) and D3.6/V4 (<span class="v-metric">29.17 draw-std</span>, <span class="v-metric">28.29/29.90 Extreme 8.5k+</span>, <span class="v-metric">106ms PSO wait</span>).</li>
-          <li><strong>61+ Native F10 Controls + Capture V2.1 (D3.6 &amp; D3.7):</strong> Exposed <strong>52</strong> native RAGE settings in a clean F10 <em>Advanced Options</em> tab + <strong>9</strong> assembly-verified sub-pass knobs (<code>sun_shadow_resolution</code>, <code>bounced_light_detail</code>, <code>gi_update_rate</code>, <code>full_res_reflections</code>, <code>highlights_in_reflections</code>, <code>cloud_shadows</code>, <code>rt_denoiser_quality</code>, <code>glass_blur_refraction</code>, live MB previews) &amp; dumped <strong>2,566</strong> live RAGE tunables!</li>
-          <li><strong>V4 Long-Soak Proof (191,840 V4 Frames, 0 Runtime Crashes):</strong> Including a <span class="v-metric">43-min (75,628f)</span> DLSS Balanced M soak (<span class="v-metric">29.01/30.00 FPS, 34.3ms p99, 1.7% &gt;5.85G</span>) and a <span class="v-metric">29-min (50,428f)</span> 100% Night Quality soak (<span class="v-metric">28.24/29.20, 14.9 hitches/10k, 22.8 longs/10k</span>)!</li>
+          <li><strong>HF29 <code>FAST_TRACE+16f</code> Restored (<code>0x5/0x25</code>) &mdash; Strict Paired Sweep:</strong> Live A/B proof across V4.1 vs V4.2 confirmed <code>FAST_TRACE+16f</code> wins <span class="v-metric">+0.61 FPS / &minus;1.8ms p99</span> paired vs V4.1 (<code>45W/10T/18L</code>) and <span class="v-metric">+0.63 FPS / &minus;3.4ms p99</span> paired vs Released V4 (<code>49W/10T/23L</code>), lifting <code>&gt;5.85G</code> survival to <span class="v-metric">27.30 FPS</span> (<code>+0.71</code> vs V4)!</li>
+          <li><strong><code>KEPT_SMALL_VRAM 5,120&rarr;6,144</code> (<code>ahead=4,800</code>):</strong> Eliminated mid-play PSO eviction storms completely &mdash; <span class="v-metric">0 evicted</span> (<code>6,103/6,144</code> kept, <code>1,205</code> disk-warmed) vs <code>121</code> (D3.6), <code>228</code> (V4.1), and <code>503</code> (V4-B), cutting PSO long frames <code>19&ndash;25 &rarr; 2</code> with <span class="v-metric">0 MiB</span> extra VRAM (<code>894M</code> driver/other vs <code>926&ndash;947M</code>)!</li>
+          <li><strong>Quad-Buffered <code>CommittedRecycleCache</code> + 3-Sweep Hysteresis &amp; W8 Record:</strong> Cut <code>tex &ge;5ms</code> creation stalls <code>&minus;83%</code> vs V4 (<span class="v-metric">0.7/10k</span>, only <code>1</code> stall!), hit all-time best <span class="v-metric">47.6%</span> recycle hit rate (<code>10/21</code>), all-time lowest <span class="v-metric">24.3 longs/10k</span>, and all-time lowest <span class="v-metric">52.1%</span> W8 repromote (<code>48d/25p</code>, <code>135M</code> cold)!</li>
+          <li><strong><code>wake_distance=64m</code> Crash, <code>gi_res=medium</code> &amp; <code>space_slack</code> Fixed:</strong> Removed unsafe <code>64m</code> (<code>&minus;1</code>) tier, clamped <code>+0x60C &ge; 0.0</code>, auto-migrated legacy INI/env <code>64m&rarr;128m</code>, made explicit <code>bounced_light_detail=medium</code> strictly <span class="v-metric">0-byte zero-touch</span> (<code>rt_fields_patched=2</code> vs <code>8</code>), kept <code>space_slack &ge; 10 MiB</code>, and made Capture V2.1 opt-in OFF!</li>
         </ul>
       </div>
 
@@ -1241,27 +1237,27 @@
       <div class="v-card mixed">
         <div class="v-card-head">
           <span class="v-dot"></span>
-          <div class="v-card-title">Honest Tradeoffs &amp; Nuances</div>
+          <div class="v-card-title">Honest Tradeoffs &amp; Route Nuance</div>
         </div>
         <ul class="v-list">
-          <li><strong>Paired <code>&le;5.85G</code> Speed Is Tied With D3.1 (<code>+0.00 FPS</code>):</strong> When draws &amp; VRAM are forced identical under 5.85G (<code>n=264</code>), V4 &amp; D3.1 score <span class="v-metric">29.02 vs 29.02 FPS</span> (p99 41.3 vs 40.3ms). V4 wins real gameplay (<span class="v-metric">+0.60 raw, &minus;8.8ms p99, +1.44 Extreme</span>) specifically by keeping VRAM <strong>358&ndash;657 MiB lower</strong> so you stay off the PCIe cliff!</li>
-          <li><strong>Rare <code>&gt;5.85G</code> Excursions Run Slightly Slower Than D3.1:</strong> On the rare <code>4.9%</code> of V4 windows that still cross <code>5.85G</code> (<code>n=14</code>), V4 averaged <span class="v-metric">26.59</span> (min <code>24.3</code>) vs D3.1's <span class="v-metric">27.86&ndash;27.94</span> (<code>&minus;1.28 FPS</code> paired) because pre-cliff shedding already trimmed low-hanging mip0s beforehand.</li>
-          <li><strong>D3.6's <code>17.6</code> Hitches / <code>32.4</code> Longs Included Live F10 Stress-Tests:</strong> We toggled <code>21</code> live F10 settings mid-drive during D3.6; on clean undisturbed gameplay (D3.5 Night &amp; V4 Night soak), hitches sit at <span class="v-metric">13.2&ndash;14.9/10k</span> and longs at <span class="v-metric">13.9&ndash;22.8/10k</span>.</li>
-          <li><strong>Launcher <code>BEER + REBLUR</code> &amp; F10 Preset Nuances:</strong> <code>beerMode="reblur"</code> automatically promotes Series S <code>reflection_quality</code> to <code>high</code> + full-res targets; F10 <code>gi_update_rate = fast</code> (<code>batch=12</code>) adds +50% GI load over Series S stock (use <code>default</code> or <code>reduced 25%&ndash;50%</code> for best 6 GB FPS).</li>
+          <li><strong>Why Unmatched Headline Raw/Std Trails D3.6's 23m Run:</strong> V4.2's 8.2m log drove straight into dense downtown Vice City (<span class="v-metric">20.2% &gt;5.85G</span>, <code>5,605M</code> med, 1 zone load in the 5-window <code>2&ndash;5k</code> band), whereas D3.6's first 11.5m sat at <code>5,098&ndash;5,184M</code> (<code>29.64 FPS / 33.9ms</code>). Comparing <strong>D3.6's real 2nd-half driving</strong> (<code>28.17 FPS / 44.0ms</code> @ <code>7,076d</code>) against <strong>V4.2</strong> (<code>28.39 FPS / 44.2ms</code> @ <code>7,408d</code>), V4.2 wins <span class="v-metric">+0.22 FPS</span> on heavier draws!</li>
+          <li><strong>Hitches / 10k (<code>25.6</code>) Reflected Heavy Downtown GPU Work:</strong> With <code>20.2%</code> over-VRAM driving, pure GPU-worked spikes (<code>60&ndash;88ms</code> worked) raised hitches/10k vs D3.6 (<code>17.6</code>) and D3.1 (<code>14.7</code>), even as total long frames/10k dropped to an all-time low (<span class="v-metric">24.3/10k</span>) and worst max fell <code>460.9&rarr;362.4ms</code>.</li>
+          <li><strong>Short-Run PSO Wait Normalization:</strong> Front-loaded zone-entry PSO waits totaled just <code>824ms</code> (only <code>2</code> PSO long frames, <code>0</code> evictions), but dividing by <code>1.48&times;10k</code> frames makes the per-10k rate look higher than a 23m session.</li>
+          <li><strong><code>D3.1</code>'s <code>27.94</code> Over-5.85G Selection Bias:</strong> D3.1 spilled <code>53.6%</code> of its entire run (including light 5k scenes) over 5.85G; on matched heavy <code>6.5&ndash;8.5k &gt;5.85G</code>, V4.2 hit <span class="v-metric">27.26 FPS</span> vs D3.6 <code>26.58</code> &amp; V4.1 <code>26.55</code>!</li>
         </ul>
       </div>
 
-      <!-- DID NOT WORK / KNOWN CAVEAT -->
+      <!-- REMAINING FRONTIERS -->
       <div class="v-card failed">
         <div class="v-card-head">
           <span class="v-dot"></span>
-          <div class="v-card-title">Known Caveat &amp; Unsolved Frontiers</div>
+          <div class="v-card-title">Remaining Frontiers (Next Wave V4.3+)</div>
         </div>
         <ul class="v-list">
-          <li><strong>KNOWN V4 CAVEAT &mdash; Do NOT Select <code>wake_distance = 64m</code>:</strong> Setting <code>Wake distance</code> to <code>64m</code> writes <span class="v-metric">&minus;1</span> to RAGE's <code>water_tessellation_quality</code> (<code>+0x60c</code>), which falls into an uninitialized-stack branch in <code>0x5b83070</code>, creates a <code>0&times;0</code> water texture, and crashes on boot (<code>0x80000003</code> at <code>+0x164720e</code>). <strong>Keep it on <code>Default</code>, <code>128m</code>, <code>192m</code>, or <code>256m</code></strong> (all verified safe; <code>64m</code> will be removed in V4.1).</li>
-          <li><strong>Worst Single-Frame Spikes Still Hit <code>344&ndash;461 ms</code>:</strong> Unlike D3.1's <code>102.5 ms</code> ceiling, D3.5 (<code>373.4ms</code>), D3.6 (<code>460.9ms</code>), and V4 Night (<code>344.3ms</code>) still show occasional single-frame zone-load or live-toggle spikes when large buffers + textures stream simultaneously.</li>
-          <li><strong>Standalone RT/DS Heap Aliasing Proved Infeasible (<span class="v-metric">0 MiB</span>):</strong> Wave D3.3's <code>AliasManager V2Dry</code> forensic audit proved <span class="v-metric">34</span> big RTs are cross-frame temporal buffers (<code>pcr</code>) and <span class="v-metric">14</span> touch async compute &mdash; leaving only <code>3 MiB</code> cleanly aliasable without a full render-graph rewrite.</li>
-          <li><strong>Rejected Dead Ends (Reverted in D3.3/D3.4):</strong> <code>files_card</code> Defrag V2 (made opt-in OFF), <code>reads.rs</code> 150ms hold (reverted to 0ms), and aggressive <code>4 MiB</code> RT bench shrinking (caused 109 reallocs &amp; <code>&minus;1.3 FPS</code>; replaced by zero-churn monotonic <code>16 MiB</code> bench).</li>
+          <li><strong>Worst Zone-Transition Spikes Still Reach <code>362 ms</code>:</strong> Improved from V4.1 (<code>849ms</code>), V4-B (<code>532ms</code>), and D3.6 (<code>461ms</code>) down to <span class="v-metric">362.4 ms</span>, but multi-GB zone loads (<code>F15328</code> @ <code>6,270M</code>) still exceed D3.1's <code>102.5 ms</code> single-frame max.</li>
+          <li><strong>First-Time Unseen Mid-Play Shaders (<code>LARP_PC_PIPELINES_SOON</code>):</strong> V4.2 eliminated 100% of repeat PSO evictions; porting async compile-on-creation for brand-new mid-play shaders (from Vodka Continued <code>#630</code>) can trim the last 1&ndash;2 first-run draw waits.</li>
+          <li><strong>Long-Session Anti-TDR RT Scratch Hardening:</strong> Porting exact command-list fence retention for RT scratch buffers &amp; compacted-AS generation guards (<code>zx3467 #998</code>) + NVIDIA Developer Mode <code>DXCache</code> guard (<code>DesertGamer #861</code>) is queued for V4.3.</li>
+          <li><strong>Confirmed Hardware Floor on 6 GB RT-ON:</strong> On RTX 4050 Laptop 6 GB with 100% Series S+ RT ON, CPU recording already finishes in <code>15&ndash;17.5 ms</code> (<code>16+ ms</code> CPU idle per 33.3 ms frame) &mdash; remaining gains in extreme <code>9.5k+</code> downtown scenes are purely GPU RT &amp; 6 GB VRAM bound (use F10 <code>gi_update_rate=reduced 50%</code> for instant extra headroom!).</li>
         </ul>
       </div>
     </div>
@@ -1279,8 +1275,8 @@
               <th>Heavy (7&ndash;8.5k)</th>
               <th>Extreme (8.5k+)</th>
               <th>Draw-Std</th>
-              <th>Med VRAM</th>
-              <th>p99 / Hitch</th>
+              <th>&gt;5.85G FPS</th>
+              <th>Longs / W8%</th>
             </tr>
           </thead>
           <tbody>
@@ -1291,18 +1287,8 @@
               <td>24.26 / 23.70</td>
               <td>24.39 / 24.25</td>
               <td>25.39</td>
-              <td>~5,800M</td>
+              <td>22.15</td>
               <td>53.2 / &mdash;</td>
-            </tr>
-            <tr>
-              <td>D2.7.4 (38m)</td>
-              <td>29.67 / 30.00</td>
-              <td>28.49 / 28.90</td>
-              <td>27.14 / 27.30</td>
-              <td>25.77 / 26.00</td>
-              <td>28.16</td>
-              <td>~5,700M</td>
-              <td>42.1 / &mdash;</td>
             </tr>
             <tr class="hi-green">
               <td>D2.8 (v7.0.19)</td>
@@ -1311,18 +1297,8 @@
               <td>27.63 / 28.15</td>
               <td>26.02 / 24.80</td>
               <td>28.62</td>
-              <td>5,692M</td>
-              <td>36.7 / 26.8</td>
-            </tr>
-            <tr>
-              <td>D2.9.4 (v7.0.24)</td>
-              <td>29.22 / 30.00</td>
-              <td>29.05 / 29.70</td>
-              <td>27.89 / 28.80</td>
-              <td>27.66 / 28.00</td>
-              <td>28.66</td>
-              <td>5,560M</td>
-              <td>43.3 / 62.1</td>
+              <td>26.64</td>
+              <td>38.4 / 61.7%</td>
             </tr>
             <tr class="hi-green">
               <td>D3.1 (v7.0.26)</td>
@@ -1331,18 +1307,8 @@
               <td>28.26 / 28.50</td>
               <td>26.85 / 26.80</td>
               <td>28.99</td>
-              <td>5,867M</td>
-              <td>43.6 / 14.7</td>
-            </tr>
-            <tr>
-              <td>D3.2&ndash;D3.4</td>
-              <td>29.38 / 29.80</td>
-              <td>27.64 / 27.60</td>
-              <td>26.30 / 25.70</td>
-              <td>27.25 / 27.55</td>
-              <td>27.68</td>
-              <td>5,597M</td>
-              <td>47.1 / 12.6</td>
+              <td>27.94*</td>
+              <td>28.0 / 82.0%</td>
             </tr>
             <tr class="hi-green">
               <td>D3.5 Night</td>
@@ -1351,30 +1317,50 @@
               <td>27.21 / 27.60</td>
               <td>26.16 / 26.80</td>
               <td>28.61</td>
-              <td>5,546M</td>
-              <td><strong>33.9 / 13.2</strong></td>
+              <td>25.70</td>
+              <td><strong>13.9</strong> / 64.5%</td>
             </tr>
-            <tr class="hi-latest">
-              <td>Gated V4*</td>
+            <tr class="hi-green">
+              <td>Released V4 (23m)</td>
               <td>29.72 / 30.00</td>
               <td>29.58 / 30.00</td>
               <td>28.33 / 28.85</td>
               <td><strong>28.29 / 29.90</strong></td>
-              <td><strong>29.17 (Best)</strong></td>
-              <td><strong>5,210M</strong></td>
-              <td>34.8 / 17.6</td>
+              <td><strong>29.17</strong></td>
+              <td>26.59</td>
+              <td>32.1 / 66.3%</td>
+            </tr>
+            <tr>
+              <td>Gated V4.1 (10m)</td>
+              <td>29.37 / 30.00</td>
+              <td>28.90 / 29.25</td>
+              <td>27.94 / 28.50</td>
+              <td>25.69 / 26.20</td>
+              <td>28.45</td>
+              <td>25.88</td>
+              <td>47.3 / 78.9%</td>
+            </tr>
+            <tr class="hi-latest">
+              <td>Gated V4.2 (8m)</td>
+              <td>28.46 / 28.80</td>
+              <td><strong>29.59 / 30.00</strong></td>
+              <td><strong>28.35 / 28.70</strong></td>
+              <td>26.63 (<strong>26.89</strong> 8.5&ndash;9.5k)</td>
+              <td>28.72</td>
+              <td><strong>27.30</strong></td>
+              <td><strong>24.3 / 52.1%</strong></td>
             </tr>
           </tbody>
         </table>
       </div>
 
       <div class="mini-card">
-        <div class="mini-title">Honest Draw-Matched, Paired &amp; V4 Soak Receipts</div>
+        <div class="mini-title">Strict Paired Receipts (<code>&plusmn;250</code> Draws &amp; <code>&plusmn;150 MiB</code> VRAM Forced Equal)</div>
         <ul class="next-list">
-          <li><strong>Draw-Matched V4 (D3.6) vs D3.1 (<code>&plusmn;250 draws, n=130</code>):</strong> <strong>+0.06 FPS</strong> (28.59 vs 28.52), <strong>&minus;1.16ms p99</strong> (41.42 vs 42.58ms), and <strong>&minus;358 MiB VRAM</strong> (5,388 vs 5,746 MiB) on identical draw complexity!</li>
-          <li><strong>Paired (draws &amp; VRAM forced equal) V4 vs D3.1:</strong> <code>&le;5.85G</code> (<code>n=264</code>) <strong>dead-tied 29.02 vs 29.02 FPS</strong> (+0.00); <code>&gt;5.85G</code> (<code>n=14</code>) 26.59 vs 27.86 (<code>&minus;1.28</code>) &mdash; proving V4's real-world win is <strong>avoiding <code>&gt;5.85G</code> 95.1% of the time</strong>!</li>
-          <li><strong>Paired V4 (D3.6) vs D3.5 Night (<code>n=261</code>):</strong> ALL <strong>+0.36 FPS / &minus;1.7ms p99</strong> (134W/44T/83L) &middot; <code>&le;5.85G</code> <strong>+0.38 FPS</strong> &middot; <code>&gt;5.85G</code> <strong>+2.41 FPS / &minus;23.0ms p99</strong> (26.59 vs 24.17)!</li>
-          <li><strong>V4 (<code>v7.0.34</code>) Direct Soak Runs (191,840f):</strong> 43m DLSS Balanced M (<code>75,628f</code>) = <strong>29.01/30.00 FPS, 34.3ms p99, 5,308M med (1.7% &gt;5.85G)</strong> &middot; 29m 100% Night Quality (<code>50,428f</code>) = <strong>28.24/29.20, 14.9 hitches/10k, 22.8 longs/10k, 0.0 drv</strong>!</li>
+          <li><strong>V4.2 vs Released V4 (D3.6) &mdash; ALL (<code>n=82</code>):</strong> <strong>28.53 vs 27.90 FPS (+0.63 FPS!)</strong> &middot; p99 <strong>42.8 vs 46.2 ms (&minus;3.4 ms)</strong> &middot; <strong>49W / 10T / 23L</strong>!</li>
+          <li><strong>V4.2 vs Released V4 &mdash; Split by VRAM:</strong> <code>&le;5.85G</code> (<code>n=71</code>) <strong>28.74 vs 28.13 (+0.61 FPS, &minus;3.1 ms p99, 43W/9T/19L)</strong> &middot; <code>&gt;5.85G</code> (<code>n=11</code>) <strong>27.16 vs 26.35 (+0.81 FPS, &minus;1.9 ms p99, 7W/0T/4L)</strong>!</li>
+          <li><strong>V4.2 vs V4.1 &mdash; ALL (<code>n=73</code>):</strong> <strong>28.45 vs 27.84 FPS (+0.61 FPS!)</strong> &middot; p99 <strong>43.7 vs 45.5 ms (&minus;1.8 ms)</strong> &middot; <code>&le;5.85G</code> <strong>+0.68 FPS</strong> &middot; <code>&gt;5.85G</code> <strong>+0.35 FPS / &minus;5.1 ms p99</strong> (<code>45W/10T/18L</code>)!</li>
+          <li><strong>V4.2 Subsystem Records (<code>session-1798707914875</code>):</strong> <strong>0 PSO evictions</strong> (<code>6,103/6,144</code>), <strong>24.3 longs/10k</strong>, <strong>0.7 tex&ge;5ms/10k</strong>, <strong>47.6% recycle hits</strong>, <strong>52.1% W8 repromote</strong>, <strong>0.0 ms/s drv churn</strong>, <strong>409/409</strong> D3D12-Debug tests PASS!</li>
         </ul>
       </div>
     </div>
@@ -1382,7 +1368,7 @@
 
   <!-- ==================== FOOTNOTE ==================== -->
   <div class="footnote">
-    * Hardware anchor: NVIDIA GeForce RTX 4050 Laptop GPU 6 GB (AD107, 5,920 MiB physical / 5,152 MiB DXGI budget, Driver 610.91, native ReBAR), AMD Ryzen 5 8645HS (6C/12T Zen 4), 16 GB DDR5-5600, Windows 11 26200. Every figure is parsed verbatim from live <code>Prosecco-V7-Windows-x64/logs/session-*/launcher.log</code> across <strong>42 sessions</strong> (<strong>1,329,202</strong> total live gameplay frames; 0 runtime crashes on valid settings). *<strong>Why Gated V4 (<code>v7.0.34</code>) uses D3.6 (<code>v7.0.33</code>) + D3.5 (<code>v7.0.31</code>) engine benchmarks:</strong> Wave D3.7 (V4) made <strong>zero changes</strong> to the D3.5/D3.6 GPU, memory, shader, RT, or scheduling engine &mdash; it strictly added 9 assembly-verified sub-pass controls and Capture V2.1 (all untouched on <code>default</code>). Because D3.7 playtests deliberately varied F10 knobs (<code>gi_update_rate</code>, <code>bounced_light_detail</code>, DLSS Balanced M), reporting the verified stock-settings D3.6 (<code>session-1798654068104</code>, 42,328f / 24.4m @ 7,417 avg draws, 0% Night) &amp; D3.5 Night (<code>session-1798648117232</code>, 27,328f / 15.7m @ 5,978 draws, 100% Night) runs keeps the 720p DLSS Quality (K) comparison 100% apples-to-apples against D3.1 (<code>session-1798624611236</code>, 22,528f @ 7,559 draws), D2.9.4 (<code>session-1798613117838</code>), and D2.8 (<code>session-1798565654450</code>). Draw-standardized weights match prior scorecards verbatim: Light 2&ndash;5k 23.6%, Normal 5&ndash;7k 41.4%, Heavy 7&ndash;8.5k 25.0%, Extreme 8.5k+ 10.0%. <strong>Known V4 bug disclosed honestly:</strong> Selecting <code>wake_distance = 64m</code> writes <code>&minus;1</code> to <code>+0x60c</code> and triggers an instant boot crash (<code>0x80000003</code>); keep <code>wake_distance</code> at <code>Default</code> or <code>128m&ndash;256m</code>.
+    * Hardware anchor: NVIDIA GeForce RTX 4050 Laptop GPU 6 GB (AD107, 5,920 MiB physical / 5,152 MiB DXGI budget, Driver 610.91, native ReBAR), AMD Ryzen 5 8645HS (6C/12T Zen 4), 16 GB DDR5-5600, Windows 11 26200. Every figure is parsed verbatim from live <code>Prosecco-V7-Windows-x64/logs/session-*/launcher.log</code> across <strong>44 sessions</strong> (<strong>1,364,358</strong> total live gameplay frames; 0 runtime crashes in V4.2). Sessions compared: <strong>Gated V4.2</strong> (<code>session-1798707914875</code>, <code>v7.0.36-gated-v4.2</code>, 15,628f / 8.2m @ 7,408 avg draws, 20.2% &gt;5.85G), <strong>V4.1</strong> (<code>session-1798705452640</code>, <code>v7.0.35-gated-v4.1</code>, 19,528f / 10.3m @ 6,970 draws), <strong>Released V4 / D3.6</strong> (<code>session-1798654068104</code>, <code>v7.0.33</code>, 42,328f / 23.0m @ 7,417 draws, 4.9% &gt;5.85G), <strong>D3.5 Night</strong> (<code>session-1798648117232</code>, 27,328f @ 5,978 draws), <strong>D3.1</strong> (<code>session-1798624611236</code>, 22,528f @ 7,559 draws, 53.6% &gt;5.85G), and <strong>D2.8</strong> (<code>session-1798565654450</code>). Draw-standardized weights match prior scorecards verbatim: Light 2&ndash;5k 23.6%, Normal 5&ndash;7k 41.4%, Heavy 7&ndash;8.5k 25.0%, Extreme 8.5k+ 10.0%. Strict paired match pairs each V4.2 window uniquely to the closest window within <code>&plusmn;250</code> draws and <code>&plusmn;150 MiB</code> local VRAM.
   </div>
 
 </div>

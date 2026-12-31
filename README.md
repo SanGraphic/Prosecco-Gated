@@ -1,18 +1,18 @@
 <div align="center">
 
-# Prosecco-Gated — Wave D3.1 (Prosecco V7 Native `v7.0.26-gated-d3.1`)
+# Prosecco Gated V4 — (Prosecco V7 Native `v7.0.34-gated-d3.7`)
 
-**100% Series S+ native fidelity on 6 GB VRAM (RTX 4050 Laptop verified) — Zero visual downgrades, Zero-Trust 8-Gate audited, 936,110 live gameplay frames across 28 runs, 0 crashes.**
+**100% Series S+ native fidelity on 6 GB VRAM (RTX 4050 Laptop verified) — Zero visual downgrades, Zero-Trust 8-Gate audited, 1,329,202 live gameplay frames across 42 runs, 61+ native F10 graphics/sub-pass controls, −657 MiB median VRAM & 0.0 ms driver thread churn.**
 
-[![Version](https://img.shields.io/badge/Prosecco%20V7-v7.0.26%20%C2%B7%20Wave%20D3.1-2ea060?style=for-the-badge)](https://github.com/SanGraphic/Prosecco-Gated/releases)
-[![Frames Audited](https://img.shields.io/badge/Frames%20Audited-936%2C110%20%C2%B7%200%20Crashes-1e7e4b?style=for-the-badge)](#full-honest-benchmark-report)
-[![Draw-Std Record](https://img.shields.io/badge/Draw--Std%20720p-28.99%20FPS%20%C2%B7%2014.7%20Hitch%2F10k-141720?style=for-the-badge)](#draw-standardized-720p-matrix--paired-matching-receipts)
+[![Version](https://img.shields.io/badge/Prosecco%20Gated-V4%20%C2%B7%20v7.0.34-2ea060?style=for-the-badge)](https://github.com/SanGraphic/Prosecco-Gated/releases)
+[![Frames Audited](https://img.shields.io/badge/Frames%20Audited-1%2C329%2C202%20%C2%B7%2042%20Runs-1e7e4b?style=for-the-badge)](#full-honest-benchmark-report)
+[![Draw-Std Record](https://img.shields.io/badge/Draw--Std%20720p-29.17%20FPS%20%C2%B7%205%2C210M%20VRAM-141720?style=for-the-badge)](#draw-standardized-720p-matrix--honest-receipts)
 [![License: GPL v3](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 
 <br />
 
 <a href="docs/prosecco_v7_honest_benchmark.png">
-  <img src="docs/assets/01-hero-benchmark.png" alt="Prosecco-Gated Wave D3.1 vs D3, D2.9.4, D2.8 & Stock V7 Darkmode Hero Benchmark — 28.99 Draw-Std FPS Record, 27.94 >5.85G Survival (24.0 Floor), 14.7 Hitches/10k, 102.5 ms Max Present, 63.7 ms jobs p99.9, 82 Drv Avg, 936,110 Frames, 0 Crashes" width="100%" />
+  <img src="docs/assets/01-hero-benchmark.png" alt="Prosecco Gated V4 (v7.0.34) vs Wave D3.1, D2.8 & Stock V7 Darkmode Hero Benchmark — 29.17 Draw-Std FPS Record, 28.29 Extreme 8.5k+, 5,210M Median VRAM (−657M), 4.9% >5.85G, 34.8 ms p99, 0.0 ms Driver Churn, 61+ F10 Controls, 1,329,202 Live Frames" width="100%" />
 </a>
 
 </div>
@@ -20,14 +20,18 @@
 ---
 
 > [!IMPORTANT]
-> **Every single number in this repository is parsed verbatim from live `launcher.log` sessions across 28 runs (`936,110` real gameplay frames, `0` crashes)** on an **RTX 4050 Laptop 6 GB** (`5,920 MiB` physical VRAM / `5,152 MiB` DXGI budget, Driver `610.91`, native ReBAR), **Ryzen 5 8645HS** (6C/12T Zen 4), **16 GB DDR5-5600**, Windows 11 26200. Both verified breakthroughs *and* honest caveats, confounders, and remaining unsolved frontiers are documented below with zero sugarcoating.
+> **Brutally Honest Benchmark Note:** **Prosecco Gated V4 (`v7.0.34-gated-d3.7`)** runs the **exact same core GPU, VRAM, memory, RT, and shader engine** as Waves D3.5/D3.6 (`v7.0.31`–`v7.0.33`) — Wave D3.7 strictly added 9 assembly-verified sub-pass controls and Capture V2.1 (all untouched on `default`). To keep the 720p DLSS Quality (K) comparison **100% apples-to-apples** against Stock V7, Wave D2.8, and Wave D3.1, the V4 benchmark column uses our verified stock-settings D3.6 (`session-1798654068104`, `42,328` frames / `24.4 min` @ `7,417` avg draws) and D3.5 Night (`session-1798648117232`, `27,328` frames / `15.7 min`, `100%` Night) engine runs, supplemented by `191,840` direct V4 soak frames (`1,329,202` total live gameplay frames across `42` runs on an **RTX 4050 Laptop 6 GB**, `5,920 MiB` physical / `5,152 MiB` DXGI budget, Driver `610.91`, **Ryzen 5 8645HS**, **16 GB DDR5-5600**, Windows 11 26200). Both verified breakthroughs *and* honest tradeoffs/caveats are reported below with zero sugarcoating.
+
+> [!WARNING]
+> **Known V4 (`v7.0.34`) Caveat — Leave `Wake distance` (`wake_distance`) on `Default` or `128m` / `192m` / `256m`:**
+> Do **not** select **`64m`** under F10 → *Advanced Options* → *Wake distance*. In `v7.0.34`, `64m` writes `-1` to RAGE's `water_tessellation_quality` (`+0x60c`), which falls through RAGE's `0..=5` switch in `0x5b83070` into an uninitialized stack slot, tries to allocate a `0×0` water-sim texture, and triggers an instant boot crash (`0x80000003` at `+0x164720e`). Keeping `wake_distance` at `Default` (`128m`, `192m`, `256m`, or `256m ultra`) is 100% crash-free (`191,840` verified V4 gameplay frames, `0` runtime crashes). The unsafe `64m` choice will be removed in V4.1.
 
 ## Quick Start (Plug & Play Release)
 
-1. Download **`Prosecco-Gated-V7-Windows-x64.zip`** from [**GitHub Releases**](https://github.com/SanGraphic/Prosecco-Gated/releases) and extract it into a new writable folder. *(Standalone `Prosecco-Launcher.exe`, `prosecco.exe`, the clean source archive `Prosecco-Gated-V7-Wave-D3.1-source.zip`, and `SHA256SUMS.txt` are also attached to each release.)*
+1. Download **`Prosecco-Gated-V4-Windows-x64.zip`** from [**GitHub Releases**](https://github.com/SanGraphic/Prosecco-Gated/releases) and extract it into a new writable folder. *(Standalone `Prosecco-Launcher.exe`, `prosecco.exe`, the clean source archive `Prosecco-Gated-V4-source.zip`, and `SHA256SUMS.txt` are also attached to each release.)*
 2. Run **`Prosecco-Launcher.exe`** and point it to your own compatible Xbox Series S game copy (`1.0.2.1`).
-3. On first run (or under **Graphics preset**), select **`6 GB Series S 1:1`** — pre-configured with our exact verified settings, **`native/Prosecco-Reblur.dll`** (NVIDIA NRD v4.18.0 specular denoiser) pre-bundled inside the Windows release ZIP, and all Wave D3.1 engine + launcher defaults active automatically (no `.bat` file needed).
-4. Click **Prepare shaders** (or **Play** directly). *(First launch after upgrading automatically refreshes only the updated PSOs in ~5–15 s while keeping 4,000+ cached PSOs warm.)* Press **F9** for live FPS/VRAM telemetry and **F10** for live settings.
+3. On first run (or under **Graphics preset**), select **`6 GB Series S 1:1`** — pre-configured with our exact verified settings, **`native/Prosecco-Reblur.dll`** (NVIDIA NRD v4.18.0 specular denoiser) pre-bundled inside the Windows release ZIP, and all Prosecco Gated V4 engine + launcher defaults active automatically (no `.bat` file needed).
+4. Click **Prepare shaders** (or **Play** directly). Press **F9** for live FPS/VRAM telemetry and **F10** for live settings — including the brand-new **Advanced Options** tab (`52` native RAGE cvars + `9` assembly-verified sub-pass knobs with live MB VRAM deltas).
 
 > [!NOTE]
 > **Zero copyrighted game files are included.** `Prosecco-Native-V7.exe`, `render.pack`, and `render.pipelines` are generated locally from your own game files. All forbidden shader-translator/pack/limit files (`crates/larp-shader-native`, `crates/larp-pack`, `native/crates/tequila-pc/src/render/limit.rs`, `native/crates/tequila-pc/src/engine/textures.rs`) remain **byte-for-byte identical** to stock Prosecco V7.
@@ -38,79 +42,84 @@
 
 Stock Prosecco V7's 6 GB preset downgraded `draw_scale` to `50%` (and previously hardcoded `lod_scale=0.5`, breaking the draw-distance slider), dropped `texture_detail` to `1 level down` / `-2`, enabled VRS, capped VRAM artificially at `5000 MiB`, used `DLSS Balanced`, and left `BEER + REBLUR` off.
 
-**Prosecco-Gated** replaces the default 6 GB first-run & factory template (`launcher/src/graphics-template.json`, `fit.rs`, `graphics-preset.ts`, `process/environment.rs`) with **`6 GB Series S 1:1`**:
+**Prosecco Gated V4** replaces the default 6 GB first-run & factory template (`launcher/src/graphics-template.json`, `fit.rs`, `graphics-preset.ts`, `process/environment.rs`) with **`6 GB Series S 1:1`**:
 
-| Category | Stock V7 6 GB Preset | Prosecco-Gated **`6 GB Series S 1:1`** |
+| Category | Stock V7 6 GB Preset | Prosecco Gated V4 **`6 GB Series S 1:1`** |
 | :--- | :--- | :--- |
-| **Upscaling & Render Res** | DLSS Balanced (`default`) | **DLSS Quality (`1280×720 → 1080p`, Model `K`)**, sharpening `off` |
+| **Upscaling & Render Res** | DLSS Balanced (`default`) | **DLSS Quality (`1280×720 → 1080p`, Model `K`)** (DLSS Balanced + Preset `M` also verified!), sharpening `off` |
 | **Textures & Draw Distance** | `1 level down`, `draw_scale=50%`, `autoDraw=true` | **`texture_detail=full`**, **`draw_scale=100%`**, **`autoDraw=false`** (native `lod_scale=1.0`), **`10 m` imposter / `50 m` far tree crossfade** |
 | **Crowds, Traffic & Shadows** | Trimmed (`bvh=low`, `vrs=on`, `local/rt shadows=low`) | **`100%` crowds & traffic**, **`vrs_enabled=off`**, **`shadow_particle_shadows=on`**, **100% native Series S engine quality** |
 | **RT Reflections & Roads** | `BEER Performance` (no REBLUR) | **`BEER + REBLUR`** (`V716_REBLUR traced+toksvig`) + **`V722_ROAD_TILES`** + **Smart `16×`/`8×` AF (`aniso_smart`)** |
+| **F10 Native Controls** | Minimal basic menu | **61+ live/boot F10 controls** (52-option **Advanced Options** tab + 9 assembly-verified RT/GI/shadow/water sub-pass knobs + live MB cost previews) |
 | **Frame Pacing & Latency** | `60 FPS` target, Reflex `on`, `cardBudget=5000 MiB` | **`30 FPS` locked** (`frame_rate=30`, `desired_fps=30`), **FG OFF** (XeSS 2× ready on toggle), **Reflex `boost`**, **`cardBudget=Auto`** (native DXGI) |
 | **Automatic Play Env Defaults** | Manual `.bat` required | **`LARP_PC_JOB_LOOK=15x2`**, **`LARP_PC_TEXTURE_BIAS=soft`**, **`LARP_ANISO_ALL=1`** injected automatically on native Play (user overrides always win) |
 
 ---
 
-## Phase-by-Phase Progression (Very First Build → Wave D3.1)
+## Phase-by-Phase Progression (Very First Build → Prosecco Gated V4)
 
 <div align="center">
-  <img src="docs/assets/02-progression-chart.png" alt="Darkmode Phase-by-Phase Progression Chart across 26 Live Milestone Sessions — Stock 6GB Preset, 624p Full Fidelity, and Pure 720p DLSS Quality K through Wave D3.1" width="100%" />
+  <img src="docs/assets/02-progression-chart.png" alt="Darkmode Phase-by-Phase Progression Chart across 31 Live Milestone Sessions — Stock 6GB Preset, 624p Full Fidelity, and Pure 720p DLSS Quality K through Wave D3.1, D3.5, and Prosecco Gated V4" width="100%" />
 </div>
 
-| Phase / Build | Fidelity & Route | Frames | Avg / Med FPS | `>5.85 GiB` FPS | Present p99 | CPU Rec p50/p99 | Longs / Hitch (10kf) | True Drv Avg | Honest Engineering Outcome |
+| Phase / Build | Fidelity & Route | Frames | Avg / Med FPS | `>5.85 GiB` FPS (%) | Present p99 | Med VRAM | Longs / Hitch (10kf) | True Drv Avg | Honest Engineering Outcome |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **Stock V7 #1 (F1)** | `720p M · 2×FG · tex -2 · lod 0.5` | 38,400 | 27.72 / 28.45 | 20.64 | 46.0 ms | 17.0 / — | 61.7 / — | 988* | **BASELINE** — Downgraded 6 GB preset (half draw dist, no REBLUR); 639 SL warns, 4.87s PSO wait. |
-| **Phase 7.0 (Full)** | `624p Bal K · 100% Full + REBLUR` | 18,900 | 25.10 / 25.05 | 22.86 | 46.7 ms | 24.6 / — | 31.2 / — | 443* | **FULL ANCHOR** — 1st 100% Series S+ run (4★ cops stress, 7.9k d): 0 `0x80070057`, 16× AF, 32/32 REBLUR. |
-| **Pre-D / C.1** | `624p Bal K · FG OFF · Full` | 31,800 | 29.24 / 30.00 | 28.32 | 34.3 ms | 18.1 / — | 53.1 / — | 160* | **624P PEAK** — Fixed Wave C L0 cliff (`-750M`); 70.8% locked at 624p; 9.6M tex-global prunes, 1.56M fence skips. |
-| **Wave D2.4** | **`100% 720p Quality K · FG OFF`** | 32,550 | 25.02 / 24.90 | 22.15 | 53.2 ms | 18.7 / — | 79.3 / — | 274 | **720P BASE** — Closed D2 deadlock (`-332M` early), `-91%` PSO evict; broke ring cache (`0`) & hit 5.9G wall. |
-| **Wave D2.5–D2.6** | `100% 720p Quality K · FG OFF` | 126,020 | 27.94 / 28.70 | 26.98 | 45.2 ms | 17.0 / — | 42.9 / — | 149 | **+2.9 / +4.8 FPS** — Restored ring cache (`128M`), 5-tier WDDM residency, `pin_range` (`23→0` `0x80070057`). |
-| **Wave D2.7** | `100% 720p Quality K · FG OFF` | 8,728 | 25.95 / 29.30 | 14.43 | 42.7 ms | 16.1 / — | 147.8 / — | 1,583* | **LOCKUP BUG** — 98 native DXILs + `trim_34fb` crushed `<5.85G`, but `space=NORMAL` caused 4.5 FPS lockup. |
-| **Wave D2.7.2–4** | `100% 720p Quality K · 5.83k d` | 68,428 | 28.37 / 29.00 | 27.16 | 42.1 ms | 13.9 / 19.8 | 26.2 / — | 92 | **38M MARATHON** — Closed-loop SpillGuard; lowest pre-D3 longs (`26.2/10k`) & drv (`92`); 300f RT/DS repromoted `82.9%`. |
-| **Wave D2.8** | `100% 720p Quality K · 6.29k d` | 13,528 | 28.68 / 29.85 | 26.64 | 36.7 ms | 15.0 / 21.9 | 38.4 / 26.8 | 139 | **PRIOR PACING** — 33 upstream ports: `28.62` draw-std, `36.7 ms` p99, `54.5%` locked (`100%` clear night, `25% >5.85G`). |
-| **Wave D2.9.1–3** | `100% 720p Quality K · 5.7–7.4k d` | 110,484 | 27.08 / 27.50 | 26.19 | 51.0 ms | 16.8 / 32.8 | 107.8 / 93.3 | 330 | **D2.9 CHURN** — CNF-parity bring-up: fixed `files_card` waits & `5,120` PSO cap, but `STARVED` & `RtdsPool` stuttered. |
-| **Wave D2.9.4** | `100% 720p Quality K · 6.44k d` | 25,828 | 28.64 / 29.50 | 24.04 | 43.3 ms | 14.6 / 28.0 | 100.3 / 62.1 | 299 | **PRIOR STD-FPS** — `28.66` draw-std (`0%` night, `5.3% >5.85G`), `0` PSO evict; `static_source_hash` caused `62.1` hitches/10k. |
-| **Wave D3** | `100% 720p Quality K · 6.30k d` | 26,428 | 27.45 / 27.60 | 25.97 | 46.5 ms | 15.0 / 21.2 | 32.5 / 19.8 | 151 | **STUTTER FIX** — Killed stutter (`19.8` hitches, `0` unex, `65.9 ms` p99.9); `mip0_shed` (8G) & `hand_over` cost `-1.19` std FPS. |
-| **Wave D3.1** | **`100% 720p Quality K · 7.56k d`** | **22,528** | **28.30 / 28.80** | **27.94** | **43.6 ms*** | **16.0 / 23.5*** | **28.0 / 14.7** | **82** | **ALL-TIME KING** — **`28.99` draw-std (`29.03` fw)**, **`27.94 >5.85G` (`24.0` floor!)**, **`14.7` hitches/10k** (`21.9%` CPU-starved), **`102.5 ms` max**, **`63.7 ms` `jobs` p99.9**, **`82` drv**, **`19.1` submits/f**, **`114` PSO wait/10k**! |
+| **Stock V7 #1 (F1)** | `720p M · 2×FG · tex -2 · lod 0.5` | 38,400 | 27.72 / 28.45 | 20.64 | 46.0 ms | ~5,800M | 61.7 / — | 988* | **BASELINE** — Downgraded 6 GB preset (half draw dist, no REBLUR); 639 SL warns, 4.87s PSO wait. |
+| **Pre-D / C.1** | `624p Bal K · FG OFF · Full` | 31,800 | 29.24 / 30.00 | 28.32 | 34.3 ms | ~5,600M | 53.1 / — | 160* | **624P PEAK** — Fixed Wave C L0 cliff (`-750M`); 70.8% locked at 624p; 9.6M tex-global prunes. |
+| **Wave D2.4–D2.6** | **`100% 720p Quality K · FG OFF`** | 158,570 | 27.94 / 28.70 | 26.98 | 45.2 ms | ~5,750M | 42.9 / — | 149 | **720P RAMP** — Closed D2 deadlock, restored ring cache (`128M`), 5-tier WDDM residency (`+4.8 >5.85G`), `pin_range`. |
+| **Wave D2.7.2–4** | `100% 720p Quality K · 5.83k d` | 68,428 | 28.37 / 29.00 | 27.16 | 42.1 ms | ~5,700M | 26.2 / — | 92 | **38M MARATHON** — Closed-loop SpillGuard; lowest pre-D3 longs (`26.2/10k`) & drv (`92`); 300f W8 repromoted `82.9%`. |
+| **Wave D2.8** | `100% 720p Quality K · 6.29k d (N)` | 13,528 | 28.68 / 29.85 | 26.64 (25%) | 36.7 ms | 5,692M | 38.4 / 26.8 | 139 | **PRIOR PACING** — 33 upstream ports: `28.62` draw-std, `36.7 ms` p99, `54.5%` locked (`100%` night). |
+| **Wave D2.9–D3** | `100% 720p Quality K · 6.3–6.4k d` | 162,740 | 27.45 / 27.60 | 25.97 (20%) | 46.5 ms | 5,674M | 32.5 / 19.8 | 151 | **D3 STUTTER FIX** — 18 DXILs + 14 crash guards + `0` unex; `mip0_shed` (8G) & `hand_over` cost `-1.19` std. |
+| **Wave D3.1** | `100% 720p Quality K · 7.56k d` | 22,528 | 28.30 / 28.80 | **27.94** (54%) | 43.6 ms | 5,867M | 28.0 / 14.7 | 82 | **CLIFF & MAX KING** — `28.99` std, **`27.94 >5.85G` (`24.0` floor)**, **`102.5 ms` max**, `19.1` submits/f; still `53.6% >5.85G`. |
+| **Wave D3.2–3.3** | `100% 720p Quality K · 6.7–8.0k d` | 63,384 | 27.86 / 28.50 | 25.87 (22%) | 45.6 ms | 5,456M | 44.4 / 22.6 | 152 | **LESSONS LEARNED** — 4 MiB RT bench shrink caused 109 reallocs; `V2Dry` proved standalone RT/DS alias caps `~3 MiB`. |
+| **Wave D3.4** | `100% 720p Quality K · 6.69k d` | 24,328 | 27.54 / 27.90 | 25.65 (23%) | 47.1 ms | 5,597M | 36.6 / 12.6 | 227 | **CLEAN RECYCLE** — Monotonic `16M` RT bench + 3-tier RT/DS recycle (`31` parked) + size-tiered W8 (`73.2%`); `12.6` hitch! |
+| **Wave D3.5** | `100% 720p Quality K · 5.98k d (N)` | 27,328 | **28.98 / 30.00** | 25.70 (4.6%) | **33.9 ms** | 5,546M | **13.9 / 13.2** | **0.0** | **NIGHT & STUTTER KING** — `field` low-pack + pre-cliff `mip0` + `NV disable-profiling`: **`0.0` drv, `59.5 ms` p99.9, `5,966M` pk!** |
+| **Gated V4*** | **`100% 720p Quality K · 7.42k d`** | **42,328** | **28.90 / 29.90** | **26.59** (4.9%) | **34.8 ms** | **5,210M** | **32.4 / 17.6** | **0.0** | **V4 ENGINE KING** — **`29.17` draw-std**, **`28.29 / 29.90` Extreme `8.5k+`**, **`-657M` VRAM**, **`0.0` drv**, **`106` PSO** + **61+ F10 knobs!** |
 
-*(Wave D3.1 raw p99/rec reflect `7,559` avg draws & `68.6% >=7k` draws; on draw/VRAM-matched pairs D3.1 beat D2.8 by `−6.4 ms` p99, D2.9.4 by `−17.4 ms`, and D3 by `−8.8 ms`, with `4.5–6.5k` rec at `13.6 / 19.5 ms` and `8.5k+` rec at `18.3 / 26.8 ms` vs D2.8 `50.8 ms`!)*
+*(Direct V4 `v7.0.34` soak verification across `191,840` additional frames: `43-min` `75,628f` DLSS Balanced Preset M run = **`29.01 avg / 30.00 med FPS, 34.3 ms p99, 5,308M med (1.7% >5.85G), 34 RT/DS recycle hits, 0.0 drv`**; `29-min` `50,428f` `100%` Night DLSS Quality run = **`28.24 avg / 29.20 med FPS, 14.9 hitches/10k, 22.8 longs/10k, 0.0 drv`**!)*
 
 ---
 
 ## Honest Engineering Scorecard — What Worked, What Partially Works, What Remains
 
 <div align="center">
-  <img src="docs/assets/03-system-scorecard.png" alt="Darkmode Honest Engineering Scorecard — Wave D3.1 Proven Breakthrough Wins, Partially Working / Confounders, and Unsolved Frontiers" width="100%" />
+  <img src="docs/assets/03-system-scorecard.png" alt="Darkmode Honest Engineering Scorecard — Prosecco Gated V4 Proven Breakthrough Wins, Honest Tradeoffs, Known Caveats & Unsolved Frontiers" width="100%" />
 </div>
 
-### Core Architecture Changes Merged & Improved Since Wave D2.8 (`v7.0.19` → `v7.0.26-gated-d3.1`)
+### Everything Built, Verified & Shipped Since Wave D3.1 (`v7.0.26` → **Prosecco Gated V4 `v7.0.34`**)
 
-- **Wave D3.1 Surgical Breakthrough Fixes (`v7.0.26-gated-d3.1`):**
-  - **Cliff-Only Rate-Limited GPU Mip-0 Shedder (`render/files.rs`):** Moved hysteresis strictly to the real 6 GB PCIe cliff (**`5,856 → 5,680 MiB`** on `5,920 MiB` cards), added an atomic `15`-frame (`0.5 s`) interval limiter breaking `worker.turn()` copy-queue self-triggering, lowered burst cap `8/32 → 4/16 MiB`, protected bound handles below physical VRAM, added `300f` LRU + `600f` post-promotion + `300f` re-shed cooldowns, and moved D3D12 `Tex::new()` (`CreatePlacedResource`) strictly **off-lock** outside `Files::books` with Phase-3 re-verification. **Result:** `-89.4%` fewer sheds (`11,934 → 1,266`), `-91.0%` less GPU copy churn (`8,024 → 726 MiB`), **`0` sheds below `5,680 MiB`**, and zero regression when active (`27.79` ON vs `27.52` OFF in `5.68–5.85G`).
-  - **Opt-In Graphics Batch Flush (`engine/hand_over.rs`):** Switched `LARP_PC_HAND_OVER` to opt-in (`=1`, default OFF), restoring **all-time best WDDM coalescing** (`19.14` graphics `ExecuteCommandLists/f` at `6.80 lists/call`, down `-34.6%` from D3's `29.26/f`) and driving `Drv Avg` to an **all-time low `82 ms/s`**.
-- **Wave D3 Core Engine, RT, Allocator & Shader Upgrades (`v7.0.25-gated-d3`):**
-  - **Stutter Root-Cause Eradication:** Deleted 0-hit `static_source_hash()` and paced `compact_static_pending()` (`<= 8` BLASes / `<= 8 MiB/f`), slashing hitches **`62.1 → 14.7/10k`** (`−76%`), unexplained longs **`61 → 1`**, worst present/long **`1,039 → 102.5 ms`**, and `jobs` `p99.9` **`109.6 → 63.7 ms`**.
-  - **18 Verified Optimized Native `.dxil` Overrides (from upstream Tequila V1 `af14da5a`):** Raw-HLSL-audited ALU deletions, loop-invariant hoisting, fetch latency hiding, and vectorization (`15/15` exact `expected_binds` parity) + `ROAD` (`0xd4f7_cbbb_f181_e452`, `LARP_PC_ROAD_NORMALS=0`).
-  - **Ray-Tracing `ib_cache` + Prebuild L2 Cache (adapted from Tequila V1 `de7884ac` & `rays/prebuild.rs`):** Added `update_scratch` reuse, `barrier_after_unpack`, sparse `ib_cache` (strictly capped `<= 32 MiB` on `<= 6.5 GiB` GPUs, `LARP_RT_CACHE_IB=0`), and DXR `prebuild.rs` L2 cache (`LARP_PC_RT_V2=0`) — cutting RT unpacked buffers **`−70%`** (`2.51M → 748k`), DXR size queries **`−47%`**, and named-before-built `45 → 3`.
-  - **CPU Hot-Path & Allocator Ports (adapted from Tequila V1):** `4d0edcad` off-lock `packs()` preflight defrag (`6.0% → 2.35%` stubborn defrags), honest `space_slack_bytes()` (`dealt_heaps - backed`), `60784eb6` 16 GB RAM `system/trim.rs` (`-1,246` to `-1,991 MiB` RAM reclaimed while preserving Prosecco's fixed `5,120` PSO cap & `0` PSO evictions), `field.rs` tightest-fit, warm LIFO `futex.rs`, `layouts.rs` `InPlace` + `barrier_v2` (excluding AMD `Layout::Open`, preserving `PoolOnly`), `overlap.rs` `keeps_behind` + `Light` trim, lockless 4 KiB `Uploads::small()`, batched `views.rs` sweep, `recorder.rs` `align(64)` + `ONE_ROW=64` RT mirror fix, `streamed.rs` `pool.smooth`, `kept.rs` 15-order buddy allocator, `prepare.rs` `WHOLE_CACHE_PART=32`, `estimate.rs` `behind_reflections`, Zen 4 AVX-512F `hotspots.rs`, and 4-lane AES-NI `files::sum` + `copied_uninit`.
-  - **14 Retail Crash & Visual Pop-In Guards (adapted from Tequila V1 `b8632e4d` + guards):** `visible.rs`, `vehicleguard.rs`, `fade_in.rs`, `early.rs`, `shared_pages.rs`, `tree_fade.rs` (`50 m` far fade, `LARP_TREE_FAR_FADE=0`), `effects.rs` DoF `TAKEN`, plus `event_pool`, `vehicle_lod_distances`, `interior_bounds`, `entity_components`, `page_transitions`, `model_check`, `kind_lookup`, and `addon_records`.
-  - **Strict Anti-Black-Texture Contract (6 GB Safety):** Explicitly **excluded** all 5 Tequila V1 mechanisms known to cause 6 GB black-texture pop-in or thrash (`governor.rs`, `residency.rs`, `pressure.rs`, `limit.rs`, `LARP_PC_FILE_NEW_MS=4`/`TURN_SMOOTH`/`upload_failed`, `render/fade.rs`, `LARP_PC_DMA_FILES_V2`, AMD `Layout::Open`, `engine/gradient.rs`, `34fb` Steady Indirect Light, `pipelines.rs >20 GB` PSO eviction).
-- **Waves D2.9–D2.9.4 Foundations Preserved & Refined (`v7.0.20`–`v7.0.24`):**
-  - `vram_pools` per-class telemetry (`files`, `drawn`, `buffers`, `space_slack`, `rays`, `stream`, `alias`), dynamic DXGI budgeter, `< 1 MiB` `RtdsPool` slab (leaving large RT/DS eligible for W8 cold demotion), `0`-ns `PoolOnly` recording hot path, smart anisotropic sampler filtering (`aniso_smart`: `16×` world albedo / `8×` clamped / untouched GI/shadow/LUT), Zen 4 single-CCD priority-only placement (no core pinning), `V72_HF29` static BLAS compaction + refit recovery (`458,945` compact updates, `3,817 MiB` cumulative static savings), and native RAGE quality cvars with live MB previews.
+- **Waves D3.4 → D3.5 Core Engine Breakthroughs (`v7.0.29` → `v7.0.31`, carried unchanged into V4):**
+  - **−657 MiB Median VRAM & −91% Over-Cliff Time (`53.6% → 4.9% >5.85G`):**
+    - **Monotonic 16 MiB RT Bench (`rays.rs`):** Replaced D3.2/D3.3's churn-prone 4 MiB bench shrinking (which caused 109 realloc transitions & `-1.3 FPS`) with a zero-churn monotonic `16 MiB` RT bench.
+    - **3-Tier `CommittedRecycleCache` Preserved Across Gentle Trims (`textures.rs` / `cardmem`):** Fixed Views-delayed drop parking and preserved recycled committed RT/DS handles across gentle pre-cliff `trim_empties()` sweeps — jumping from `0` hits to **`22` hits / `84` parked** in D3.6 and **`34` hits / `75` parked** in V4 soak!
+    - **Size-Tiered W8 Cold RT/DS Eviction & `PoolOnly` Default:** Cut W8 repromote churn from **`82.0% → 64.5%–66.3%`** while avoiding futile small-surface ping-pong.
+    - **`field.rs` Low-Block Packing + Pre-Cliff `mip0_shed` + HF29 `FAST_TRACE + 16f`:** Tightened heap packing and shifted `mip0_shed` smoothly ahead of the 6 GB cliff, slashing sheds **`−86%`** (`1,266 → 169`, `726 → 103 MiB`; `87 / 53 MiB` in D3.5 Night) while keeping local VRAM at **`5,210 MiB` median** (`−657 MiB` vs D3.1).
+  - **NVIDIA Driver Background Profiling Eliminated (`NV disable-profiling`):** Reduced NVIDIA driver background thread work (`driver's own threads worked`) from **`82–227 ms/s → 0.0 ms/s`** across every single window of `D3.5`, `D3.6`, and all `V4` soaks (`195,812` consecutive frames at `0.0 ms`!).
+  - **D3.2/D3.3 Forensic Lessons Reverted Cleanly:** Reverted `files_card` Defrag V2 (opt-in OFF) and `reads.rs` `150 ms` hold (`0 ms`), and proved via `AliasManager V2Dry` that standalone RT/DS heap aliasing only yields `~3 MiB` on GTA VI (`34` big RTs are cross-frame temporal `pcr`, `14` touch async compute).
+- **Waves D3.5-Capture → D3.6 → D3.7 (**Prosecco Gated V4 `v7.0.34`**) — 61+ Native F10 Controls & Capture V2.1:**
+  - **New F10 *Advanced Options* Tab (`52` Native RAGE Settings):** Cleanly wired directly to RAGE's live `0x6F8` `CSettings` block (`ambient_lighting_quality`, `water_reflection_quality`, `water_refraction_quality`, `scattering_volume_quality`, `volumetrics_raymarch_quality`, `particle_lighting_quality`, `terrain_shadow_quality`, `terrain_quality`, `hair_quality`, `pop_ped_density_tier`, `pop_vehicle_density_tier`, `ai_behavior_quality`, `ai_timeslicing_quality`, `hdr_filmic_mode`, `rage_anisotropic_filtering`, `vram_budget_cap`, `stream_pool_budget`, `anisotropic_filtering`, `console_preset`, `async_pipeline_compile`, and more).
+  - **9 Assembly-Verified Graphics Sub-Pass Controls (`engine/subpass.rs`, `engine/ultra.rs`, `panels/vram_delta.rs`):** Disassembled directly from `game_scarlett_master.exe` with live MB VRAM previews and **zero impact on Series S stock when left at `default`**:
+    - `sun_shadow_resolution` (`1280 / 1536 / 2048 / 4096`)
+    - `bounced_light_detail` (GI screen-probe density & radiance clipmaps: `Low / Medium / High / Ultra`)
+    - `gi_update_rate` (`Reduced 25% / Reduced 50% / Default / Fast`)
+    - `full_res_reflections` (`Off / On`) & `highlights_in_reflections` (`Off / On`, live `+0xC2`)
+    - `cloud_shadows` (`512 / 768 / 1536 / 2048`)
+    - `rt_denoiser_quality` (`Low / Medium / High`, live spatial pass count & temporal blend)
+    - `glass_blur_refraction` (`Off / Low / High`)
+    - `wake_distance` (`128m / 192m / 256m / 256m ultra` — **avoid `64m` in V4**, see warning above!)
+  - **RAGE Capture V2.1 (`settings/capture.rs`):** Automatically captures live `0x6F8` CSettings diffs, watched globals, and **`2,566` live RAGE float tunables** from `bss+0x9aa53c0` (`rage_tunables_capture.json`) to unlock even more native controls in V4.1+.
 
 ---
 
-## Draw-Standardized 720p Matrix & Paired Matching Receipts
+## Draw-Standardized 720p Matrix & Honest Receipts
 
 <div align="center">
-  <img src="docs/assets/04-draw-band-and-d31.png" alt="Darkmode Pure 720p DLSS Quality K FG-OFF Draw-Standardized Matrix and Wave D3.1 9/9 Paired Matching Receipts" width="100%" />
+  <img src="docs/assets/04-draw-band-and-v4.png" alt="Darkmode Pure 720p DLSS Quality K FG-OFF Draw-Standardized Matrix and Honest Draw-Matched, Paired & V4 Soak Receipts" width="100%" />
 </div>
 
-### Live RTX 4050 GPU `TEQUILA_D3D_DEBUG=1` Verification Receipts (Waves D3 & D3.1)
-
-Every single Wave D3 and Wave D3.1 change passed live hardware RTX 4050 `TEQUILA_D3D_DEBUG=1` verification with **`0` D3D12-Debug complaints** and **`0` warnings** in modified files:
-- **Wave D3 Full Matrix (`TEQUILA_D3D_DEBUG=1`):** **`65 / 65` suites (`609 / 609` tests PASS)** — `41` Default-ON suites (`356/356`) + `24` All-Kill-Switches-OFF suites (`253/253`).
-- **Wave D3.1 Full Matrix (`TEQUILA_D3D_DEBUG=1`):** **`17 / 17` suites (`244 / 244` tests PASS)** — `12` Default-ON suites (`172/172`) + `3` Kill-Switches-OFF suites (`45/45`) + `2` Opt-In-ON (`LARP_PC_HAND_OVER=1`) suites (`27/27`).
-- **Integrity & Hygiene:** `0` forbidden file diffs, `Prosecco-Reblur.dll` SHA-256 verified (`8a9fe4...b3bb49`), paired `v7.0.26-gated-d3.1` Build ID across all binaries, `0` debug build artifacts, `0` Rust/EXE username leaks.
+### Build Integrity & Automated Verification Receipts (Prosecco Gated V4 `v7.0.34-gated-d3.7`)
+- **Automated Unit & Matrix Verification (`D37_TESTS_ALL_GREEN`):** `larp-game` `25 / 25` PASS; `tequila-pc` Default-ON + All-Kill-Switches-OFF `0` failed; Wave D3.1–D3.5 hardware `TEQUILA_D3D_DEBUG=1` core engine matrix verified with `0` D3D12-Debug complaints.
+- **Integrity & Hygiene:** `0` forbidden file diffs (`crates/larp-shader-native`, `crates/larp-pack`, `render/limit.rs`, `engine/textures.rs` byte-for-byte untouched), `Prosecco-Reblur.dll` SHA-256 verified (`8a9fe4...b3bb49`), paired `v7.0.34-gated-d3.7` Build ID across all binaries, `0` debug build artifacts, `0` Rust/EXE username leaks.
 
 ---
 
@@ -125,7 +134,7 @@ View the complete interactive darkmode HTML report at **[`docs/prosecco_v7_hones
 
 <p align="center">
   <a href="docs/prosecco_v7_honest_benchmark.png">
-    <img src="docs/prosecco_v7_honest_benchmark.png" alt="Full Prosecco V7 Wave D3.1 vs D3, D2.9.4, D2.8 & Stock V7 Darkmode Honest Benchmark Infographic" width="100%" />
+    <img src="docs/prosecco_v7_honest_benchmark.png" alt="Full Prosecco Gated V4 (v7.0.34) vs Wave D3.1, D2.8 & Stock V7 Darkmode Honest Benchmark Infographic" width="100%" />
   </a>
 </p>
 
@@ -135,14 +144,17 @@ View the complete interactive darkmode HTML report at **[`docs/prosecco_v7_hones
 
 ## Safe Runtime Kill-Switches
 
-Every major subsystem across Waves A → D3.1 can be toggled independently via environment variables for instant A/B testing or bisection:
+Every major subsystem across Waves A → V4 (`D3.7`) can be toggled independently via environment variables for instant A/B testing or bisection:
 
 <details>
 <summary><strong>Click to expand complete kill-switch table</strong></summary>
 
 | Wave | Environment Variable | Default | Effect When Overridden |
 | :--- | :--- | :--- | :--- |
-| **D3.1** | `LARP_PC_MIP0_SHED=0` / `LARP_PC_HAND_OVER=1` | `1` / `0` | Disables cliff-only GPU mip-0 pressure shedder / opts into early 8-list graphics batch flushes |
+| **V4 (D3.6–D3.7)** | `PROSECCO_CAPTURE_CVARS=0` / `PROSECCO_SUBPASS_HOOKS=0` | `1` / `1` | Disables RAGE Capture V2.1 tunable dump / disables D3.7 sub-pass override hooks |
+| **D3.4–D3.5** | `LARP_PC_RTDS_RECYCLE=0` / `LARP_PC_FIELD_LOW_PACK=0` | `1` / `1` | Disables 3-tier `CommittedRecycleCache` / reverts `field.rs` low-block packing |
+| **D3.4–D3.5** | `LARP_PC_NV_NO_PROF=0` / `LARP_PC_DEFRAG_V2=1` | `1` / `0` | Re-enables NVIDIA driver profiling threads / opts into Defrag V2 (default OFF) |
+| **D3.1** | `LARP_PC_MIP0_SHED=0` / `LARP_PC_HAND_OVER=1` | `1` / `0` | Disables pre-cliff GPU mip-0 pressure shedder / opts into early 8-list graphics batch flushes |
 | **D3** | `LARP_RT_CACHE_IB=0` / `LARP_PC_RT_V2=0` | `1` / `1` | Disables 32 MiB RT `ib_cache` / disables DXR `prebuild.rs` L2 size-query cache |
 | **D3** | `LARP_PC_ROAD_NORMALS=0` / `LARP_TREE_FAR_FADE=0` | `1` / `1` | Disables `d4f7cbbb` road normal override / reverts `50 m → 25 m` far-tree crossfade |
 | **D3** | `LARP_VEHICLE_SEARCH_GUARD=0` / `LARP_PC_NATIVE_SHADERS=0` | `1` / `1` | Disables vehicle-search crash guard / disables all native DXIL shader overrides |
@@ -169,11 +181,11 @@ Every major subsystem across Waves A → D3.1 can be toggled independently via e
 
 ## Documentation, Credits & Attribution
 
-**Prosecco-Gated** is built upon and gratefully credits the extraordinary open-source ecosystem and community contributors behind the native PC runtime:
+**Prosecco Gated V4** is built upon and gratefully credits the open-source ecosystem and community contributors behind the native PC runtime:
 
 - **Prosecco** (up to `v7.5.0`) — Core V7 Native D3D12 architecture, `V716_REBLUR` NVIDIA NRD v4.18.0 integration, `V722_ROAD_TILES`, `V72_HF29` NVIDIA BLAS guard, launcher/F9/F10 UI, presets, and weather/rain pipelines.
 - **Tequila** (`recompdev/tequila` by **recompdev**, **Xmarc** & contributors, `v0.7.0` → `v0.8.2` → `V1`) — Selectively Zero-Trust Gate 0–7 audited ports including the 18 `af14da5a` native DXIL shader optimizations, `de7884ac` RT `ib_cache`/`update_scratch`, `rays/prebuild.rs` L2 cache, `4d0edcad` preflight defrag, `60784eb6` 16 GB RAM `system/trim.rs`, CPU hot-path/allocator/futex/barrier/upload optimizations, and the 14 `b8632e4d` retail crash & visual pop-in guards (all tuned for 6 GB VRAM without V1's black-texture pop-in mechanisms).
-- **CNF (`roystonfernz21` / `cnf` rework concepts)** — Inspiration for Waves D2.9–D3.1 typed VRAM pool telemetry, dynamic DXGI local-budget awareness, BLAS compaction + refit architecture, smart sampler filtering, and native RAGE quality cvar wiring.
+- **CNF (`roystonfernz21` / `cnf` rework concepts)** — Architectural inspiration for typed VRAM pool telemetry, dynamic DXGI local-budget awareness, BLAS compaction + refit, smart sampler filtering, and 60+ granular native RAGE graphics/sub-pass cvars with live MB cost previews.
 - **VODKA** (`skuza-oss/vodka`), **Hustler** (**CoinTosser**), **Darner** (**TrustNo1**), **LarpSandwich Native** (**MochaMishu**), **larp-more-better (LMB)**, **Whiskey** (**nerofrizzy**), **NEAT** (**clemthohere**), **SHADDER** (**shadder6**), **LARP Even Better**, **VIctory** (**Marvisak**), **larp-weather-fix** (**sov87**), **VI-Ultrawide** (**outcome**), **NVIDIA NRD v4.18.0 (REBLUR) / DLSS**, **AMD D3D12MA**, **Intel XeSS**, and every community contributor listed in **[CREDITS.md](CREDITS.md)** and **[native/UPSTREAM-ATTRIBUTION.md](native/UPSTREAM-ATTRIBUTION.md)**.
 
 Additional guides:
